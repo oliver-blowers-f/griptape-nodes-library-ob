@@ -1,0 +1,82 @@
+{
+  "name": "OB TOOLING",
+  "library_schema_version": "0.10.0",
+  "metadata": {
+    "author": "Oliver",
+    "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling and NAFNet denoising",
+    "library_version": "0.5.0",
+    "engine_version": "0.106.0",
+    "tags": [
+      "EXR",
+      "OpenEXR",
+      "OCIO",
+      "ACES",
+      "VFX",
+      "Video",
+      "Denoise",
+      "NAFNet"
+    ],
+    "dependencies": {
+      "pip_dependencies": [
+        "numpy>=2.0",
+        "OpenEXR>=3.3",
+        "opencolorio>=2.4",
+        "static-ffmpeg>=3.0",
+        "torch>=2.2"
+      ]
+    }
+  },
+  "categories": [
+    {
+      "prepbuddy": {
+        "title": "OB TOOLING",
+        "description": "VFX prep tools: plate conversion and colour management",
+        "color": "border-orange-500",
+        "icon": "Film"
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "class_name": "MovToEXR",
+      "file_path": "ob_tools/nodes/mov_to_exr.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Convert a MOV into an OCIO colour-managed EXR image sequence (ACEScg by default)",
+        "display_name": "MOV to EXR Sequence",
+        "icon": "film",
+        "group": "convert"
+      }
+    },
+    {
+      "class_name": "EXRShuffle",
+      "file_path": "ob_tools/nodes/exr_shuffle.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Route channels between EXR files or sequences like Nuke's Shuffle: move RGB to alpha, combine A and B into RGBA, write named layers",
+        "display_name": "EXR Shuffle",
+        "icon": "shuffle",
+        "group": "convert"
+      }
+    },
+    {
+      "class_name": "DenoiseNAFNet",
+      "file_path": "ob_tools/nodes/denoise.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Denoise an EXR sequence or a video with NAFNet, keeping low frequencies from the source and protecting edge detail",
+        "display_name": "Denoise (NAFNet)",
+        "icon": "sparkles",
+        "group": "convert"
+      }
+    }
+  ],
+  "workflows": [],
+  "widgets": [
+    {
+      "name": "ShuffleWidget",
+      "path": "widgets/ShuffleWidget.js",
+      "description": "Nuke Shuffle2-style channel wiring editor for EXR Shuffle"
+    }
+  ]
+}

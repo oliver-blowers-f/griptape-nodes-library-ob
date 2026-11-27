@@ -1,0 +1,31 @@
+[project]
+name = "ob_tools"
+version = "0.1.0"
+description = "OB TOOLING: Griptape Nodes for VFX prep (MOV to EXR, EXR Shuffle, NAFNet denoise)"
+readme = "README.md"
+requires-python = "~=3.12.0"
+dependencies = ["numpy>=2.0", "openexr>=3.3", "opencolorio>=2.4", "static-ffmpeg>=3.0", "torch>=2.2"]
+
+[dependency-groups]
+dev = ["pytest", "pytest-asyncio>=0.21.0", "ruff>=0.8.0", "griptape-nodes-engine>=0.106.0"]
+
+[tool.uv.sources]
+griptape-nodes-engine = { git = "https://github.com/griptape-ai/griptape-nodes", rev = "latest" }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ob_tools"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["E501", "B008"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
