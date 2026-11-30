@@ -17,3 +17,6 @@ outputs/
 
 # macOS
 .DS_Store
+
+# Batch runner output
+batch_runs/

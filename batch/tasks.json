@@ -1,0 +1,58 @@
+{
+  "_help": "Maps CSV task names to Griptape workflows. See batch/README.md. Paths are relative to this file. {shot}, {plate}, {source_plate}, {colourspace}, {first_frame}, {last_frame}, {task_description}, {notes}, {output} / {output_dir} (this task's output path), {<task>_output} and anything a task publishes can be used in inputs/set.",
+  "version": 1,
+  "always_run": ["denoise"],
+  "_output_help": "Where each task writes, relative to the plate's folder (or absolute). The CSV's <task>_output column wins; blank uses the task's \"output\", else default_output. {shot}, {task}, {plate_name}; v### = next free version; a path ending in / gets {shot}_{task}.####.exr.",
+  "default_output": "../prep/{task}/v###/{shot}_{task}.####.exr",
+  "defaults": {
+    "colourspace": "auto"
+  },
+  "tasks": {
+    "denoise": {
+      "label": "Denoise",
+      "aliases": ["denoising", "dn"],
+      "workflow": "../workflows/denoise-exr-griptape-workflow-v002.py",
+      "inputs": {
+        "Start Flow": {
+          "input": {"$sequence": "{plate}", "first": "{first_frame}", "last": "{last_frame}"}
+        }
+      },
+      "set": {
+        "Denoise (NAFNet)": {
+          "output_file": "{output}",
+          "input_colorspace": "{colourspace}",
+          "start_frame": {"$frame_index": "{plate}", "first": "{first_frame}"},
+          "max_frames": {"$frame_count": "{plate}", "first": "{first_frame}", "last": "{last_frame}"}
+        }
+      },
+      "publish": {
+        "plate": "End Flow.denoised",
+        "denoise_path": "End Flow.denoised"
+      }
+    },
+    "lens_distortion": {
+      "label": "Lens distortion",
+      "aliases": ["lens", "undistort", "lens distortion", "ld"],
+      "after": ["denoise"],
+      "workflow": null
+    },
+    "key": {
+      "label": "Key",
+      "aliases": ["keying", "corridorkey"],
+      "after": ["denoise", "lens_distortion"],
+      "workflow": null
+    },
+    "roto": {
+      "label": "Roto",
+      "aliases": ["matte", "mattes"],
+      "after": ["denoise", "lens_distortion"],
+      "workflow": null
+    },
+    "cleanup": {
+      "label": "Cleanup/Prep",
+      "aliases": ["cleanup/prep", "prep", "clean up", "paint", "inpaint"],
+      "after": ["denoise", "lens_distortion"],
+      "workflow": null
+    }
+  }
+}

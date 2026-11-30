@@ -1,0 +1,28 @@
+# NAFNet SIDD denoise, the same model and maths as the Denoise (NAFNet) node.
+id: nafnet-sidd-w64
+name: Denoise (NAFNet SIDD)
+description: Real camera noise removal. Low frequencies stay from the source, edges keep some detail.
+license: MIT (megvii-research/NAFNet)
+source:
+  kind: url
+  files:
+    - name: weights
+      url: https://huggingface.co/spaces/chuxiaojie/NAFNet/resolve/5964ed4955416df99210106b708e4a2df9e9eca0/NAFNet-SIDD-width64.pth?download=true
+      sha256: cd685efaae01f7c4e9951f2deab05780079c8eb1e49ed664b72f6db04dabb445
+      filename: NAFNet-SIDD-width64.pth
+entry: ob_tools.models.nafnet_entry:load
+devices: [mps, cuda, cpu]
+dtype: float32
+io:
+  kind: image_to_image
+  colourspace: ACEScct      # NAFNet was trained on display-referred images; a log space suits it
+  tile: 0                   # the wrapper tiles itself so the frequency wrap sees the whole frame
+  clip: null                # the wrapper clips to 0-1 and passes highlights through itself
+params:
+  - {name: strength, type: float, default: 1.0, min: 0, max: 1, help: "0 = source, 1 = full result"}
+  - {name: frequency_blur, type: float, default: 6.0, min: 0, max: 32, help: "Gaussian sigma (px) below which colour always comes from the source. 0 = off"}
+  - {name: edge_detail, type: float, default: 0.5, min: 0, max: 1, help: "How much source detail to keep along strong edges"}
+  - {name: edge_threshold, type: float, default: 0.02, min: 0, max: 0.5, help: "Gradient where edge protection starts"}
+  - {name: edge_softness, type: float, default: 0.04, min: 0.001, max: 0.5, help: "Gradient range over which protection ramps in"}
+  - {name: tile, type: int, default: 512, min: 128, max: 2048, help: "Tile size for NAFNet. Lower it if the Mac runs out of memory"}
+  - {name: tile_overlap, type: int, default: 32, min: 0, max: 128}

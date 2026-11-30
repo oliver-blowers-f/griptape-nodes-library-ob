@@ -1,0 +1,187 @@
+"""Batch runner checks that need no Griptape engine (CSV parsing, task planning, templating, sequences)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+BATCH = Path(__file__).resolve().parents[1] / "batch"
+sys.path.insert(0, str(BATCH))
+
+import gtn_run_workflow as harness  # noqa: E402
+import run_batch as rb  # noqa: E402
+
+
+@pytest.fixture()
+def config() -> rb.Config:
+    return rb.load_config(BATCH / "tasks.json")
+
+
+@pytest.fixture()
+def plate(tmp_path: Path) -> Path:
+    d = tmp_path / "SH010"
+    d.mkdir()
+    for f in range(1001, 1006):
+        (d / f"SH010_plate.{f}.exr").write_bytes(b"x")
+    return d / "SH010_plate.####.exr"
+
+
+def write_csv(tmp_path: Path, text: str) -> Path:
+    p = tmp_path / "shots.csv"
+    p.write_text(text)
+    return p
+
+
+def test_tasks_json_workflows_exist(config: rb.Config) -> None:
+    for task in config.tasks.values():
+        assert task.workflow is None or task.workflow.exists(), task.workflow
+
+
+def test_read_shots_aliases_and_tasks(tmp_path: Path, config: rb.Config, plate: Path) -> None:
+    csv_path = write_csv(
+        tmp_path,
+        "Shot,Path to Frames,Colourspace,Task Names,Task Description\n"
+        f'SH010,{plate},ACEScg,"Cleanup/Prep; Lens Distortion",remove the boom\n'
+        ",,,,\n",
+    )
+    shots, problems = rb.read_shots(csv_path, config)
+    assert problems == []
+    assert len(shots) == 1
+    s = shots[0]
+    assert s.tasks == ["cleanup", "lens_distortion"]
+    assert rb.plan_tasks(s, config, None) == ["denoise", "lens_distortion", "cleanup"]
+    assert rb.plan_tasks(s, config, {"denoise"}) == ["denoise"]
+
+
+def test_read_shots_problems(tmp_path: Path, config: rb.Config) -> None:
+    csv_path = write_csv(
+        tmp_path,
+        "shot,plate_path,first_frame,last_frame,tasks\n"
+        "SH010,/x/a.####.exr,1010,1001,teleport\n"
+        "SH010,,,,\n",
+    )
+    _, problems = rb.read_shots(csv_path, config)
+    text = "\n".join(problems)
+    assert "unknown task 'teleport'" in text
+    assert "before first_frame" in text
+    assert "appears twice" in text
+    assert "no plate path" in text
+
+
+def test_missing_column(tmp_path: Path, config: rb.Config) -> None:
+    with pytest.raises(rb.BatchError):
+        rb.read_shots(write_csv(tmp_path, "shot,tasks\nSH010,denoise\n"), config)
+
+
+def test_render_keeps_types() -> None:
+    ctx = {"shot": "SH010", "first_frame": None, "plate": "/p/a.####.exr"}
+    out = rb.render({"$sequence": "{plate}", "first": "{first_frame}", "name": "{shot}_denoise.exr"}, ctx)
+    assert out == {"$sequence": "/p/a.####.exr", "first": None, "name": "SH010_denoise.exr"}
+    with pytest.raises(rb.BatchError):
+        rb.render("{nope}", ctx)
+
+
+def test_plate_exists(plate: Path) -> None:
+    assert rb.plate_exists(str(plate))
+    assert rb.plate_exists(str(plate).replace("####", "1003"))
+    assert rb.plate_exists(str(plate).replace("####", "%04d"))
+    assert not rb.plate_exists(str(plate).replace("SH010_plate", "nope"))
+
+
+def test_sequence_dict(plate: Path) -> None:
+    seq = harness.sequence_dict(str(plate), 1002, 1004)
+    assert [e["number"] for e in seq["entries"]] == [1002, 1003, 1004]
+    assert seq["pattern"] == "SH010_plate.####.exr"
+    assert seq["discovered_first"] == 1001 and seq["discovered_last"] == 1005
+    assert harness.sequence_dict(str(plate).replace("####", "1001"))["first"] == 1001
+    with pytest.raises(FileNotFoundError):
+        harness.sequence_dict(str(plate), 2000, 2010)
+
+
+def test_output_path_and_freshness(plate: Path) -> None:
+    assert rb.output_path({"path": str(plate), "type": "Sequence"}) == str(plate)
+    assert rb.output_path({"directory": "/d", "pattern": "a.####.exr"}) == "/d/a.####.exr"
+    assert rb.lookup_output({"End Flow": {"denoised": "x"}}, "End Flow.denoised") == "x"
+    assert rb.fresh_on_disk(str(plate), 0)
+    assert not rb.fresh_on_disk(str(plate), 4_000_000_000)
+
+
+def test_dry_run(tmp_path: Path, plate: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    csv_path = write_csv(tmp_path, f"shot,plate_path,tasks\nSH010,{plate},Roto\n")
+    assert rb.main([str(csv_path), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Denoise -> Roto (no workflow yet, will skip)" in out
+
+
+def test_tasks_json_is_valid_json() -> None:
+    json.loads((BATCH / "tasks.json").read_text())
+
+
+# --- output paths --------------------------------------------------------------------------------
+
+
+def _ctx(config: rb.Config, plate: Path, shot: str = "SH010") -> dict:
+    s = rb.Shot(2, shot, str(plate), "", None, None, [], "", "", {})
+    return rb.shot_context(s, config)
+
+
+def test_output_columns_and_aliases(tmp_path: Path, config: rb.Config, plate: Path) -> None:
+    csv_path = write_csv(
+        tmp_path,
+        "shot,plate_path,tasks,denoise_output,Lens distortion output,cleanup_output\n"
+        f"SH010,{plate},Cleanup,../dn/{{shot}}.####.exr,,/abs/cl.####.exr\n",
+    )
+    shots, problems = rb.read_shots(csv_path, config)
+    assert problems == []
+    s = shots[0]
+    assert s.outputs == {"denoise": "../dn/{shot}.####.exr", "lens_distortion": "", "cleanup": "/abs/cl.####.exr"}
+    assert "denoise_output" not in s.extra
+    out = rb.shot_outputs(s, rb.shot_context(s, config), config)
+    root = plate.parent.parent
+    assert out["denoise"] == str(root / "dn" / "SH010.####.exr")
+    assert out["lens_distortion"] == str(root / "prep" / "lens_distortion" / "v001" / "SH010_lens_distortion.####.exr")
+    assert out["cleanup"] == "/abs/cl.####.exr"
+
+
+def test_default_output_versions_up(config: rb.Config, plate: Path) -> None:
+    ctx = _ctx(config, plate)
+    first = rb.resolve_output(config.default_output, ctx, "denoise")
+    assert first == str(plate.parent.parent / "prep" / "denoise" / "v001" / "SH010_denoise.####.exr")
+    (plate.parent.parent / "prep" / "denoise" / "v001").mkdir(parents=True)
+    (plate.parent.parent / "prep" / "denoise" / "v007").mkdir()
+    assert "/v008/" in rb.resolve_output(config.default_output, ctx, "denoise")
+
+
+def test_output_tokens_folder_and_errors(config: rb.Config, plate: Path) -> None:
+    ctx = _ctx(config, plate)
+    assert rb.plate_name(str(plate)) == "SH010_plate"
+    assert rb.plate_name("/p/SH010_plate.1001.exr") == "SH010_plate"
+    assert rb.plate_name("/p/SH010.mov") == "SH010"
+    out = rb.resolve_output("{plate_name}_{task}_v##.####.exr", ctx, "roto")
+    assert out == str(plate.parent / "SH010_plate_roto_v01.####.exr")
+    assert rb.resolve_output("~/x/", ctx, "key") == str(Path.home() / "x" / "SH010_key.####.exr")
+    with pytest.raises(rb.BatchError):
+        rb.resolve_output("../out/denoise.exr", ctx, "denoise")  # no frame token
+
+
+def test_output_problem(tmp_path: Path) -> None:
+    assert rb.output_problem(str(tmp_path / "new" / "deeper" / "a.####.exr")) is None
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    assert "not a folder" in rb.output_problem(str(blocker / "sub" / "a.####.exr"))
+
+
+def test_dry_run_shows_outputs(tmp_path: Path, plate: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    csv_path = write_csv(tmp_path, f"shot,plate_path,tasks,roto_output\nSH010,{plate},Roto,mattes/\n")
+    assert rb.main([str(csv_path), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert str(plate.parent / "prep" / "denoise") not in out
+    assert str(plate.parent.parent / "prep" / "denoise" / "v001" / "SH010_denoise.####.exr") in out
+    assert str(plate.parent / "mattes" / "SH010_roto.####.exr") in out
+
+
+def test_denoise_task_writes_to_output(config: rb.Config) -> None:
+    assert config.tasks["denoise"].set["Denoise (NAFNet)"]["output_file"] == "{output}"

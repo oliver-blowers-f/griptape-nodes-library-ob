@@ -3,8 +3,8 @@
   "library_schema_version": "0.10.0",
   "metadata": {
     "author": "Oliver",
-    "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling and NAFNet denoising",
-    "library_version": "0.5.0",
+    "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML",
+    "library_version": "0.7.0",
     "engine_version": "0.106.0",
     "tags": [
       "EXR",
@@ -14,7 +14,12 @@
       "VFX",
       "Video",
       "Denoise",
-      "NAFNet"
+      "NAFNet",
+      "Lens Distortion",
+      "STMap",
+      "AnyCalib",
+      "PyTorch",
+      "Model Runner"
     ],
     "dependencies": {
       "pip_dependencies": [
@@ -22,7 +27,8 @@
         "OpenEXR>=3.3",
         "opencolorio>=2.4",
         "static-ffmpeg>=3.0",
-        "torch>=2.2"
+        "torch>=2.2",
+        "pyyaml>=6.0"
       ]
     }
   },
@@ -68,6 +74,50 @@
         "display_name": "Denoise (NAFNet)",
         "icon": "sparkles",
         "group": "convert"
+      }
+    },
+    {
+      "class_name": "LensUndistort",
+      "file_path": "ob_tools/nodes/lens_undistort.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Estimate a plate's lens distortion with AnyCalib, write the undistorted EXR sequence with overscan, undistort/redistort STMaps, lens JSON and a Nuke script",
+        "display_name": "Lens Undistort (AnyCalib)",
+        "icon": "aperture",
+        "group": "convert"
+      }
+    },
+    {
+      "class_name": "ModelRunner",
+      "file_path": "ob_tools/nodes/model_runner.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Run a PyTorch model described in models/*.yaml on an EXR sequence. Picking a model rebuilds its settings",
+        "display_name": "Model Runner",
+        "icon": "cpu",
+        "group": "models"
+      }
+    },
+    {
+      "class_name": "DescriptorPrompt",
+      "file_path": "ob_tools/nodes/descriptor_tools.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Build an Agent prompt that drafts a Model Runner descriptor from a Hugging Face or GitHub model page",
+        "display_name": "Descriptor Prompt",
+        "icon": "file-text",
+        "group": "models"
+      }
+    },
+    {
+      "class_name": "ValidateDescriptor",
+      "file_path": "ob_tools/nodes/descriptor_tools.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Check a drafted model descriptor, pin its commit and sha256 hashes, and save it to models/drafts for review",
+        "display_name": "Validate Model Descriptor",
+        "icon": "shield-check",
+        "group": "models"
       }
     }
   ],

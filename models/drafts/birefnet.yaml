@@ -1,0 +1,22 @@
+# DRAFT: revision isn't pinned yet. Run it through Validate Model Descriptor on your Mac to pin the
+# commit, check the licence, then move the result up to models/ and commit it.
+id: birefnet
+name: Matte (BiRefNet)
+description: General foreground matte (dichotomous segmentation). Good first pass for roto.
+license: MIT
+source:
+  kind: hf
+  repo: ZhengPeng7/BiRefNet
+  revision: main
+  trust_remote_code: true   # the network code ships in the Hugging Face repo; allowed only when pinned
+entry: ob_tools.models.birefnet_entry:load
+extra_pip: ["transformers>=4.40,<5", "timm", "kornia", "einops"]
+devices: [mps, cuda, cpu]
+dtype: float32
+io:
+  kind: image_to_matte
+  colourspace: sRGB Encoded Rec.709 (sRGB)
+  clip: [0, 1]
+  output_layer: matte
+params:
+  - {name: resolution, type: int, default: 1024, min: 512, max: 2048, help: "Size the frame is resized to for the network. BiRefNet is trained at 1024"}

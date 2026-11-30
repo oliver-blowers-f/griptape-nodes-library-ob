@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CS Studio · Batch CSV Editor</title>
+<style>
+  :root {
+    --bg: #16181c; --panel: #1f2228; --panel2: #262a31; --line: #343943; --text: #e6e8eb;
+    --muted: #9aa1ad; --accent: #e8a33d; --accent-ink: #1a1408; --bad: #e5604f; --ok: #5fbf7a;
+    --chip: #2f343d; --chip-on: #3a2f1a; --chip-on-line: #e8a33d;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; font-size: 13px;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  .spacer { flex: 1; }
+  button, .btn { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 7px 12px; font: inherit; cursor: pointer; white-space: nowrap; }
+  button:hover, .btn:hover { border-color: #4a515d; background: #2c3139; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+  button.primary:hover { filter: brightness(1.07); }
+  button.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 4px 6px; }
+  button.ghost:hover { color: var(--text); background: var(--panel2); }
+  button.danger:hover { color: var(--bad); }
+  main { padding: 16px 20px 80px; }
+  .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+  .bar .count { color: var(--muted); margin-left: 6px; }
+  .tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+  table { border-collapse: collapse; width: 100%; min-width: 1520px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 8px; vertical-align: top; text-align: left; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; background: var(--panel2); position: sticky; top: 0; }
+  th small { display: block; font-weight: 400; color: #6f7682; }
+  tr:last-child td { border-bottom: none; }
+  tr.invalid td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+  td.idx { color: var(--muted); width: 28px; padding-top: 12px; font-variant-numeric: tabular-nums; }
+  input[type=text], input[type=number], textarea, select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 5px;
+    padding: 6px 7px; font: inherit; outline: none;
+  }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  input.mono, textarea.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  input.err, textarea.err { border-color: var(--bad); }
+  input[type=number] { width: 78px; }
+  textarea { resize: vertical; min-height: 32px; }
+  .col-shot { width: 120px; } tbody td:nth-child(2) { min-width: 110px; } .col-plate { min-width: 380px; } .col-cs { width: 130px; }
+  .col-range { width: 175px; } .col-tasks { width: 270px; } .col-desc { min-width: 220px; } .col-notes { min-width: 140px; }
+  .col-act { width: 64px; white-space: nowrap; } .col-out { min-width: 340px; }
+  .outs { display: grid; grid-template-columns: auto 1fr; gap: 4px 6px; align-items: center; }
+  .outs label { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .outs input { padding: 4px 6px; }
+  .preview { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); margin: -4px 0 12px; word-break: break-all; }
+  .preview b { color: var(--text); font-weight: 500; }
+  .range { display: flex; gap: 6px; align-items: center; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip { border: 1px solid var(--line); background: var(--chip); border-radius: 999px; padding: 3px 9px; cursor: pointer; user-select: none; font-size: 12px; color: var(--muted); }
+  .chip.on { background: var(--chip-on); border-color: var(--chip-on-line); color: var(--text); }
+  .chip.locked { cursor: default; opacity: .85; }
+  .chip .later { color: #6f7682; font-size: 10px; margin-left: 3px; }
+  .msg { color: var(--bad); font-size: 11px; margin-top: 3px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  .drop { outline: 2px dashed var(--accent); outline-offset: -8px; }
+  .panel { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 14px 16px; margin-top: 16px; }
+  .panel h2 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px; overflow-x: auto; margin: 6px 0 0; white-space: pre; }
+  .status { position: fixed; bottom: 16px; right: 20px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  .status.show { opacity: 1; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; width: min(720px, 92vw); padding: 18px; }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  dialog h2 { margin: 0 0 6px; font-size: 14px; }
+  dialog textarea { min-height: 180px; }
+  dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+  .problems { margin: 0; padding-left: 18px; color: var(--bad); }
+  .problems.none { color: var(--ok); list-style: none; padding-left: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CS Studio <span>· Batch CSV Editor</span></h1>
+  <div class="spacer"></div>
+  <input type="file" id="fileInput" accept=".csv,text/csv" hidden>
+  <button id="importBtn" title="Open a CSV (or drop one on the page)">Import CSV</button>
+  <button id="copyBtn" title="Copy the CSV text">Copy CSV</button>
+  <button id="exportBtn" class="primary" title="Download the CSV">Export CSV</button>
+</header>
+
+<main>
+  <div class="bar">
+    <button id="addBtn">+ Add shot</button>
+    <button id="pasteBtn" title="Add one shot per plate path">Add from paths…</button>
+    <span class="count" id="count"></span>
+    <div class="spacer"></div>
+    <label class="hint">File name <input type="text" id="fileName" value="shots.csv" style="width:180px;display:inline-block;margin-left:6px"></label>
+    <button id="clearBtn" class="danger" title="Remove every shot">Clear</button>
+  </div>
+  <div class="bar">
+    <label class="hint" style="display:flex;align-items:center;gap:6px;flex:1;min-width:420px">Default output (relative to plate)
+      <input type="text" id="defaultOutput" class="mono" spellcheck="false" style="flex:1"
+        title="Used for every task whose own output cell is blank. Relative to the plate's folder, or absolute. {shot}, {task}, {plate_name}; v### = next free version (picked when the batch runs); a path ending in / gets {shot}_{task}.####.exr">
+    </label>
+    <button id="resetOutput" class="ghost" title="Back to the default in batch/tasks.json">Reset</button>
+  </div>
+  <div class="preview" id="preview"></div>
+
+  <div class="tablewrap" id="dropZone">
+    <table>
+      <thead>
+        <tr>
+          <th></th>
+          <th class="col-shot">Shot</th>
+          <th class="col-plate">Plate path<small>/path/plate.####.exr, a frame, or a .mov</small></th>
+          <th class="col-cs">Colourspace</th>
+          <th class="col-range">Frame range<small>blank = all frames</small></th>
+          <th class="col-tasks">Tasks<small>Denoise always runs</small></th>
+          <th class="col-desc">Task description<small>what to clean up / remove</small></th>
+          <th class="col-notes">Notes</th>
+          <th class="col-out">Outputs<small>per task; blank = default output</small></th>
+          <th class="col-act"></th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="empty" id="empty" hidden>No shots yet. Add one, add several from a list of plate paths, or drop a CSV here.</div>
+  </div>
+
+  <div class="panel">
+    <h2>Checks</h2>
+    <ul class="problems" id="problems"></ul>
+  </div>
+
+  <div class="panel">
+    <h2>Run it</h2>
+    <div class="hint">Export the CSV, then from the library repo folder in Terminal:</div>
+    <pre id="cmd"></pre>
+    <div class="hint" style="margin-top:8px">Add <code>--dry-run</code> to check the CSV and see what would run first. Tasks without a workflow yet (Lens distortion, Key, Roto, Cleanup/Prep) are kept in the CSV and skipped until their workflow is added to <code>batch/tasks.json</code>.</div>
+  </div>
+</main>
+
+<dialog id="pasteDlg">
+  <h2>Add shots from plate paths</h2>
+  <div class="hint">One path per line. Shot names come from the file name (e.g. <code>SH010_plate.####.exr</code> → <code>SH010</code>); edit them after.</div>
+  <textarea id="pasteText" class="mono" placeholder="/Volumes/plates/SH010/SH010_plate.####.exr&#10;/Volumes/plates/SH020/SH020_plate.1001.exr"></textarea>
+  <div class="row"><button id="pasteCancel">Cancel</button><button id="pasteOk" class="primary">Add shots</button></div>
+</dialog>
+
+<datalist id="csList"></datalist>
+<div class="status" id="status"></div>
+
+<script>
+// Keep these ids in step with batch/tasks.json ("label" is what the runner also accepts).
+const TASKS = [
+  { id: "denoise",         label: "Denoise",         always: true },
+  { id: "lens_distortion", label: "Lens distortion", later: true },
+  { id: "key",             label: "Key",             later: true },
+  { id: "roto",            label: "Roto",            later: true },
+  { id: "cleanup",         label: "Cleanup/Prep",    later: true, needsDescription: true },
+];
+const COLOURSPACES = ["auto", "ACEScg", "ACES2065-1", "ACEScct", "Linear Rec.709 (sRGB)", "sRGB Encoded Rec.709 (sRGB)", "Gamma 2.4 Encoded Rec.709", "ARRI LogC4", "ARRI LogC3 (EI800)", "S-Log3 S-Gamut3.Cine", "Log3G10 REDWideGamutRGB", "V-Log V-Gamut", "Apple Log"];
+// Same as "default_output" in batch/tasks.json.
+const DEFAULT_OUTPUT = "../prep/{task}/v###/{shot}_{task}.####.exr";
+const COLUMNS = ["shot", "plate_path", "colourspace", "first_frame", "last_frame", "tasks", "task_description", "notes", ...TASKS.map((t) => t.id + "_output")];
+const HEADER_ALIASES = {
+  shot: ["shot", "shot name", "shot_name", "name", "shot code", "code"],
+  plate_path: ["plate_path", "plate", "path", "path to frames", "frames", "plate path", "input"],
+  colourspace: ["colourspace", "colorspace", "colour space", "color space", "input colourspace"],
+  first_frame: ["first_frame", "first frame", "first", "start", "start frame", "frame in"],
+  last_frame: ["last_frame", "last frame", "last", "end", "end frame", "frame out"],
+  tasks: ["tasks", "task", "task names", "task_names"],
+  task_description: ["task_description", "task description", "description", "cleanup description"],
+  notes: ["notes", "note", "comments"],
+};
+const STORE = "csstudio.batchcsv.v1";
+
+let rows = [];
+const $ = (id) => document.getElementById(id);
+const norm = (s) => String(s || "").trim().toLowerCase().replace(/[\s_\-]+/g, "");
+
+function newRow(extra = {}) {
+  return { shot: "", plate_path: "", colourspace: "auto", first_frame: "", last_frame: "", tasks: ["denoise"], task_description: "", notes: "", outputs: {}, ...extra };
+}
+
+// ---------------------------------------------------------------- output paths (as batch/run_batch.py resolves them)
+const defaultOutput = () => $("defaultOutput").value.trim() || DEFAULT_OUTPUT;
+const selectedTasks = (r) => TASKS.filter((t) => t.always || r.tasks.includes(t.id));
+const outputTemplate = (r, id) => ((r.outputs || {})[id] || "").trim() || defaultOutput();
+
+function outputBad(r, id) {
+  const tpl = outputTemplate(r, id);
+  const name = tpl.split("/").pop().replace(/v#+/g, "v1");
+  return !/\/$/.test(tpl) && !/(#+|%0\d+d|@+)/.test(name);
+}
+
+function plateName(plate) {
+  let stem = String(plate).trim().split(/[\\/]/).pop().replace(/\.[A-Za-z0-9]+$/, "");
+  stem = /(#+|%0\d+d|@+)/.test(stem) ? stem.replace(/(#+|%0\d+d|@+)/g, "") : stem.replace(/[._]\d{3,}$/, "");
+  return stem.replace(/[._\-]+$/, "") || stem;
+}
+function safeName(t) { return String(t).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "shot"; }
+
+function resolveOutput(r, id) {
+  let t = outputTemplate(r, id);
+  if (/\/$/.test(t)) t += "{shot}_{task}.####.exr";
+  const vars = { shot: safeName(r.shot), shot_name: r.shot, task: id, plate_name: plateName(r.plate_path), colourspace: r.colourspace };
+  t = t.replace(/\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, k) => (k in vars ? vars[k] : m));
+  if (!/^(\/|~)/.test(t)) {
+    const dir = r.plate_path.trim().replace(/[\\/][^\\/]*$/, "");
+    t = dir + "/" + t;
+  }
+  const out = [];
+  for (const part of t.split("/")) {
+    if (part === "..") { if (out.length > 1) out.pop(); }
+    else if (part !== "." && !(part === "" && out.length)) out.push(part);
+  }
+  return out.join("/") || "/";
+}
+
+
+function taskIdFor(name) {
+  const n = norm(name);
+  const hit = TASKS.find((t) => norm(t.id) === n || norm(t.label) === n || (n === "cleanup" && t.id === "cleanup") || (n === "lens" && t.id === "lens_distortion"));
+  return hit ? hit.id : name.trim();
+}
+
+function shotFromPath(p) {
+  const base = String(p).trim().split(/[\\/]/).pop() || "";
+  let stem = base.replace(/\.[A-Za-z0-9]+$/, "").replace(/[._]?(#+|%0\d+d|@+|\d{3,})$/, "");
+  const code = stem.match(/^([A-Za-z]{1,6}[_\-]?\d{2,5})/);
+  return code ? code[1] : stem || "shot";
+}
+
+// ---------------------------------------------------------------- CSV
+function parseCSV(text) {
+  const out = []; let row = []; let field = ""; let q = false;
+  text = text.replace(/^﻿/, "");
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
+      else field += c;
+    } else if (c === '"') q = true;
+    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === "\n" || c === "\r") {
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      row.push(field); out.push(row); row = []; field = "";
+    } else field += c;
+  }
+  if (field !== "" || row.length) { row.push(field); out.push(row); }
+  return out.filter((r) => r.some((v) => v.trim() !== ""));
+}
+
+function csvCell(v) {
+  v = v == null ? "" : String(v);
+  return /[",\n\r]/.test(v) || /^\s|\s$/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+
+function toCSV() {
+  const lines = [COLUMNS.join(",")];
+  for (const r of rows) {
+    const tasks = [...new Set(["denoise", ...r.tasks])].map((id) => (TASKS.find((t) => t.id === id) || { label: id }).label);
+    const outs = TASKS.map((t) => (t.always || r.tasks.includes(t.id) ? outputTemplate(r, t.id) : ((r.outputs || {})[t.id] || "")));
+    lines.push([r.shot, r.plate_path, r.colourspace, r.first_frame, r.last_frame, tasks.join(";"), r.task_description, r.notes, ...outs].map(csvCell).join(","));
+  }
+  return lines.join("\n") + "\n";
+}
+
+function importCSV(text) {
+  const table = parseCSV(text);
+  if (!table.length) throw new Error("The file is empty.");
+  const header = table[0].map((h) => h.trim().toLowerCase());
+  const idx = {};
+  for (const [field, aliases] of Object.entries(HEADER_ALIASES)) {
+    const i = header.findIndex((h) => aliases.includes(h));
+    if (i >= 0) idx[field] = i;
+  }
+  if (idx.plate_path == null && idx.shot == null) throw new Error("No 'shot' or 'plate_path' column found.");
+  const outIdx = {};  // task id -> column ("denoise_output" or "Denoise output")
+  for (const t of TASKS) {
+    const names = [t.id, t.label].map((n) => norm(n + " output"));
+    const i = table[0].findIndex((h) => names.includes(norm(h)));
+    if (i >= 0) outIdx[t.id] = i;
+  }
+  return table.slice(1).map((cells) => {
+    const get = (f) => (idx[f] == null ? "" : (cells[idx[f]] || "").trim());
+    const tasks = get("tasks").split(/[;,|\n]+/).map((s) => s.trim()).filter(Boolean).map(taskIdFor);
+    return newRow({
+      shot: get("shot") || shotFromPath(get("plate_path")),
+      plate_path: get("plate_path"),
+      colourspace: get("colourspace") || "auto",
+      first_frame: get("first_frame"), last_frame: get("last_frame"),
+      tasks: [...new Set(["denoise", ...tasks])],
+      task_description: get("task_description"), notes: get("notes"),
+      outputs: Object.fromEntries(Object.entries(outIdx)
+        .map(([id, i]) => [id, (cells[i] || "").trim()])
+        .filter(([, v]) => v && v !== defaultOutput())),
+    });
+  });
+}
+
+// ---------------------------------------------------------------- checks
+function problemsFor(r, i) {
+  const p = {};
+  if (!r.shot.trim()) p.shot = "Needs a shot name";
+  else if (rows.some((o, j) => j !== i && o.shot.trim() === r.shot.trim())) p.shot = "Duplicate shot name";
+  const path = r.plate_path.trim();
+  if (!path) p.plate_path = "Needs a plate path";
+  else if (!/^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(path)) p.plate_path = "Use an absolute path";
+  else if (!/(#+|%0\d+d|@+|\d+)\.(exr|dpx|tif|tiff|png|jpg|jpeg)$/i.test(path) && !/\.(mov|mp4|mxf|avi|mkv|m4v)$/i.test(path))
+    p.plate_path = "Expected plate.####.exr, a frame, or a video file";
+  const f = r.first_frame === "" ? null : Number(r.first_frame), l = r.last_frame === "" ? null : Number(r.last_frame);
+  if ((f != null && !Number.isInteger(f)) || (l != null && !Number.isInteger(l))) p.range = "Frames must be whole numbers";
+  else if (f != null && l != null && l < f) p.range = "Last frame is before first";
+  if (r.tasks.includes("cleanup") && !r.task_description.trim()) p.task_description = "Cleanup needs a description of what to remove";
+  const bad = selectedTasks(r).find((t) => outputBad(r, t.id));
+  if (bad) p.outputs = `${bad.label} output needs a #### frame token in its file name (or end it with / for a folder)`;
+  return p;
+}
+
+// ---------------------------------------------------------------- render
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k === "value") e.value = v ?? "";
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(k));
+  if ("value" in attrs) e.value = attrs.value ?? "";
+  return e;
+}
+
+function render() {
+  const body = $("rows");
+  const focused = document.activeElement && document.activeElement.dataset.key;
+  const sel = focused ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+  body.innerHTML = "";
+  const all = [];
+  rows.forEach((r, i) => {
+    const p = problemsFor(r, i);
+    Object.entries(p).forEach(([k, m]) => all.push(`${r.shot || "Row " + (i + 1)}: ${m}`));
+    const bind = (field, extra = {}) => ({
+      "data-key": `${i}:${field}`, value: r[field],
+      oninput: (e) => { r[field] = e.target.value; save(); refreshChecks(); },
+      ...extra,
+    });
+    const msg = (k) => (p[k] ? el("div", { class: "msg" }, p[k]) : null);
+    const cs = el("input", bind("colourspace", { type: "text", list: "csList", placeholder: "auto", title: "OCIO colourspace name; auto reads the file's colourspace" }));
+    const chips = el("div", { class: "chips" }, TASKS.map((t) => {
+      const on = t.always || r.tasks.includes(t.id);
+      return el("span", {
+        class: "chip" + (on ? " on" : "") + (t.always ? " locked" : ""),
+        title: t.always ? "Every shot is denoised first" : t.later ? "Saved in the CSV; skipped until its workflow is added" : "",
+        onclick: () => { if (t.always) return; r.tasks = on ? r.tasks.filter((x) => x !== t.id) : [...r.tasks, t.id]; save(); render(); },
+      }, t.label, t.later ? el("span", { class: "later" }, "soon") : null);
+    }));
+    const extraTasks = r.tasks.filter((id) => !TASKS.some((t) => t.id === id));
+    if (extraTasks.length) chips.append(...extraTasks.map((id) => el("span", { class: "chip on", title: "Not in the editor's task list; click to remove", onclick: () => { r.tasks = r.tasks.filter((x) => x !== id); save(); render(); } }, id + " ×")));
+    const tr = el("tr", { class: Object.keys(p).length ? "invalid" : "" },
+      el("td", { class: "idx" }, String(i + 1)),
+      el("td", {}, el("input", bind("shot", { type: "text", class: p.shot ? "err" : "", placeholder: "SH010" })), msg("shot")),
+      el("td", {}, el("input", bind("plate_path", { type: "text", class: "mono" + (p.plate_path ? " err" : ""), placeholder: "/plates/SH010/SH010_plate.####.exr", spellcheck: "false" })), msg("plate_path")),
+      el("td", {}, cs),
+      el("td", {}, el("div", { class: "range" },
+        el("input", bind("first_frame", { type: "number", placeholder: "first", class: p.range ? "err" : "" })), "–",
+        el("input", bind("last_frame", { type: "number", placeholder: "last", class: p.range ? "err" : "" }))), msg("range")),
+      el("td", {}, chips),
+      el("td", {}, el("textarea", bind("task_description", { rows: 1, class: p.task_description ? "err" : "", placeholder: "e.g. remove boom mic" })), msg("task_description")),
+      el("td", {}, el("textarea", bind("notes", { rows: 1 }))),
+      el("td", {}, el("div", { class: "outs" }, selectedTasks(r).flatMap((t) => [
+        el("label", {}, t.label),
+        el("input", {
+          type: "text", class: "mono" + (outputBad(r, t.id) ? " err" : ""), spellcheck: "false",
+          "data-key": `${i}:out:${t.id}`, value: (r.outputs || {})[t.id] || "", placeholder: defaultOutput(),
+          title: "Resolves to " + resolveOutput(r, t.id),
+          oninput: (e) => { r.outputs = { ...(r.outputs || {}), [t.id]: e.target.value }; e.target.title = "Resolves to " + resolveOutput(r, t.id); save(); refreshChecks(); updatePreview(); },
+        }),
+      ])), msg("outputs")),
+      el("td", { class: "col-act" },
+        el("button", { class: "ghost", title: "Duplicate", onclick: () => { rows.splice(i + 1, 0, { ...structuredClone(r), shot: r.shot ? r.shot + "_copy" : "" }); save(); render(); } }, "⧉"),
+        el("button", { class: "ghost danger", title: "Remove", onclick: () => { rows.splice(i, 1); save(); render(); } }, "✕")),
+    );
+    body.append(tr);
+  });
+  $("empty").hidden = rows.length > 0;
+  $("count").textContent = rows.length ? `${rows.length} shot${rows.length === 1 ? "" : "s"}` : "";
+  showProblems(all);
+  if (focused) {
+    const again = body.querySelector(`[data-key="${CSS.escape(focused)}"]`);
+    if (again) { again.focus(); try { again.setSelectionRange(...sel); } catch {} }
+  }
+  updateCmd();
+  updatePreview();
+}
+
+function updatePreview() {
+  const r = rows.find((x) => x.plate_path.trim());
+  const box = $("preview");
+  box.innerHTML = "";
+  if (!r) { box.textContent = "Add a plate path to preview where outputs go."; return; }
+  box.append(`${r.shot || "Row 1"} → `);
+  selectedTasks(r).forEach((t, k) => { if (k) box.append("  ·  "); box.append(`${t.label}: `, el("b", {}, resolveOutput(r, t.id))); });
+  box.append(el("div", {}, "v### becomes the next free version number when the batch runs."));
+}
+
+function refreshChecks() {
+  // Re-render only when the set of problems changes, so typing isn't interrupted.
+  const sig = JSON.stringify(rows.map((r, i) => problemsFor(r, i)));
+  if (sig !== refreshChecks.last) { refreshChecks.last = sig; render(); }
+}
+
+function showProblems(list) {
+  const ul = $("problems");
+  ul.innerHTML = "";
+  ul.className = "problems" + (list.length ? "" : " none");
+  if (!rows.length) { ul.append(el("li", {}, "Add shots to check them.")); ul.className = "problems none"; return; }
+  if (!list.length) ul.append(el("li", {}, "✓ Ready to export. The runner also checks the plates exist on disk."));
+  else list.forEach((m) => ul.append(el("li", {}, m)));
+}
+
+function updateCmd() {
+  const name = $("fileName").value.trim() || "shots.csv";
+  $("cmd").textContent = `python3 batch/run_batch.py ~/Downloads/${name} --dry-run\npython3 batch/run_batch.py ~/Downloads/${name}`;
+}
+
+// ---------------------------------------------------------------- persistence + actions
+function save() {
+  localStorage.setItem(STORE, JSON.stringify({ rows, fileName: $("fileName").value, defaultOutput: $("defaultOutput").value }));
+}
+function load() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORE) || "null");
+    if (d && Array.isArray(d.rows)) { rows = d.rows.map((r) => newRow(r)); $("fileName").value = d.fileName || "shots.csv"; }
+    if (d && d.defaultOutput) $("defaultOutput").value = d.defaultOutput;
+  } catch {}
+}
+function toast(text) {
+  const s = $("status"); s.textContent = text; s.classList.add("show");
+  clearTimeout(toast.t); toast.t = setTimeout(() => s.classList.remove("show"), 2200);
+}
+function readFile(file) {
+  file.text().then((text) => {
+    try {
+      const imported = importCSV(text);
+      if (rows.length && !confirmReplace()) rows.push(...imported); else rows = imported;
+      $("fileName").value = file.name; save(); render(); toast(`Imported ${imported.length} shot(s) from ${file.name}`);
+    } catch (e) { toast("Couldn't read CSV: " + e.message); }
+  });
+}
+// Avoid browser confirm() dialogs: imports replace the table when it has only an empty row.
+function confirmReplace() { return rows.length === 1 && !rows[0].shot && !rows[0].plate_path; }
+
+$("addBtn").onclick = () => {
+  const last = rows[rows.length - 1];
+  rows.push(newRow(last ? { colourspace: last.colourspace } : {}));
+  save(); render();
+  const inputs = $("rows").querySelectorAll('input[data-key$=":shot"]');
+  inputs[inputs.length - 1]?.focus();
+};
+$("pasteBtn").onclick = () => { $("pasteText").value = ""; $("pasteDlg").showModal(); $("pasteText").focus(); };
+$("pasteCancel").onclick = () => $("pasteDlg").close();
+$("pasteOk").onclick = () => {
+  const paths = $("pasteText").value.split(/\r?\n/).map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  const cs = rows.length ? rows[rows.length - 1].colourspace : "auto";
+  rows.push(...paths.map((p) => newRow({ shot: shotFromPath(p), plate_path: p, colourspace: cs })));
+  $("pasteDlg").close(); save(); render(); toast(`Added ${paths.length} shot(s)`);
+};
+$("importBtn").onclick = () => $("fileInput").click();
+$("fileInput").onchange = (e) => { if (e.target.files[0]) readFile(e.target.files[0]); e.target.value = ""; };
+$("exportBtn").onclick = () => {
+  let name = $("fileName").value.trim() || "shots.csv";
+  if (!/\.csv$/i.test(name)) name += ".csv";
+  const url = URL.createObjectURL(new Blob([toCSV()], { type: "text/csv" }));
+  const a = el("a", { href: url, download: name }); document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(`Exported ${name}`);
+};
+$("copyBtn").onclick = async () => {
+  try { await navigator.clipboard.writeText(toCSV()); toast("CSV copied"); } catch { toast("Clipboard not available here"); }
+};
+$("clearBtn").onclick = () => {
+  if ($("clearBtn").dataset.armed) { rows = []; save(); render(); delete $("clearBtn").dataset.armed; $("clearBtn").textContent = "Clear"; return; }
+  $("clearBtn").dataset.armed = "1"; $("clearBtn").textContent = "Click again to clear";
+  setTimeout(() => { delete $("clearBtn").dataset.armed; $("clearBtn").textContent = "Clear"; }, 3000);
+};
+$("fileName").oninput = () => { save(); updateCmd(); };
+$("defaultOutput").value = DEFAULT_OUTPUT;
+$("defaultOutput").oninput = () => { save(); refreshChecks(); updatePreview(); };
+$("defaultOutput").onchange = () => render();
+$("resetOutput").onclick = () => { $("defaultOutput").value = DEFAULT_OUTPUT; save(); render(); };
+
+const dz = document.body;
+dz.addEventListener("dragover", (e) => { e.preventDefault(); $("dropZone").classList.add("drop"); });
+dz.addEventListener("dragleave", (e) => { if (e.target === document.body || !e.relatedTarget) $("dropZone").classList.remove("drop"); });
+dz.addEventListener("drop", (e) => {
+  e.preventDefault(); $("dropZone").classList.remove("drop");
+  const f = e.dataTransfer.files[0];
+  if (f) readFile(f);
+});
+
+$("csList").append(...COLOURSPACES.map((c) => el("option", { value: c })));
+load();
+if (!rows.length) rows = [newRow()];
+render();
+</script>
+</body>
+</html>

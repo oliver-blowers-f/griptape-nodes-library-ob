@@ -1,4 +1,4 @@
-# OB TOOLING: MOV to EXR Sequence, EXR Shuffle and Denoise (NAFNet)
+# OB TOOLING: MOV to EXR Sequence, EXR Shuffle, Denoise (NAFNet), Lens Undistort (AnyCalib) and Model Runner
 
 Oliver Blowers' Griptape Nodes library for VFX prep. Nodes, all under **OB TOOLING** in the node picker:
 
@@ -7,6 +7,9 @@ Oliver Blowers' Griptape Nodes library for VFX prep. Nodes, all under **OB TOOLI
 | **MOV to EXR Sequence** | Converts a MOV (or any video or image sequence ffmpeg reads) into an OCIO colour-managed EXR sequence, optionally matched to a reference plate. |
 | **EXR Shuffle** | Routes channels between two EXR inputs, like Nuke's Shuffle2, with a wiring panel on the node. |
 | **Denoise (NAFNet)** | Denoises an EXR sequence or video with NAFNet, with a frequency wrap and edge protection. |
+| **Lens Undistort (AnyCalib)** | Estimates a plate's lens distortion from the footage itself, writes the undistorted plate with overscan, undistort/redistort STMaps, the lens as JSON and a Nuke script. |
+| **Model Runner** | Runs a PyTorch model described in `models/*.yaml` on an EXR sequence; picking a model rebuilds its settings. |
+| **Descriptor Prompt** / **Validate Model Descriptor** | Draft a new model descriptor with a Griptape Agent, then check it, pin its hashes and save it for review. |
 
 Saved workflows that use them go in [`workflows/`](workflows/).
 
@@ -23,7 +26,7 @@ Libraries To Register**, then restart Griptape Nodes.
 
 Griptape installs the pip dependencies (`numpy`, `OpenEXR`, `opencolorio`, `static-ffmpeg`,
 `torch`) into the library's own environment. ffmpeg is downloaded by `static-ffmpeg` on first
-run, and the NAFNet weights on the first denoise.
+run, the NAFNet weights on the first denoise and the AnyCalib weights on the first lens estimate.
 
 ## MOV to EXR Sequence
 
@@ -173,6 +176,120 @@ The weights (464 MB, MIT licence) download once to `~/.cache/ob_tooling/models` 
 `weights_path` to a local `NAFNet-SIDD-width64.pth`. The device is auto-picked: CUDA, then Apple
 Metal, then CPU. Set `max_frames` to 1 to tune settings on a single frame first. Lower `tile_size`
 if you run out of memory.
+
+## Lens Undistort (AnyCalib)
+
+Estimates a plate's lens distortion from the footage itself (no grid needed) and removes it.
+
+```text
+denoise.####.exr → [Lens Undistort (AnyCalib)] → output_path (lens_undistort_v001/lens_undistort.####.exr)
+                                                 undistort_stmap, redistort_stmap, lens_json, nuke_script
+```
+
+How it works:
+
+1. **Estimate.** `sample_frames` frames (5 by default), spread over the shot, are shown to
+   [AnyCalib](https://github.com/javrtg/AnyCalib) (ICCV 2025) through the ACES SDR view, since it was
+   trained on ordinary photos. It predicts a ray for every pixel and fits a Brown-Conrady radial
+   lens (`camera_model`, default `simple_radial:1` = one focal length and k1; more terms were much less steady in tests). The median of the
+   frames' estimates is used for the whole shot, so zooms that change mid-shot aren't handled.
+   `centred_lens` (on) keeps the lens centre at the middle of the frame, which is steadier; turn it
+   off for cropped or off-centre plates.
+2. **Undistort.** Every channel of every frame is resampled (bicubic) with the same map. The
+   undistorted plate keeps the plate's focal length and format, so it lines up with the original;
+   anything pushed outside the frame is kept as **overscan** (the EXR data window grows past the
+   display window, which Nuke shows as the bounding box). Turn `overscan` off to crop to format.
+3. **STMaps.** `*_undistort_stmap.exr` (plate → undistorted) and `*_redistort_stmap.exr`
+   (undistorted → back to the plate's lens), 32-bit float, Nuke convention: s and t from 0 to 1
+   across the plate's format, t = 0 at the bottom, in the red and green channels. Use them with an
+   STMap node (`uv` = rgb) and read them with **raw** on. Half float isn't precise enough for STMaps.
+4. **Lens JSON and Nuke script.** `*_lens.json` holds the lens, per-frame estimates and an OpenCV
+   camera matrix and `distCoeffs` (`cv2.undistort` compatible). `*_lens.nk` (also the `nuke_script`
+   output) has the plate going through two undistort → redistort chains: one with the STMaps, one
+   with native LensDistortion nodes (Undistort and Redistort). Nuke's model differs slightly from
+   AnyCalib's, so its k0/k1 are a least-squares fit (the fit error is on the script's sticky note),
+   and a Merge (difference) compares the two undistorts so you can see they agree. The STMaps are
+   the exact version. It also has a Read of the undistorted EXRs Griptape wrote.
+
+To reuse a lens for other shots with the same lens and format, set `lens_file` to an earlier
+`*_lens.json`; nothing is estimated then. Set `write_undistorted` off to only write the maps.
+
+The AnyCalib weights (1.3 GB each, Apache-2.0) download once to `~/.cache/ob_tooling/models`
+(`anycalib_dist`, the default, or `anycalib_gen`), or set
+`weights_path`. One estimate takes a second or two per frame on a laptop CPU.
+
+**How accurate is it?** Tested on 960x540 photos warped with a known lens (no real plates yet):
+
+- Strong barrel (k1 = -0.18, about 60 px at the corners): mean error 1 to 2 px with the defaults,
+  so a good start.
+- Mild or no distortion (most cinema lenses): unreliable. It reported 17 to 70 px of corner
+  distortion on images that had none, sometimes the wrong way round, worst on close-ups with no
+  straight lines.
+
+So check every result (straight lines should come out straight; `lens_summary` and the per-frame
+`k1 range` in the status show how sure it was), and use lens grids or Nuke's LensDistortion where
+the distortion is subtle or must be exact.
+
+## Model Runner
+
+Runs any model that has a descriptor in `models/` on an EXR sequence. Pick a model in the
+`model` dropdown and the node rebuilds its **Model settings** group from the descriptor. Saved
+workflows keep those settings, their sliders and any wires into them. Picking a different model
+removes the old settings and the wires into them.
+
+- **image_to_image** models (denoise, restore) replace RGB. `mix` blends back to the source.
+- **image_to_matte** models (roto) write the matte as `<layer>.A` (layer `matte` by default).
+  `matte_to_alpha` also writes it into the main A channel.
+- Every other channel and the header are kept, frame numbers stay the same, and the model and its
+  settings are written to the header (`prepbuddy/model`, `prepbuddy/modelSettings`).
+- Frames are converted from `input_colorspace` (auto reads the EXR's `colorspace` attribute) into
+  the colourspace the descriptor asks for, and back for image models.
+- `device` auto picks CUDA, then Apple Metal (MPS), then CPU. Layers MPS can't run fall back to
+  the CPU (`PYTORCH_ENABLE_MPS_FALLBACK=1`), and GPU memory is freed after each run.
+- Video isn't read directly: run MOV to EXR Sequence first.
+
+Models shipped in `models/`:
+
+| id | What | Download |
+| --- | --- | --- |
+| `luma-key` | Soft luminance key. Built in, for checking the node works | none |
+| `nafnet-sidd-w64` | NAFNet denoise, identical to the Denoise (NAFNet) node | 464 MB, shared with Denoise |
+
+`models/drafts/birefnet.yaml` (BiRefNet foreground matte, MIT) is a draft: run it through Validate
+Model Descriptor to pin its commit, then move it up to `models/`. On first run it installs
+`transformers`, `timm`, `kornia` and `einops` into the library's venv and downloads about 900 MB.
+
+### Descriptors
+
+One YAML file per model. The format is documented at the top of
+`ob_tools/core/model_runner/descriptor.py`; `models/nafnet-sidd-w64.yaml` is a full example.
+Safety rules the loader enforces:
+
+- Only descriptors in `models/` (or folders in `$OB_TOOLING_DESCRIPTORS`) are offered. Drafts aren't.
+- `entry` must be a wrapper inside this library (`ob_tools.models.*`), so the code that runs is code you reviewed.
+- Weight files need a sha256; Hugging Face sources need a 40-character commit. `trust_remote_code` is only allowed with a pinned commit.
+- `extra_pip` packages must be on the allowed list in `descriptor.py`.
+- Weights download once to `~/.cache/ob_tooling/models` (or `$OB_TOOLING_MODELS`) and are re-checked against their hash.
+
+A wrapper is a module in `ob_tools/models/` with `load(resolved, device, dtype)` returning
+`fn(image, **params)`: `image` is (H, W, 3) float32 in the descriptor's colourspace and the result is
+(H, W, 3) or a (H, W) matte. See `nafnet_entry.py`, `birefnet_entry.py` and the generic
+`torchscript_entry.py`, which runs any TorchScript file without new code.
+
+### Drafting descriptors with an Agent
+
+    Descriptor Prompt  ->  Agent (prompt)  ->  Validate Model Descriptor (descriptor_text)
+
+1. **Descriptor Prompt**: give it a Hugging Face or GitHub link and what you want the model for. It
+   reads the model card and file list and builds a prompt with the descriptor format, the wrappers
+   that exist and the rules.
+2. **Agent** (Griptape's own node): drafts the YAML. It is told never to write hashes or commits.
+3. **Validate Model Descriptor**: checks the draft, looks up the real Hugging Face commit and
+   downloads url files to hash them itself, flags a missing wrapper, a licence mismatch or a reused
+   id, and saves the result to `models/drafts/<id>.yaml`.
+4. You review the draft, move it up to `models/` and commit it. Until then the Model Runner won't offer it.
+
+When the agent marks `# NEEDS WRAPPER`, the model needs a small wrapper in `ob_tools/models/` first.
 
 ## Inputs from Start Flow and Nuke
 

@@ -71,3 +71,35 @@ def test_mov_to_exr_takes_a_start_flow_sequence(ffmpeg_bins, tmp_path):
     r = OpenEXR.File(str(files[0]), separate_channels=True).channels()["R"].pixels.astype(np.float32)
     assert 0.18 < float(r.mean()) < 0.24  # sRGB mid grey in ACEScg
     assert "assumed sRGB" in out["result_details"]
+
+
+def test_frame_path_and_pattern_destination(tmp_path):
+    import pytest
+
+    from ob_tools.core.paths import PatternDestination, frame_path
+
+    assert frame_path("/o/sh.####.exr", 7) == "/o/sh.0007.exr"
+    assert frame_path("/o/sh.%05d.exr", 1001) == "/o/sh.01001.exr"
+    assert frame_path("/o/sh_@@@.exr", 12) == "/o/sh_012.exr"
+    dest = PatternDestination(str(tmp_path / "a" / "b" / "x.####.exr"))
+    assert dest.entry(1001).resolve() == str(tmp_path / "a" / "b" / "x.1001.exr")
+    assert (tmp_path / "a" / "b").is_dir()
+    with pytest.raises(ValueError):
+        PatternDestination("rel/x.####.exr")
+    with pytest.raises(ValueError):
+        PatternDestination(str(tmp_path / "x.exr"))
+
+
+def test_sequence_as_json_text():
+    import json
+
+    seq = {
+        "entries": [{"number": 1786, "padded_number": "1786", "path": "/a/_source/00_HD_0020_1786.exr"}],
+        "first": 1786,
+        "padding": 4,
+        "pattern": "00_HD_0020_####.exr",
+        "directory": "/a/_source",
+    }
+    assert coerce_path(json.dumps(seq)) == "/a/_source/00_HD_0020_####.exr"
+    assert coerce_path(json.dumps([{"path": "/a/x.1001.exr"}, {"path": "/a/x.1002.exr"}])) == "/a/x.####.exr"
+    assert coerce_path("{not json") == "{not json"

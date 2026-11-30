@@ -26,7 +26,7 @@ from griptape_nodes.utils.async_utils import to_thread
 from static_ffmpeg import run  # type: ignore[import-untyped]
 
 from ob_tools.core import colour, exr, reference, video
-from ob_tools.core.paths import coerce_path
+from ob_tools.core.paths import PatternDestination, coerce_path
 
 logger = logging.getLogger("griptape_nodes")
 
@@ -306,6 +306,17 @@ class MovToEXR(SuccessFailureNode):
             default_filename="plate.exr",
         )
         self._output_sequence.add_parameter()
+        self._output_file_param = ParameterString(
+            name="output_file",
+            default_value="",
+            tooltip=(
+                "Optional absolute #### path to write the frames to exactly, e.g. /shots/sh010/prep/denoise/v001/"
+                "sh010_denoise.####.exr (existing frames are overwritten). Empty writes a new versioned folder in "
+                "the project's outputs, named by output_sequence. The batch runner sets this."
+            ),
+            allowed_modes={ParameterMode.INPUT, ParameterMode.PROPERTY},
+        )
+        self.add_parameter(self._output_file_param)
 
         self._create_status_parameters(
             result_details_tooltip="Details about the conversion",
@@ -525,7 +536,8 @@ class MovToEXR(SuccessFailureNode):
         out_w, out_h = (reformat.width, reformat.height) if reformat else (info.width, info.height)
 
         try:
-            destination = self._output_sequence.build_sequence()
+            output_file = coerce_path(self.get_parameter_value(self._output_file_param.name))
+            destination = PatternDestination(output_file) if output_file else self._output_sequence.build_sequence()
         except Exception as e:
             self._on_fail(f"Could not set up the output folder: {e}")
             return

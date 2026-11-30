@@ -175,6 +175,48 @@ def _write_plate(directory: Path, frames: range) -> Path:
     return directory / "plate.####.exr"
 
 
+def test_node_writes_to_output_file_when_set(tmp_path):
+    plate = _write_plate(tmp_path / "plate", range(1009, 1012))
+    target = tmp_path / "shot" / "prep" / "denoise" / "v003" / "sh010_denoise.####.exr"
+    stale = target.parent / "sh010_denoise.1009.exr"
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"old")
+    node = _make_node()
+    node.set_parameter_value("input", str(plate))
+    node.set_parameter_value("output_file", str(target))
+    node.set_parameter_value("start_frame", 1)
+    node.set_parameter_value("max_frames", 2)
+    build = MagicMock()
+    node._output_sequence.build_sequence = build
+    with (
+        patch.object(nafnet, "ensure_weights", return_value=Path("fake.pth")),
+        patch.object(nafnet, "load", return_value=BoxBlur()),
+    ):
+        asyncio.run(node.aprocess())
+
+    out = node.parameter_output_values
+    assert out["was_successful"], out.get("result_details")
+    build.assert_not_called()  # the project's versioned folder isn't used
+    assert out["output_path"] == str(target)
+    assert sorted(f.name for f in target.parent.glob("*.exr")) == [
+        "sh010_denoise.1009.exr",  # untouched: outside the frame range
+        "sh010_denoise.1010.exr",
+        "sh010_denoise.1011.exr",
+    ]
+    assert stale.read_bytes() == b"old"
+
+
+def test_node_rejects_relative_output_file(tmp_path):
+    plate = _write_plate(tmp_path / "plate", range(1, 2))
+    node = _make_node()
+    node.set_parameter_value("input", str(plate))
+    node.set_parameter_value("output_file", "relative/out.####.exr")
+    _run(node, tmp_path / "out")
+    out = node.parameter_output_values
+    assert not out["was_successful"]
+    assert "absolute" in out["result_details"]
+
+
 def test_node_denoises_an_exr_sequence(tmp_path):
     plate = _write_plate(tmp_path / "plate", range(1009, 1012))
     node = _make_node()

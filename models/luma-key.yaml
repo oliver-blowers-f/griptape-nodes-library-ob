@@ -1,0 +1,17 @@
+# A built-in soft luminance key. Needs no download: use it to try the Model Runner node.
+id: luma-key
+name: Matte (luma key, built in)
+description: Soft key from luminance. A quick check that the node, colour and EXR layers work.
+license: MIT (OB TOOLING)
+source: {kind: none}
+entry: ob_tools.models.examples:luma_key
+devices: [mps, cuda, cpu]
+io:
+  kind: image_to_matte
+  colourspace: ACEScct
+  clip: [0, 1]
+  output_layer: matte
+params:
+  - {name: low, type: float, default: 0.2, min: 0, max: 1, help: "Luma below this is 0"}
+  - {name: high, type: float, default: 0.6, min: 0, max: 1, help: "Luma above this is 1"}
+  - {name: invert, type: bool, default: false}

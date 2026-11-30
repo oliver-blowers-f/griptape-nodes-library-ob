@@ -1,0 +1,3 @@
+shot,plate_path,colourspace,first_frame,last_frame,tasks,task_description,notes,denoise_output,lens_distortion_output,key_output,roto_output,cleanup_output
+TEST010,/Users/oliver/Documents/GriptapeNodes/Testing/inputs/images/Griptape2__input_####.exr,auto,1786,1788,Denoise,,3-frame smoke test on the Griptape test plate,,,,,
+TEST020,/Users/oliver/Documents/GriptapeNodes/Testing/inputs/images/Griptape2__input_####.exr,ACEScg,1795,1796,Denoise;Lens Distortion;Cleanup/Prep,remove the boom mic top left,Lens and Cleanup are skipped until their workflows exist,,,,,

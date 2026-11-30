@@ -1,0 +1,264 @@
+"""Run one saved Griptape Nodes workflow headless, with inputs and node overrides from a JSON job file.
+
+This runs inside the Griptape Nodes engine's Python (run_batch.py finds it and launches this script
+once per shot and task). It does what a saved workflow's own `__main__` does, plus two things a batch
+needs:
+
+* it can set any node's parameter after the workflow is built (`set`), e.g. the Denoise node's
+  output path per shot, without editing or re-saving the workflow;
+* it clears the End Flow values the workflow was saved with, so a failed run can't hand back the
+  previous run's output paths.
+
+Job file (written by run_batch.py):
+
+    {
+      "workflow": "/abs/path/workflow.py",
+      "project": null,                         # optional griptape-nodes-project.yml
+      "inputs": {"Start Flow": {"input": {"$sequence": "/plates/sh010.####.exr", "first": 1001}}},
+      "set":    {"Denoise (NAFNet)": {"output_file": "/shots/sh010/prep/denoise/v001/sh010_denoise.####.exr"}},
+      "result": "/abs/path/result.json"
+    }
+
+A value written as {"$sequence": path, "first": n, "last": n} becomes a Griptape `Sequence` of the
+frames on disk (for Start Flow inputs typed Sequence). {"$frame_index": path, "first": n} and
+{"$frame_count": path, "first": n, "last": n} become ints (see frame_range_values). Anything else is
+passed through as is.
+
+Usage: <griptape python> gtn_run_workflow.py job.json
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import logging
+import os
+import re
+import sys
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+_FRAME_TOKEN = re.compile(r"(#+|%0(\d+)d|@+)")
+_DIGITS_BEFORE_EXT = re.compile(r"(\d+)(\.[A-Za-z0-9]+)$")
+
+
+# --------------------------------------------------------------------------- sequences (no engine)
+
+
+def split_pattern(path: str) -> tuple[str, str, str, int] | None:
+    """'/d/plate.####.exr' -> ('/d', 'plate.', '.exr', 4). Also takes %04d, @@@@ and a single frame."""
+    directory, name = os.path.split(path)
+    m = _FRAME_TOKEN.search(name)
+    if m:
+        token = m.group(1)
+        padding = int(m.group(2)) if m.group(2) else len(token)
+        return directory, name[: m.start()], name[m.end() :], padding
+    m = _DIGITS_BEFORE_EXT.search(name)
+    if m:  # a single frame such as plate.1001.exr stands for its whole sequence
+        return directory, name[: m.start(1)], m.group(2), len(m.group(1))
+    return None
+
+
+def sequence_dict(path: str, first: int | None = None, last: int | None = None) -> dict[str, Any]:
+    """The frames of `path` on disk as the fields of a Griptape `Sequence` (a movie is one entry)."""
+    parts = split_pattern(path)
+    if parts is None:
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Plate not found: {path}")
+        directory, name = os.path.split(path)
+        return {
+            "entries": [{"number": 0, "padded_number": "0", "path": path}],
+            "first": 0, "last": 0, "discovered_first": 0, "discovered_last": 0,
+            "padding": 0, "pattern": name, "directory": directory,
+            "policy": "skip", "present_numbers": [0],
+        }  # fmt: skip
+    directory, prefix, suffix, padding = parts
+    frame_re = re.compile(re.escape(prefix) + r"(-?\d+)" + re.escape(suffix) + r"$")
+    found: dict[int, str] = {}
+    try:
+        names = os.listdir(directory or ".")
+    except FileNotFoundError as e:
+        raise FileNotFoundError(f"Plate folder not found: {directory}") from e
+    for name in names:
+        m = frame_re.match(name)
+        if m and len(m.group(1).lstrip("-")) >= padding:
+            found[int(m.group(1))] = os.path.join(directory, name)
+    if not found:
+        raise FileNotFoundError(f"No frames on disk for {path}")
+    discovered_first, discovered_last = min(found), max(found)
+    numbers = sorted(n for n in found if (first is None or n >= first) and (last is None or n <= last))
+    if not numbers:
+        raise FileNotFoundError(
+            f"No frames of {path} in {first}-{last} (on disk: {discovered_first}-{discovered_last})"
+        )
+    return {
+        "entries": [{"number": n, "padded_number": str(n).zfill(padding), "path": found[n]} for n in numbers],
+        "first": numbers[0],
+        "last": numbers[-1],
+        "discovered_first": discovered_first,
+        "discovered_last": discovered_last,
+        "padding": padding,
+        "pattern": prefix + "#" * padding + suffix,
+        "directory": directory,
+        "policy": "skip",
+        "present_numbers": numbers,
+    }
+
+
+def to_jsonable(value: Any) -> Any:
+    """Make End Flow outputs JSON-safe; Sequences and file artifacts keep a `path` the runner can use."""
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if isinstance(value, dict):
+        return {str(k): to_jsonable(v) for k, v in value.items()}
+    if isinstance(value, list | tuple | set):
+        return [to_jsonable(v) for v in value]
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    pattern, directory = getattr(value, "pattern", None), getattr(value, "directory", None)
+    if isinstance(pattern, str) and pattern:
+        out = {"path": os.path.join(str(directory or ""), pattern), "type": type(value).__name__}
+        for attr in ("first", "last"):
+            if isinstance(getattr(value, attr, None), int):
+                out[attr] = getattr(value, attr)
+        entries = getattr(value, "entries", None)
+        if isinstance(entries, list):
+            out["frames"] = len(entries)
+        return out
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        try:
+            return to_jsonable(dump(mode="json"))
+        except Exception:  # noqa: BLE001
+            pass
+    for attr in ("location", "path", "value"):
+        inner = getattr(value, attr, None)
+        if isinstance(inner, str | os.PathLike):
+            return {"path": os.fspath(inner), "type": type(value).__name__}
+    return repr(value)
+
+
+# --------------------------------------------------------------------------- engine side
+
+
+def frame_range_values(value: dict[str, Any]) -> int | None:
+    """{"$frame_index": plate, "first": n} -> position of frame n among the plate's frames on disk (0 if no n);
+    {"$frame_count": plate, "first": n, "last": m} -> number of frames in n-m (0, meaning all, if no range).
+
+    For nodes such as Denoise (NAFNet) that rescan the plate on disk and take a start index and a frame
+    count rather than the Sequence's own entries."""
+    first, last = value.get("first"), value.get("last")
+    if "$frame_index" in value:
+        if first is None:
+            return 0
+        seq = sequence_dict(value["$frame_index"])
+        return sorted(e["number"] for e in seq["entries"]).index(
+            sequence_dict(value["$frame_index"], first, None)["first"]
+        )
+    if "$frame_count" in value:
+        if first is None and last is None:
+            return 0
+        return len(sequence_dict(value["$frame_count"], first, last)["entries"])
+    return None
+
+
+def _decode(value: Any) -> Any:
+    if isinstance(value, dict) and ("$frame_index" in value or "$frame_count" in value):
+        return frame_range_values(value)
+    if isinstance(value, dict) and "$sequence" in value:
+        from griptape_nodes.common.sequences.models import Sequence
+
+        return Sequence(**sequence_dict(value["$sequence"], value.get("first"), value.get("last")))
+    return value
+
+
+async def _run(job: dict[str, Any]) -> dict[str, Any]:
+    from griptape_nodes.bootstrap.workflow_executors.local_workflow_executor import LocalWorkflowExecutor
+    from griptape_nodes.exe_types.node_types import EndNode
+    from griptape_nodes.retained_mode.events.parameter_events import SetParameterValueRequest
+    from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+    workflow_path = str(Path(job["workflow"]).resolve())
+    spec = importlib.util.spec_from_file_location("gtn_batch_workflow", workflow_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Can't import workflow {workflow_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not hasattr(module, "build_workflow"):
+        raise RuntimeError(f"{workflow_path} has no build_workflow(); save it again from Griptape Nodes.")
+
+    project = job.get("project")
+    executor = LocalWorkflowExecutor(
+        project_file_path=Path(project) if project else None,
+        skip_library_loading=True,
+        workflows_to_register=[workflow_path],
+    )
+    flow_input = {node: {p: _decode(v) for p, v in params.items()} for node, params in job.get("inputs", {}).items()}
+
+    async with executor:
+        GriptapeNodes.ContextManager().push_workflow(file_path=workflow_path)
+        await module.build_workflow()
+
+        for node_name, params in job.get("set", {}).items():
+            for param, value in params.items():
+                result = await GriptapeNodes.ahandle_request(
+                    SetParameterValueRequest(parameter_name=param, node_name=node_name, value=_decode(value))
+                )
+                if result.failed():
+                    raise RuntimeError(
+                        f"Couldn't set {node_name}.{param} = {value!r}: {getattr(result, 'result_details', result)}"
+                    )
+
+        # Forget the outputs the workflow was saved with (they point at the last interactive run).
+        flow = GriptapeNodes.ContextManager().get_current_flow()
+        for node in flow.nodes.values():
+            if isinstance(node, EndNode):
+                for param in list(node.parameter_output_values):
+                    if param not in ("exec_in",):
+                        node.parameter_output_values.pop(param, None)
+                for param in list(node.parameter_values):
+                    if param not in ("exec_in",):
+                        node.parameter_values.pop(param, None)
+
+        await executor.arun(flow_input=flow_input)
+        return executor.output or {}
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(__doc__)
+        return 2
+    job = json.loads(Path(argv[1]).read_text())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    started = time.time()
+    record: dict[str, Any] = {"ok": False, "workflow": job.get("workflow"), "started": started}
+    try:
+        output = asyncio.run(_run(job))
+        record["output"] = to_jsonable(output)
+        failed = [
+            f"{node}: {values.get('result_details') or 'failed'}"
+            for node, values in output.items()
+            if isinstance(values, dict) and values.get("was_successful") is False
+        ]
+        record["ok"] = not failed
+        if failed:
+            record["error"] = "; ".join(str(f) for f in failed)
+    except BaseException as e:  # noqa: BLE001 - report every failure to the runner
+        record["error"] = f"{type(e).__name__}: {e}"
+        record["traceback"] = traceback.format_exc()
+        traceback.print_exc()
+    record["seconds"] = round(time.time() - started, 1)
+    result_path = job.get("result")
+    if result_path:
+        Path(result_path).write_text(json.dumps(record, indent=2, default=str))
+    print("GTN_BATCH_RESULT " + json.dumps({"ok": record["ok"], "error": record.get("error")}))
+    sys.stdout.flush()
+    # The engine can leave worker threads behind; don't let them keep the process alive.
+    os._exit(0 if record["ok"] else 1)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
