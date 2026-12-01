@@ -1,0 +1,42 @@
+diff --git a/dino_sam2_library/dino_sam_2_video_detector.py b/dino_sam2_library/dino_sam_2_video_detector.py
+index 86542ff..eaa97dc 100644
+--- a/dino_sam2_library/dino_sam_2_video_detector.py
++++ b/dino_sam2_library/dino_sam_2_video_detector.py
+@@ -13,6 +13,7 @@ from griptape_nodes.exe_types.core_types import Parameter, ParameterMode
+ from griptape_nodes.exe_types.node_types import AsyncResult, ControlNode
+ from griptape_nodes.exe_types.param_components.log_parameter import LogParameter
+ from griptape_nodes.exe_types.param_components.project_file_parameter import ProjectFileParameter
++from griptape_nodes.traits.options import Options
+ from huggingface_hub import hf_hub_download  # pyright: ignore[reportMissingImports]
+ from sam2.build_sam import HF_MODEL_ID_TO_FILENAMES, build_sam2_video_predictor  # type: ignore[reportMissingImports]
+ 
+@@ -84,6 +85,18 @@ class DinoSam2VideoDetector(ControlNode):
+             )
+         )
+ 
++        # OB TOOLING local patch: choose the device (Apple GPU can be very slow for SAM2 video).
++        self.add_parameter(
++            Parameter(
++                name="device",
++                input_types=["str"],
++                type="str",
++                default_value="auto",
++                tooltip="Where to run DINO + SAM2: auto (best available), cpu, mps (Apple GPU) or cuda.",
++                traits={Options(choices=["auto", "cpu", "mps", "cuda"])},
++            )
++        )
++
+         self.add_parameter(
+             Parameter(
+                 name="output_video",
+@@ -166,7 +179,9 @@ class DinoSam2VideoDetector(ControlNode):
+                 local_files_only=True,
+             )
+ 
+-            device = get_best_device()
++            device_choice = str(self.get_parameter_value("device") or "auto").lower()
++            device = get_best_device() if device_choice == "auto" else torch.device(device_choice)
++            self.log_params.append_to_logs(f"Using device: {device}\n")
+             sam2_predictor = build_sam2_video_predictor(
+                 config_file=sam2_config_name, ckpt_path=sam2_ckpt_path, device=device
+             )
