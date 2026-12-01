@@ -5,10 +5,10 @@
 2. `crop_object`: per object, join SAM's mask videos into one matte per frame, find a padded box
    around it for the whole shot, and write that box of the plate as an MP4 for the video edit model.
 3. `make_element`: per object, bring the edited video back to scene-linear, keep it only inside the
-   object's (grown, softened) matte, match its colour to the plate around the matte, and write it as a
-   premultiplied RGBA element sequence.
-4. `merge`: write the multilayer cleanup EXR (comp, PLATE, MATTES, one layer per element) and a Nuke
-   script. Objects with no element (failed or skipped) are left out and reported.
+   parts of the object's matte that the edit changed (grown and softened), match its colour to the
+   plate around the matte, and write it as a premultiplied RGBA element sequence.
+4. `merge`: write the multilayer cleanup EXR (comp, PLATE, one RGBA layer per element, whose alpha is
+   its matte) and a Nuke script. Objects with no element (failed or skipped) are left out and reported.
 """
 
 from __future__ import annotations
@@ -469,6 +469,35 @@ def _ring_gain(plate: np.ndarray, edit: np.ndarray, ring: np.ndarray) -> np.ndar
     return np.clip(gain, 0.5, 2.0).astype(np.float32)
 
 
+def changed_parts(  # noqa: PLR0913
+    mask: np.ndarray,
+    box: masks.Box,
+    scale_x: float,
+    scale_y: float,
+    edit_display: np.ndarray,
+    plate_display: np.ndarray,
+    min_change: float,
+) -> tuple[np.ndarray, int]:
+    """The parts of a (proxy) mask that the edit actually changed, at full res over `box`.
+
+    The text-prompted mask often holds more than the object asked for (G-DINO finds both buoys for
+    "left buoy"). The edit model only removes the one in its prompt, so each separate blob is kept
+    only if the edit differs from the plate there by at least `min_change` (display 0-1, mean of
+    RGB). A single blob is always kept; if no blob changed enough, the one that changed most is.
+    Returns (mask, number of blobs left out).
+    """
+    parts = [sample_mask(p, box, scale_x, scale_y) >= 0.5 for p in masks.components(mask)]
+    parts = [p for p in parts if p.any()]
+    if not parts:
+        return np.zeros((box.height, box.width), bool), 0
+    if len(parts) == 1 or min_change <= 0:
+        return np.logical_or.reduce(parts), 0
+    diff = np.abs(np.asarray(edit_display, np.float32) - np.asarray(plate_display, np.float32)).mean(axis=-1)
+    scores = [float(diff[p].mean()) for p in parts]
+    keep = [p for p, s in zip(parts, scores, strict=True) if s >= min_change] or [parts[int(np.argmax(scores))]]
+    return np.logical_or.reduce(keep), len(parts) - len(keep)
+
+
 def make_element(  # noqa: PLR0913
     job: Job,
     name: str,
@@ -479,8 +508,13 @@ def make_element(  # noqa: PLR0913
     grow: int = 6,
     softness: int = 8,
     colour_match: bool = True,
+    min_change: float = 0.04,
 ) -> tuple[str, str]:
-    """Write the object's cleanup element sequence. Returns (#### pattern, note)."""
+    """Write the object's cleanup element sequence. Returns (#### pattern, note).
+
+    The element's alpha is its matte: only the parts of the mask the edit changed (see changed_parts),
+    grown and softened.
+    """
     crop, stack = _load_crop(job, name)
     box = masks.Box(*crop.box)
     _, _, n_edit = media.probe_size(ffprobe, edited_video)
@@ -491,19 +525,22 @@ def make_element(  # noqa: PLR0913
     note = ""
     if len(edits) != len(job.frames):
         note = f"edited video has {len(edits)} frames for {len(job.frames)} plate frames; matched by time"
-    _, inv = view_processors(job)
+    fwd, inv = view_processors(job)
     w, h = job.data_size
     sx, sy = w / job.proxy_size[0], h / job.proxy_size[1]
     pattern = element_pattern(job, name)
     gains = []
+    left_out = 0
     for i, (number, path) in enumerate(job.frames):
         header, plate = read_plate(path)
-        m = sample_mask(stack[i], box, sx, sy) >= 0.5
+        plate_box = masks.crop(plate, box)
+        plate_display = djob.apply_rgb(fwd, plate_box.copy())
+        m, dropped = changed_parts(stack[i], box, sx, sy, edits[index[i]], plate_display, min_change)
+        left_out += dropped > 0
         hard = masks.dilate(m, grow)
         matte = masks.feather(hard, softness) if softness else hard
         matte = np.maximum(matte, hard * (matte > 0))  # keep the grown core solid
         edit = djob.apply_rgb(inv, edits[index[i]].copy())
-        plate_box = masks.crop(plate, box)
         if colour_match:
             ring = masks.dilate(hard, max(8, softness * 2)) - masks.dilate(hard, softness)
             g = _ring_gain(plate_box, edit, ring)
@@ -518,6 +555,10 @@ def make_element(  # noqa: PLR0913
         out = Path(frame_path(pattern, number))
         out.parent.mkdir(parents=True, exist_ok=True)
         OpenEXR.File(hdr, {"RGBA": rgba.astype(dtype)}).write(str(out))
+    if left_out:
+        note = "; ".join(
+            filter(None, [note, f"left out mask parts the edit didn't change on {left_out} frame(s) (other objects)"])
+        )
     if gains:
         g = np.mean(gains, axis=0)
         note = "; ".join(
@@ -562,12 +603,9 @@ def merge(job: Job, *, drop: list[str] | None = None) -> MergeResult:
     for number, path in job.frames:
         header, plate = read_plate(path)
         elements: dict[str, np.ndarray] = {}
-        mattes: dict[str, np.ndarray] = {}
         for n in used:
             e = OpenEXR.File(frame_path(element_pattern(job, n), number), separate_channels=True).channels()
-            rgba = np.stack([np.asarray(e[c].pixels, np.float32) for c in ("R", "G", "B", "A")], axis=-1)
-            elements[n] = rgba
-            mattes[n] = rgba[..., 3]
+            elements[n] = np.stack([np.asarray(e[c].pixels, np.float32) for c in ("R", "G", "B", "A")], axis=-1)
         hdr = dict(header)
         hdr["prepbuddy/cleanupObjects"] = "; ".join(o.describe() for o in job.cleanup_objects() if o.name in used)
         hdr["prepbuddy/source"] = str(path)
@@ -575,7 +613,6 @@ def merge(job: Job, *, drop: list[str] | None = None) -> MergeResult:
             Path(frame_path(job.output_pattern, number)),
             plate,
             elements,
-            mattes,
             header=hdr,
             pixel_type=job.pixel_type,
             compression=job.compression,

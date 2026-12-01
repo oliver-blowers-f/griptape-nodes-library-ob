@@ -1,10 +1,11 @@
-"""Multilayer cleanup EXR: comp, plate, mattes and one layer per removed object.
+"""Multilayer cleanup EXR: comp, plate and one layer per removed object.
 
 Layout of each frame:
     R G B A                  the comp: every element merged over the plate (A = 1)
     PLATE.R/G/B              the plate the cleanup was made on
-    MATTES.<name>            each object's matte
-    <name>.R/G/B/A           each cleanup element, premultiplied
+    <name>.R/G/B/A           each cleanup element, premultiplied; its alpha is the object's matte
+
+`mattes` can still add MATTES.<name> channels for callers that want them; the cleanup job doesn't.
 
 `rebuild_frame` remakes the comp from the layers already in a file, leaving out any element that
 didn't work, so a bad object never means redoing the others.

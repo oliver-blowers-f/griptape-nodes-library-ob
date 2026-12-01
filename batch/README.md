@@ -9,7 +9,7 @@ tasks each shot needs; every shot is denoised first, then each extra task runs i
 |---|---|---|
 | Denoise | `workflows/denoise-exr-griptape-workflow-v002.py` | the denoised plate. Always runs. |
 | Lens distortion | `workflows/lens-undistort-workflow-v001.py` | the undistorted plate (EXR with overscan), undistort and redistort STMaps, the lens as JSON and a `.nk` script, all in one version folder |
-| Cleanup/Prep | `workflows/cleanup-workflow-v001.py` | removes every object in `task_description` from the (undistorted, denoised) plate: a layered EXR (`rgba` comp, `PLATE`, `MATTES.<name>`, one `<name>` layer per object) and a `.nk` script. Objects that fail are left out and listed in `cleanup_missing`; running the shot again redoes only those. |
+| Cleanup/Prep | `workflows/cleanup-workflow-v001.py` | removes every object in `task_description` from the (undistorted, denoised) plate: a layered EXR (`rgba` comp, `PLATE`, one `<name>` RGBA layer per object whose alpha is its matte) and a `.nk` script. Objects that fail are left out and listed in `cleanup_missing`; running the shot again redoes only those. |
 | Key, Roto | not yet | kept in the CSV and skipped until their workflow is added |
 
 Lens distortion runs on the **denoised** plate (or the source plate when Denoise isn't run, e.g.

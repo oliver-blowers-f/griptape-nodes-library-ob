@@ -48,6 +48,17 @@ def _dot(h=64, w=96, x=40, y=20, r=3):
     return m
 
 
+def test_components_splits_separate_blobs():
+    m = np.zeros((20, 30), np.float32)
+    m[2:6, 2:6] = 1
+    m[10:18, 20:28] = 1
+    m[6, 6] = 1  # touches the first blob diagonally
+    parts = masks.components(m)
+    assert len(parts) == 2
+    assert parts[0].sum() == 64 and parts[1].sum() == 17
+    assert masks.components(np.zeros((4, 4))) == []
+
+
 def test_dilate_and_feather():
     m = _dot()
     d = masks.dilate(m, 2)

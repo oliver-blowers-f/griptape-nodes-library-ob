@@ -107,7 +107,8 @@ def test_cleanup_end_to_end(tmp_path: Path, plate: str):
     # ...the plate is untouched away from them, and kept as PLATE
     assert np.allclose(ch["R"][150:, :20], ch["PLATE.R"][150:, :20])
     assert float(ch["PLATE.R"][by, bx].mean()) > 1.0
-    assert float(ch["MATTES.boom"][by, bx].min()) > 0.99
+    assert float(ch["boom.A"][by, bx].min()) > 0.99
+    assert not any(c.startswith("MATTES.") for c in ch)
     script = Path(result.nuke_script).read_text()
     assert "Over_boom" in script and "Over_marker" in script
 
@@ -159,3 +160,53 @@ def test_rerun_keeps_finished_objects(tmp_path: Path, plate: str):
 
     changed = cj.prepare(plate=plate, description="boom: boom pole; marker", ffmpeg=FFMPEG, output_pattern=out)
     assert [i["name"] for i in changed.items(pending_only=True)] == ["boom", "marker"]
+
+
+def _fake_edit_only(job: cj.Job, crop: cj.Crop, name: str, out: Path) -> str:
+    """The crop clip with only `name` painted out (the other object left as it is), display-referred."""
+    fwd, _ = cj.view_processors(job)
+    x0, y0, x1, y1 = crop.box
+    frames = []
+    for i, (_, path) in enumerate(job.frames):
+        _, rgb = cj.read_plate(path)
+        clean = np.full((H, W, 3), BG, np.float32)
+        clean[:, :, 0] += np.linspace(0, 0.05, W)[None, :]
+        rgb[_rect(name, i)] = clean[_rect(name, i)]
+        frames.append(media.to_uint8(cj.djob.apply_rgb(fwd, rgb[y0:y1, x0:x1].copy())))
+    ew, eh = crop.encode_size
+    return str(media.write_mp4(FFMPEG, out, frames, x1 - x0, y1 - y0, 24, out_size=(ew, eh)))
+
+
+def _fake_sam_both(job: cj.Job, out: Path) -> str:
+    """A detector that finds both objects whatever it is asked for."""
+    pw, ph = job.proxy_size
+    sx, sy = pw / W, ph / H
+    frames = []
+    for i in range(N):
+        m = np.zeros((H, W), np.uint8)
+        m[_rect("boom", i)] = 255
+        m[_rect("marker", i)] = 255
+        small = m[(np.arange(ph) / sy).astype(int)][:, (np.arange(pw) / sx).astype(int)]
+        frames.append(np.repeat(small[..., None], 3, axis=-1))
+    return str(media.write_mp4(FFMPEG, out, frames, pw, ph, 24))
+
+
+def test_mask_with_both_objects_keeps_only_the_removed_one(tmp_path: Path, plate: str):
+    job = cj.prepare(plate=plate, description="boom; marker", ffmpeg=FFMPEG,
+                     output_pattern=str(tmp_path / "out" / "c.####.exr"), proxy_width=160)  # fmt: skip
+    both = _fake_sam_both(job, tmp_path / "sam_both.mp4")
+    for name in ("boom", "marker"):
+        crop = cj.crop_object(job, name, [both], FFMPEG, max_edit_size=320)
+        edited = _fake_edit_only(job, crop, name, tmp_path / f"edit_{name}.mp4")
+        _, note = cj.make_element(job, name, edited, FFMPEG, FFPROBE, grow=3, softness=4)
+        assert "left out" in note
+    result = cj.merge(job)
+    ch = OpenEXR.File(result.output_pattern.replace("####", "1004"), separate_channels=True).channels()
+    by, bx = _rect("boom", 3)
+    my, mx = _rect("marker", 3)
+    # each element covers only its own object...
+    assert float(np.asarray(ch["boom.A"].pixels, np.float32)[my, mx].max()) < 0.01
+    assert float(np.asarray(ch["marker.A"].pixels, np.float32)[by, bx].max()) < 0.01
+    # ...so the later element no longer pastes the boom back over its cleanup
+    assert abs(float(np.asarray(ch["R"].pixels, np.float32)[by, bx].mean()) - BG) < 0.05
+    assert abs(float(np.asarray(ch["B"].pixels, np.float32)[my, mx].mean()) - BG) < 0.05

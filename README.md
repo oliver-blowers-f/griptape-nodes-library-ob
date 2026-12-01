@@ -316,9 +316,11 @@ Start Flow ─► Cleanup Prep ─► For Each Object ────────�
   its result only inside the matte.
 - **Cleanup Element** brings the edit back to the plate's colourspace, keeps it inside the grown and
   softened matte (`grow`, `softness`), matches its colour to the plate in a ring around the matte, and
-  writes a premultiplied RGBA element sequence.
+  writes a premultiplied RGBA element sequence. G-DINO often masks more than asked (both buoys for
+  "left buoy"), so when the mask has separate parts, only the parts the edit changed by at least
+  `min_change` are kept; the rest would otherwise paste the untouched object back over other cleanups.
 - **Cleanup Merge** writes the layered EXR, one file per frame: `rgba` = every element merged over the
-  plate, `PLATE`, `MATTES.<name>`, and `<name>.R/G/B/A` per object, plus a `.nk` with one Merge per
+  plate, `PLATE`, and `<name>.R/G/B/A` per object (its alpha is the object's matte), plus a `.nk` with one Merge per
   object (disable it to drop that object). `drop` rebuilds the comp without the objects named.
 
 **When an object fails** (nothing found, or the edit model errors) the loop skips it, Merge leaves it out

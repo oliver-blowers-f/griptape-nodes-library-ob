@@ -64,6 +64,38 @@ def feather(mask: np.ndarray, radius: int) -> np.ndarray:
     return np.clip(out, 0.0, 1.0)
 
 
+def components(mask: np.ndarray) -> list[np.ndarray]:
+    """Separate blobs of a mask (8-connected), as bool masks the size of `mask`, largest first.
+
+    Pure NumPy: labels spread to their neighbours until nothing changes, inside the mask's box only,
+    so it is quick for the few small blobs a cleanup mask has.
+    """
+    fg = np.asarray(mask) >= 0.5
+    ys, xs = np.nonzero(fg)
+    if ys.size == 0:
+        return []
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    sub = fg[y0:y1, x0:x1]
+    lab = np.where(sub, np.arange(1, sub.size + 1).reshape(sub.shape), 0)
+    while True:
+        p = np.pad(lab, 1)
+        grown = lab.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    np.maximum(grown, p[1 + dy : 1 + dy + sub.shape[0], 1 + dx : 1 + dx + sub.shape[1]], out=grown)
+        grown = np.where(sub, grown, 0)
+        if np.array_equal(grown, lab):
+            break
+        lab = grown
+    out = []
+    for value in np.unique(lab[sub]):
+        full = np.zeros(fg.shape, bool)
+        full[y0:y1, x0:x1] = lab == value
+        out.append(full)
+    return sorted(out, key=lambda m: -int(m.sum()))
+
+
 def bounding_box(masks: list[np.ndarray] | np.ndarray, threshold: float = 0.5) -> Box:
     """Box around every pixel above `threshold` in any of the masks. Empty Box if there are none."""
     stack = np.asarray(masks)

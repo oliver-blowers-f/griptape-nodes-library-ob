@@ -7,7 +7,9 @@
 # engine_version_created_with = "0.113.0"
 # node_libraries_referenced = [["Griptape Nodes Library", "0.92.0"], ["OB TOOLING", "0.7.0"]]
 # node_types_used = [["Griptape Nodes Library", "EndFlow"], ["Griptape Nodes Library", "StartFlow"], ["OB TOOLING", "LensUndistort"]]
+# description = "Estimates lens distortion with AnyCalib and undistorts an EXR sequence, writing an STMap"
 # is_griptape_provided = false
+# is_template = true
 # is_internal = false
 # creation_date = 2026-11-30T16:11:24.855243Z
 # last_modified_date = 2026-11-30T16:11:26.626679Z

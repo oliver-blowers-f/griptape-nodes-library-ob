@@ -172,14 +172,18 @@
       "file_path": "ob_tools/nodes/cleanup.py",
       "metadata": {
         "category": "prepbuddy",
-        "description": "Write the layered cleanup EXR (comp, PLATE, MATTES, one layer per object) and a Nuke script; drop any object to rebuild the comp",
+        "description": "Write the layered cleanup EXR (comp, PLATE, one RGBA layer per object, alpha = matte) and a Nuke script; drop any object to rebuild the comp",
         "display_name": "Cleanup Merge",
         "icon": "merge",
         "group": "cleanup"
       }
     }
   ],
-  "workflows": [],
+  "workflows": [
+    "workflows/denoise-exr-griptape-workflow-v002.py",
+    "workflows/lens-undistort-workflow-v001.py",
+    "workflows/cleanup-workflow-v001.py"
+  ],
   "widgets": [
     {
       "name": "ShuffleWidget",

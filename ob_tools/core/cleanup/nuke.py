@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from ob_tools.core.cleanup.combine import MATTES_LAYER, PLATE_LAYER
+from ob_tools.core.cleanup.combine import PLATE_LAYER
 from ob_tools.core.cleanup.objects import CleanupObject
 
 
@@ -109,16 +109,7 @@ Merge2 {{
 """
         )
     parts.append(
-        f"""set N_comp [stack 0]
-push $N_read
-Shuffle {{
- in {MATTES_LAYER}
- name Mattes
- label "{MATTES_LAYER} (view a channel per object)"
- xpos -250
- ypos -300
-}}
-push $N_comp
+        """set N_comp [stack 0]
 """
     )
     y += 100

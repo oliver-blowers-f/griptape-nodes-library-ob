@@ -533,6 +533,14 @@ class CleanupElement(_CleanupNode):
                 tooltip="Match the edit's colour to the plate in a ring around the matte (fixes small global shifts from the model).",
                 allowed_modes=_IN,
             )
+            ParameterFloat(
+                name="min_change",
+                default_value=0.04,
+                min_val=0.0,
+                max_val=1.0,
+                tooltip="When the mask has several separate parts (e.g. it found both buoys), keep only parts the edit changed by at least this much (display 0-1). 0 keeps every part.",
+                allowed_modes=_IN,
+            )
         self.add_node_element(group)
         self.add_parameter(
             ParameterString(
@@ -565,6 +573,7 @@ class CleanupElement(_CleanupNode):
                 grow=int(self.get_parameter_value("grow") or 0),
                 softness=int(self.get_parameter_value("softness") or 0),
                 colour_match=bool(self.get_parameter_value("colour_match")),
+                min_change=float(self.get_parameter_value("min_change") or 0.0),
             )
         except (cj.CleanupError, ValueError) as e:
             self._fail(str(e))
@@ -582,7 +591,7 @@ class CleanupElement(_CleanupNode):
 
 
 class CleanupMerge(_CleanupNode):
-    """Write the layered cleanup EXR (comp, PLATE, MATTES, one layer per object) and a Nuke script.
+    """Write the layered cleanup EXR (comp, PLATE, one RGBA layer per object) and a Nuke script.
 
     Objects whose element failed are left out and listed. Name objects in 'drop' to rebuild the comp
     without them.
