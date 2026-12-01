@@ -3,6 +3,24 @@
 Run Griptape Nodes workflows over a list of shots. A CSV says which plates to process and which
 tasks each shot needs; every shot is denoised first, then each extra task runs its own workflow.
 
+## Tasks
+
+| task | workflow | what it writes |
+|---|---|---|
+| Denoise | `workflows/denoise-exr-griptape-workflow-v002.py` | the denoised plate. Always runs. |
+| Lens distortion | `workflows/lens-undistort-workflow-v001.py` | the undistorted plate (EXR with overscan), undistort and redistort STMaps, the lens as JSON and a `.nk` script, all in one version folder |
+| Cleanup/Prep | `workflows/cleanup-workflow-v001.py` | removes every object in `task_description` from the (undistorted, denoised) plate: a layered EXR (`rgba` comp, `PLATE`, `MATTES.<name>`, one `<name>` layer per object) and a `.nk` script. Objects that fail are left out and listed in `cleanup_missing`; running the shot again redoes only those. |
+| Key, Roto | not yet | kept in the CSV and skipped until their workflow is added |
+
+Lens distortion runs on the **denoised** plate (or the source plate when Denoise isn't run, e.g.
+`--tasks lens`), and later tasks get the undistorted plate as `{plate}`. It is ticked by default
+for new shots in the editor, but the runner only runs it for shots whose `tasks` column lists it:
+a hand-made CSV with just `Denoise` gets no lens step. To force it for every shot, add
+`"lens_distortion"` to `always_run` in `tasks.json`.
+
+The lens is estimated by AnyCalib from a few frames of the range being processed, so a short
+frame range gives a rougher estimate than the whole shot.
+
 ```
 batch/
   csv_editor.html       make / edit the shots CSV in a browser (no install, works offline)
@@ -27,7 +45,7 @@ Columns (the runner also accepts the names in brackets for hand-made CSVs):
 | `colourspace` | OCIO name, e.g. `ACEScg`. Blank or `auto` reads the file's colourspace attribute (else ACEScg) |
 | `first_frame`, `last_frame` | optional frame range; blank = every frame on disk |
 | `tasks` (Task Names) | `;`-separated: Denoise, Lens distortion, Key, Roto, Cleanup/Prep |
-| `task_description` | what to clean up or remove (for Cleanup/Prep's segmentation later) |
+| `task_description` | what Cleanup/Prep removes: one object per line or `;`, optionally named, e.g. `boom_mic: boom microphone; tracking markers on the wall` |
 | `notes` | free text, carried along |
 | `denoise_output`, `lens_distortion_output`, `key_output`, `roto_output`, `cleanup_output` (`<Task> output`) | where that task writes; blank = the default (see below) |
 
@@ -49,6 +67,8 @@ so a plate at `/shots/SH010/plates/SH010_plate.####.exr` is denoised to
   the batch starts, so a rerun never overwrites an earlier one.
 - A path ending in `/` is a folder: frames are named `{shot}_{task}.####.exr` inside it.
 - A path without `v###` is written exactly there, replacing frames already there.
+- A plain `####` follows the plate's padding: a `%06d` / `######` plate gives `######` outputs.
+  Any other token (`#####`, `%05d`) is used as written.
 
 The editor's **Default output** field fills the cells you leave blank when it exports, and shows
 where the first shot's outputs will go. `--dry-run` prints every resolved output path and checks
@@ -72,7 +92,8 @@ Outputs go to the paths above (see Output paths). Each run also makes a folder i
 next to the CSV with:
 
 - `results.csv` / `results.json`: one line per shot and task: ok / failed / skipped, time, what the
-  workflow wrote (`output`), where it was told to write (`output_file`), error
+  workflow wrote (`output`), where it was told to write (`output_file`), its other files (`files`:
+  for the lens step, `nuke_script=...; undistort_stmap=...; redistort_stmap=...; lens_json=...`), error
 - `logs/SH010__denoise.log`: the engine's full log for that shot and task
 - `jobs/`: exactly what was sent to each workflow, and what came back
 - `shots.csv`: a copy of the CSV that was run
@@ -116,3 +137,17 @@ Re-saving a workflow from the editor is fine: values set here override what was 
 workflow in the app is unchanged: with `output_file` empty, Denoise (NAFNet) and MOV to EXR still
 write a new versioned folder in the project's outputs (next to the workflow file). If you
 rename a node, update its name in `tasks.json`.
+
+## Running from Flow (ShotGrid)
+
+`flow_bridge.py` takes Key / Roto / Cleanup tasks set to **CS Queued** in Flow Production
+Tracking, writes the shots CSV from the shot's plate path, colourspace, frame range and task
+description, runs this batch, and sets each task to **CS Done** or **CS Failed** with a note and
+the output path. Setup (statuses, fields, script key) and everyday use are in
+[FLOW_GUIDE.md](FLOW_GUIDE.md).
+
+```
+python3 batch/flow_bridge.py check            # test the Flow setup
+python3 batch/flow_bridge.py run --dry-run    # show what would run, change nothing
+python3 batch/flow_bridge.py watch            # check Flow every 5 minutes and run what's queued
+```

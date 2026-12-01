@@ -3,8 +3,8 @@
   "library_schema_version": "0.10.0",
   "metadata": {
     "author": "Oliver",
-    "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML",
-    "library_version": "0.7.0",
+    "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML, and automated multi-object cleanup (text-prompted video masks + a video edit model) to a layered EXR and Nuke script",
+    "library_version": "0.8.1",
     "engine_version": "0.106.0",
     "tags": [
       "EXR",
@@ -19,7 +19,10 @@
       "STMap",
       "AnyCalib",
       "PyTorch",
-      "Model Runner"
+      "Model Runner",
+      "Cleanup",
+      "Inpainting",
+      "SAM 3"
     ],
     "dependencies": {
       "pip_dependencies": [
@@ -27,7 +30,7 @@
         "OpenEXR>=3.3",
         "opencolorio>=2.4",
         "static-ffmpeg>=3.0",
-        "torch>=2.2",
+        "torch==2.7.0",
         "pyyaml>=6.0"
       ]
     }
@@ -118,6 +121,61 @@
         "display_name": "Validate Model Descriptor",
         "icon": "shield-check",
         "group": "models"
+      }
+    },
+    {
+      "class_name": "CleanupPrep",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Read the objects to remove from a task description and make a proxy of the plate for SAM 3",
+        "display_name": "Cleanup Prep",
+        "icon": "list-checks",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupObject",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Unpack one object from Cleanup Prep inside a For Each: its prompt for the mask node, the plate proxy and the job",
+        "display_name": "Cleanup Object",
+        "icon": "box",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupCrop",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Join SAM 3's masks for one object and cut a padded clip of the plate around it for a video edit model",
+        "display_name": "Cleanup Crop",
+        "icon": "crop",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupElement",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Turn an edited clip into the object's cleanup element: scene-linear, inside its matte, colour-matched to the plate",
+        "display_name": "Cleanup Element",
+        "icon": "layers",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupMerge",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Write the layered cleanup EXR (comp, PLATE, MATTES, one layer per object) and a Nuke script; drop any object to rebuild the comp",
+        "display_name": "Cleanup Merge",
+        "icon": "merge",
+        "group": "cleanup"
       }
     }
   ],

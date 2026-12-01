@@ -1,4 +1,4 @@
-# OB TOOLING: MOV to EXR Sequence, EXR Shuffle, Denoise (NAFNet), Lens Undistort (AnyCalib) and Model Runner
+# OB TOOLING: MOV to EXR Sequence, EXR Shuffle, Denoise (NAFNet), Lens Undistort (AnyCalib), Model Runner and Cleanup
 
 Oliver Blowers' Griptape Nodes library for VFX prep. Nodes, all under **OB TOOLING** in the node picker:
 
@@ -290,6 +290,43 @@ A wrapper is a module in `ob_tools/models/` with `load(resolved, device, dtype)`
 4. You review the draft, move it up to `models/` and commit it. Until then the Model Runner won't offer it.
 
 When the agent marks `# NEEDS WRAPPER`, the model needs a small wrapper in `ob_tools/models/` first.
+
+## Cleanup (remove one or more objects)
+
+Five nodes, used together in `workflows/cleanup-workflow-v001.py`:
+
+```
+Start Flow ─► Cleanup Prep ─► For Each Object ───────────────────────────────────────────────► Cleanup Merge ─► End Flow
+                               │ Cleanup Object ─► Video Mask via G-DINO + SAM2 ─► Cleanup Crop
+                               │                 ─► FLUX Video Edit ─► Cleanup Element
+```
+
+- **Cleanup Prep** reads `task_description`: one object per line or `;`, optionally named
+  (`boom_mic: boom microphone; tracking markers on the wall`). The name becomes the object's EXR layer;
+  unnamed objects get one from their prompt. It writes a display-referred proxy MP4 of the plate
+  (ACES 2.0 SDR view, 1280 wide by default) and a work folder `_work_<name>/` next to the output.
+- **Cleanup Object** unpacks one For Each item: prompt and proxy for the mask node, name and job.
+- **Video Mask via G-DINO + SAM2** (Advanced Media library) masks the object across the shot. It runs on
+  Apple Silicon. Griptape's SAM3 library needs an NVIDIA GPU, so it isn't used on the Mac; any node that
+  outputs a black/white mask video (or a list of them) can replace it.
+- **Cleanup Crop** joins the masks, finds a padded box around the object for the whole shot (sizes in
+  multiples of 32, at most `max_edit_size`), and writes that part of the plate as an MP4 with an edit
+  instruction. Clips longer than `max_seconds` (FLUX Video Edit: 15 s) are played faster to fit.
+- **FLUX Video Edit** (standard library) removes the object. It has no mask input, so the next node keeps
+  its result only inside the matte.
+- **Cleanup Element** brings the edit back to the plate's colourspace, keeps it inside the grown and
+  softened matte (`grow`, `softness`), matches its colour to the plate in a ring around the matte, and
+  writes a premultiplied RGBA element sequence.
+- **Cleanup Merge** writes the layered EXR, one file per frame: `rgba` = every element merged over the
+  plate, `PLATE`, `MATTES.<name>`, and `<name>.R/G/B/A` per object, plus a `.nk` with one Merge per
+  object (disable it to drop that object). `drop` rebuilds the comp without the objects named.
+
+**When an object fails** (nothing found, or the edit model errors) the loop skips it, Merge leaves it out
+and lists it in `missing`. Run the workflow again on the same output and only the missing objects are
+redone; finished ones are kept unless their prompt changed (or `redo_all` is on).
+
+Layers are written in the space of the plate they were made on (usually the undistorted plate). Give Cleanup
+Prep the `redistort_stmap` from Lens Undistort and the Nuke script also puts the comp back through the lens.
 
 ## Inputs from Start Flow and Nuke
 

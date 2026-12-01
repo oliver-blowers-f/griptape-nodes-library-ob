@@ -338,6 +338,27 @@ def next_version(path: str) -> str:
     return path
 
 
+def plate_padding(plate: str) -> int | None:
+    """Digits in the plate's frame numbers: '####' -> 4, '%06d' -> 6, 'x.001001.exr' -> 6; None for a movie."""
+    name = os.path.basename(plate)
+    m = re.search(r"(#+|%0(\d+)d|@+)", name)
+    if m:
+        return int(m.group(2)) if m.group(2) else len(m.group(1))
+    m = re.search(r"[._](\d{3,})\.[A-Za-z0-9]+$", name)
+    return len(m.group(1)) if m else None
+
+
+def match_plate_padding(path: str, plate: str) -> str:
+    """A plain #### in the output's file name follows the plate's padding (so %06d plates give ###### outputs).
+    Any other token (#####, %05d, @@@@) is taken as asked."""
+    head, name = os.path.split(path)
+    padding = plate_padding(plate)
+    if not padding or padding == 4:  # noqa: PLR2004
+        return path
+    new = re.sub(r"(?<!#)####(?!#)", "#" * padding, name, count=1)
+    return os.path.join(head, new)
+
+
 def resolve_output(template: str, ctx: dict[str, Any], task_id: str) -> str:
     """The absolute #### path a task writes to for one shot. Relative paths are relative to the plate's folder."""
     values = {**ctx, "task": task_id, "plate_name": plate_name(str(ctx.get("source_plate") or ""))}
@@ -349,6 +370,7 @@ def resolve_output(template: str, ctx: dict[str, Any], task_id: str) -> str:
     if not os.path.isabs(text):
         text = os.path.join(os.path.dirname(os.path.abspath(str(ctx.get("source_plate") or "."))), text)
     text = next_version(os.path.normpath(text))
+    text = match_plate_padding(text, str(ctx.get("source_plate") or ""))
     if not _FRAME_TOKEN.search(os.path.basename(text)):
         raise BatchError(f"output '{template}' for {task_id} has no #### frame token in its file name")
     return text
@@ -493,6 +515,7 @@ class Result:
     message: str = ""
     log: str = ""
     output_file: str = ""  # where the task was told to write (from the CSV or tasks.json)
+    files: str = ""  # the task's other published files, "name=path; ..." (e.g. the lens task's .nk and STMaps)
 
 
 def run_task(
@@ -555,7 +578,10 @@ def run_task(
     if status == "ok":
         ctx.update(published)
     first_output = next(iter(published.values()), "")
-    return Result(shot, task.id, status, seconds, first_output, message, str(log_path), str(ctx.get("output") or ""))
+    files = "; ".join(f"{k}={v}" for k, v in published.items() if v != first_output)
+    return Result(
+        shot, task.id, status, seconds, first_output, message, str(log_path), str(ctx.get("output") or ""), files
+    )
 
 
 def write_results(run_dir: Path, results: list[Result]) -> None:

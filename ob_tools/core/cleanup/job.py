@@ -1,0 +1,598 @@
+"""The cleanup job, step by step, free of Griptape so tests and the batch runner can use it.
+
+1. `prepare`: read the object list, write a display-referred proxy MP4 of the plate for SAM 3, and
+   save `job.json` in a work folder next to the output.
+2. `crop_object`: per object, join SAM's mask videos into one matte per frame, find a padded box
+   around it for the whole shot, and write that box of the plate as an MP4 for the video edit model.
+3. `make_element`: per object, bring the edited video back to scene-linear, keep it only inside the
+   object's (grown, softened) matte, match its colour to the plate around the matte, and write it as a
+   premultiplied RGBA element sequence.
+4. `merge`: write the multilayer cleanup EXR (comp, PLATE, MATTES, one layer per element) and a Nuke
+   script. Objects with no element (failed or skipped) are left out and reported.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import OpenEXR
+import PyOpenColorIO as ocio
+
+from ob_tools.core import colour
+from ob_tools.core import denoise_job as djob
+from ob_tools.core.cleanup import combine, masks, media
+from ob_tools.core.cleanup import nuke as nk
+from ob_tools.core.cleanup.objects import CleanupObject, parse_objects
+from ob_tools.core.paths import frame_path
+from ob_tools.core.reference import _rational
+
+JOB_FILE = "job.json"
+DEFAULT_FPS = Fraction(24)
+DEFAULT_EDIT_PROMPT = (
+    "Remove the {prompt} from the video. Fill where it was with the background behind it, matching the "
+    "surrounding texture, lighting, grain and camera motion. Keep everything else exactly the same."
+)
+_FRAME_TOKEN = re.compile(r"(#+|%0\d+d|@+)")
+
+
+class CleanupError(ValueError):
+    """Anything in the cleanup job that the user has to fix."""
+
+
+@dataclass
+class Job:
+    job_path: str
+    work_dir: str
+    plate: str
+    frames: list[tuple[int, str]]
+    colourspace: str
+    config_source: str
+    context_vars: dict[str, str]
+    display: str
+    view: str
+    data_window: tuple[int, int, int, int]  # x0, y0, x1, y1 inclusive
+    display_window: tuple[int, int, int, int]
+    fps: str
+    proxy_video: str
+    proxy_size: tuple[int, int]
+    objects: list[dict]
+    output_pattern: str
+    nuke_script: str
+    shot: str = ""
+    redistort_stmap: str = ""
+    edit_prompt: str = DEFAULT_EDIT_PROMPT
+    pixel_type: str = "HALF"
+    compression: str = "ZIP"
+    notes: list[str] = field(default_factory=list)
+
+    # --- helpers ---------------------------------------------------------------------------
+    @property
+    def data_size(self) -> tuple[int, int]:
+        x0, y0, x1, y1 = self.data_window
+        return x1 - x0 + 1, y1 - y0 + 1
+
+    @property
+    def frame_rate(self) -> Fraction:
+        return Fraction(self.fps)
+
+    def cleanup_objects(self) -> list[CleanupObject]:
+        return [CleanupObject(**o) for o in self.objects]
+
+    def object(self, name: str) -> CleanupObject:
+        for o in self.cleanup_objects():
+            if o.name == name:
+                return o
+        raise CleanupError(
+            f"No object named '{name}' in this job. It has: {', '.join(o['name'] for o in self.objects)}."
+        )
+
+    def object_dir(self, name: str) -> Path:
+        return Path(self.work_dir) / name
+
+    def items(self, *, pending_only: bool = False) -> list[dict]:
+        """The objects as For Each items: name, prompt (for the mask node), edit_prompt, job, proxy_video.
+
+        pending_only leaves out objects that already have an element (from an earlier run of this job).
+        """
+        return [
+            {
+                **o,
+                "edit_prompt": self.edit_prompt.format(prompt=o["prompt"], name=o["name"]),
+                "job": self.job_path,
+                "proxy_video": self.proxy_video,
+            }
+            for o in self.objects
+            if not (pending_only and element_ready(self, o["name"]))
+        ]
+
+    def save(self) -> Path:
+        path = Path(self.job_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self), indent=2))
+        return path
+
+
+def load_job(path: str | Path) -> Job:
+    p = Path(str(path).strip())
+    if p.is_dir():
+        p = p / JOB_FILE
+    if not p.is_file():
+        raise CleanupError(f"No cleanup job at '{path}'. Connect the 'job' output of Cleanup Prep.")
+    data = json.loads(p.read_text())
+    for key in ("data_window", "display_window", "proxy_size"):
+        data[key] = tuple(data[key])
+    data["frames"] = [tuple(f) for f in data["frames"]]
+    return Job(**data)
+
+
+def item_dict(item: object) -> dict:
+    """A For Each item as a dict ({} if it is only a name)."""
+    if isinstance(item, dict):
+        return item
+    if isinstance(item, str) and item.strip().startswith("{"):
+        try:
+            data = json.loads(item)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+    return {}
+
+
+def item_name(item: object) -> str:
+    """An object's name from a For Each item (the dict from Cleanup Prep) or a plain name string."""
+    if isinstance(item, dict):
+        return str(item.get("name") or "")
+    if isinstance(item, str):
+        text = item.strip()
+        if text.startswith("{"):
+            try:
+                return str(json.loads(text).get("name") or "")
+            except ValueError:
+                return text
+        return text
+    return str(getattr(item, "value", "") or "")
+
+
+# --- colour ------------------------------------------------------------------------------------
+
+
+def _view(config: ocio.Config) -> tuple[str, str]:
+    displays = colour.display_names(config)
+    display = colour.DEFAULT_DISPLAY if colour.DEFAULT_DISPLAY in displays else config.getDefaultDisplay()
+    views = colour.view_names(config, display)
+    view = colour.DEFAULT_VIEW if colour.DEFAULT_VIEW in views else config.getDefaultView(display)
+    return display, view
+
+
+def view_processors(job: Job) -> tuple[ocio.CPUProcessor, ocio.CPUProcessor]:
+    """(plate -> display 0-1, display -> plate) using the job's display/view."""
+    config = colour.load_config(job.config_source)
+    context = config.getCurrentContext()
+    if job.context_vars:
+        context = context.createEditableCopy()
+        for k, v in job.context_vars.items():
+            context[k] = str(v)
+    t = ocio.DisplayViewTransform(src=job.colourspace, display=job.display, view=job.view)
+    try:
+        fwd = config.getProcessor(context, t, ocio.TRANSFORM_DIR_FORWARD).getDefaultCPUProcessor()
+        inv = config.getProcessor(context, t, ocio.TRANSFORM_DIR_INVERSE).getDefaultCPUProcessor()
+    except Exception as e:
+        raise CleanupError(f"OCIO can't build '{job.colourspace}' -> '{job.display}/{job.view}': {e}") from e
+    return fwd, inv
+
+
+# --- plate -------------------------------------------------------------------------------------
+
+
+def read_plate(path: str | Path) -> tuple[dict, np.ndarray]:
+    """(header, RGB float32 over the data window)."""
+    header, channels = djob.read_exr(Path(path))
+    names = djob.rgb_names(channels, Path(path))
+    return header, np.stack([channels[n].astype(np.float32) for n in names], axis=-1)
+
+
+def _input_colourspace(config: ocio.Config, header: dict, choice: str) -> tuple[str, str]:
+    """The plate's colourspace and where it came from (same rules as Denoise and Lens Undistort)."""
+    if choice and choice not in (djob.AUTO, colour.INPUT_AUTO):
+        return djob._need(config, choice, "input_colorspace"), ""
+    tagged = str(header.get("colorspace") or "")
+    if tagged and config.getColorSpace(tagged) is not None:
+        return config.getColorSpace(tagged).getName(), "from the EXR's colorspace attribute"
+    return djob._need(config, djob.FALLBACK_EXR_SPACE, "input_colorspace"), f"assumed {djob.FALLBACK_EXR_SPACE}"
+
+
+def _window(header: dict, key: str) -> tuple[int, int, int, int]:
+    (x0, y0), (x1, y1) = header.get(key, header["dataWindow"])
+    return int(x0), int(y0), int(x1), int(y1)
+
+
+def _even(n: float) -> int:
+    return max(2, int(round(n / 2)) * 2)
+
+
+def default_output(plate: str, shot: str = "") -> str:
+    """Next to the plate's folder: ../cleanup/<shot or plate name>_cleanup.####.exr."""
+    p = Path(plate)
+    stem = shot or _FRAME_TOKEN.sub("", p.name).split(".")[0].rstrip("._") or "plate"
+    return str(p.parent.parent / "cleanup" / f"{stem}_cleanup.####.exr")
+
+
+def prepare(  # noqa: PLR0913
+    *,
+    plate: str,
+    description: str,
+    ffmpeg: str,
+    output_pattern: str = "",
+    input_colorspace: str = "auto",
+    config_source: str = "",
+    context_vars: dict[str, str] | None = None,
+    start_frame: int = 0,
+    max_frames: int = 0,
+    proxy_width: int = 1280,
+    shot: str = "",
+    redistort_stmap: str = "",
+    edit_prompt: str = "",
+    pixel_type: str = "HALF",
+    compression: str = "ZIP",
+) -> Job:
+    objects = parse_objects(description)
+    frames = djob.exr_frames(plate, start_frame, max_frames)
+    if frames[0][0] is None:
+        raise CleanupError("The plate must be a numbered EXR sequence (e.g. plate.####.exr).")
+    output_pattern = (output_pattern or default_output(plate, shot)).strip()
+    if not _FRAME_TOKEN.search(Path(output_pattern).name):
+        raise CleanupError(f"output_file '{output_pattern}' needs a frame token such as ####.")
+    out_dir = Path(output_pattern).parent
+    stem = _FRAME_TOKEN.split(Path(output_pattern).name)[0].rstrip("._") or "cleanup"
+    work = out_dir / f"_work_{stem}"
+
+    first_header = OpenEXR.File(str(frames[0][1]), header_only=True).header()
+    config_source = config_source or colour.config_source()
+    config = colour.load_config(config_source)
+    src, note = _input_colourspace(config, first_header, input_colorspace)
+    display, view = _view(config)
+    fps = _rational(first_header.get("framesPerSecond")) or DEFAULT_FPS
+
+    data_window = _window(first_header, "dataWindow")
+    w, h = data_window[2] - data_window[0] + 1, data_window[3] - data_window[1] + 1
+    pw = _even(min(proxy_width or w, w))
+    ph = _even(h * pw / w)
+
+    job = Job(
+        job_path=str(work / JOB_FILE),
+        work_dir=str(work),
+        plate=plate,
+        frames=[(int(n), str(p)) for n, p in frames],
+        colourspace=src,
+        config_source=config_source,
+        context_vars=dict(context_vars or {}),
+        display=display,
+        view=view,
+        data_window=data_window,
+        display_window=_window(first_header, "displayWindow"),
+        fps=str(fps),
+        proxy_video=str(work / "proxy.mp4"),
+        proxy_size=(pw, ph),
+        objects=[asdict(o) for o in objects],
+        output_pattern=output_pattern,
+        nuke_script=str(out_dir / f"{stem}.nk"),
+        shot=shot,
+        redistort_stmap=redistort_stmap,
+        edit_prompt=edit_prompt or DEFAULT_EDIT_PROMPT,
+        pixel_type=pixel_type,
+        compression=compression,
+        notes=[f"plate colourspace {src}" + (f" ({note})" if note else "")],
+    )
+    kept = _carry_over(job)
+    if kept:
+        job.notes.append(f"kept finished element(s) from the last run: {', '.join(kept)}")
+    fwd, _ = view_processors(job)
+
+    def _proxy_frames():
+        for _, path in job.frames:
+            _, rgb = read_plate(path)
+            if rgb.shape[:2] != (h, w):
+                raise CleanupError(f"{Path(path).name} is {rgb.shape[1]}x{rgb.shape[0]}, the first frame is {w}x{h}.")
+            yield media.to_uint8(djob.apply_rgb(fwd, rgb))
+
+    media.write_mp4(ffmpeg, Path(job.proxy_video), _proxy_frames(), w, h, fps, out_size=(pw, ph))
+    job.save()
+    return job
+
+
+def _carry_over(job: Job) -> list[str]:
+    """Keep elements from an earlier run of the same job (same plate, frames and object prompt).
+
+    Anything that changed is marked unfinished so it is redone. Returns the names kept.
+    """
+    path = Path(job.job_path)
+    if not path.is_file():
+        return []
+    try:
+        old = load_job(path)
+    except Exception:  # noqa: BLE001 - an unreadable old job just means starting fresh
+        return []
+    same_shot = old.frames == job.frames and old.data_window == job.data_window and old.colourspace == job.colourspace
+    old_prompts = {o["name"]: o["prompt"] for o in old.objects}
+    kept = []
+    for o in job.objects:
+        marker = job.object_dir(o["name"]) / "element.json"
+        if not marker.is_file():
+            continue
+        if same_shot and old_prompts.get(o["name"]) == o["prompt"] and old.edit_prompt == job.edit_prompt:
+            kept.append(o["name"])
+        else:
+            marker.unlink()
+    return kept
+
+
+# --- masks -------------------------------------------------------------------------------------
+
+
+def _masks_path(job: Job, name: str) -> Path:
+    return job.object_dir(name) / "masks.npz"
+
+
+def load_sam_masks(ffmpeg: str, videos: list[str], size: tuple[int, int], count: int) -> np.ndarray:
+    """Union of SAM's per-object mask videos as (count, h, w) bool at proxy size."""
+    w, h = size
+    out = np.zeros((count, h, w), dtype=bool)
+    for video in videos:
+        for i, frame in enumerate(media.read_frames(ffmpeg, video, w, h, gray=True)):
+            if i >= count:
+                break
+            out[i] |= frame >= 0.5
+    return out
+
+
+def sample_mask(mask: np.ndarray, box: masks.Box, scale_x: float, scale_y: float) -> np.ndarray:
+    """Bilinear sample of a low-res mask over a full-res box (box in full-res array pixels)."""
+    m = mask.astype(np.float32)
+    h, w = m.shape
+    xs = np.clip((np.arange(box.x0, box.x1) + 0.5) / scale_x - 0.5, 0, w - 1)
+    ys = np.clip((np.arange(box.y0, box.y1) + 0.5) / scale_y - 0.5, 0, h - 1)
+    x0 = np.floor(xs).astype(int)
+    y0 = np.floor(ys).astype(int)
+    x1, y1 = np.minimum(x0 + 1, w - 1), np.minimum(y0 + 1, h - 1)
+    fx, fy = (xs - x0)[None, :], (ys - y0)[:, None]
+    top = m[y0][:, x0] * (1 - fx) + m[y0][:, x1] * fx
+    bot = m[y1][:, x0] * (1 - fx) + m[y1][:, x1] * fx
+    return top * (1 - fy) + bot * fy
+
+
+@dataclass
+class Crop:
+    name: str
+    video: str
+    edit_prompt: str
+    box: tuple[int, int, int, int]
+    encode_size: tuple[int, int]
+    frames: int
+    fps: str
+    note: str = ""
+
+
+def crop_object(  # noqa: PLR0913
+    job: Job,
+    name: str,
+    mask_videos: list[str],
+    ffmpeg: str,
+    *,
+    padding: float = 0.5,
+    max_edit_size: int = 1920,
+    max_seconds: float = 15.0,
+) -> Crop:
+    obj = job.object(name)
+    n = len(job.frames)
+    pw, ph = job.proxy_size
+    if not mask_videos:
+        raise CleanupError(f"SAM 3 found nothing for '{obj.prompt}' ({name}). Try a simpler noun or another frame.")
+    stack = load_sam_masks(ffmpeg, mask_videos, (pw, ph), n)
+    if not stack.any():
+        raise CleanupError(f"The masks for '{name}' are empty on every frame.")
+    d = job.object_dir(name)
+    d.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(_masks_path(job, name), masks=np.packbits(stack, axis=-1), shape=np.array(stack.shape))
+
+    w, h = job.data_size
+    sx, sy = w / pw, h / ph
+    pbox = masks.bounding_box(stack)
+    full = masks.Box(int(pbox.x0 * sx), int(pbox.y0 * sy), int(np.ceil(pbox.x1 * sx)), int(np.ceil(pbox.y1 * sy)))
+    box = masks.crop_box(full, w, h, padding=padding, multiple=32, minimum=256)
+    scale = min(1.0, max_edit_size / max(box.width, box.height))
+    ew, eh = (box.width, box.height) if scale >= 1 else (_even(box.width * scale), _even(box.height * scale))
+
+    fps = job.frame_rate
+    note = ""
+    if n / float(fps) > max_seconds:
+        fps = Fraction(int(np.ceil(n / max_seconds)))
+        note = (
+            f"{n} frames is longer than {max_seconds:g}s at {float(job.frame_rate):g} fps, so the edit clip plays at "
+            f"{fps} fps to fit. Results on long shots may be weaker; split the shot if they are."
+        )
+
+    fwd, _ = view_processors(job)
+
+    def _frames():
+        for _, path in job.frames:
+            _, rgb = read_plate(path)
+            yield media.to_uint8(djob.apply_rgb(fwd, masks.crop(rgb, box)))
+
+    video = d / f"{name}_crop.mp4"
+    media.write_mp4(ffmpeg, video, _frames(), box.width, box.height, fps, out_size=(ew, eh))
+    crop = Crop(
+        name=name,
+        video=str(video),
+        edit_prompt=job.edit_prompt.format(prompt=obj.prompt, name=name),
+        box=(box.x0, box.y0, box.x1, box.y1),
+        encode_size=(ew, eh),
+        frames=n,
+        fps=str(fps),
+        note=note,
+    )
+    (d / "crop.json").write_text(json.dumps(asdict(crop), indent=2))
+    return crop
+
+
+def _load_crop(job: Job, name: str) -> tuple[Crop, np.ndarray]:
+    d = job.object_dir(name)
+    if not (d / "crop.json").is_file():
+        raise CleanupError(f"'{name}' has no crop yet. Run Cleanup Crop for it first.")
+    data = json.loads((d / "crop.json").read_text())
+    data["box"], data["encode_size"] = tuple(data["box"]), tuple(data["encode_size"])
+    packed = np.load(_masks_path(job, name))
+    shape = tuple(int(v) for v in packed["shape"])
+    stack = np.unpackbits(packed["masks"], axis=-1, count=shape[-1]).astype(bool).reshape(shape)
+    return Crop(**data), stack
+
+
+# --- elements ----------------------------------------------------------------------------------
+
+
+def element_pattern(job: Job, name: str) -> str:
+    return str(job.object_dir(name) / f"{name}.####.exr")
+
+
+def _ring_gain(plate: np.ndarray, edit: np.ndarray, ring: np.ndarray) -> np.ndarray:
+    """Per-channel gain that makes the edit match the plate in the ring around the matte."""
+    sel = ring > 0.5
+    if sel.sum() < 64:
+        return np.ones(3, np.float32)
+    p = np.median(plate[sel], axis=0)
+    e = np.median(edit[sel], axis=0)
+    gain = np.where(np.abs(e) > 1e-4, p / np.where(np.abs(e) > 1e-4, e, 1), 1.0)
+    return np.clip(gain, 0.5, 2.0).astype(np.float32)
+
+
+def make_element(  # noqa: PLR0913
+    job: Job,
+    name: str,
+    edited_video: str,
+    ffmpeg: str,
+    ffprobe: str,
+    *,
+    grow: int = 6,
+    softness: int = 8,
+    colour_match: bool = True,
+) -> tuple[str, str]:
+    """Write the object's cleanup element sequence. Returns (#### pattern, note)."""
+    crop, stack = _load_crop(job, name)
+    box = masks.Box(*crop.box)
+    _, _, n_edit = media.probe_size(ffprobe, edited_video)
+    edits = list(media.read_frames(ffmpeg, edited_video, box.width, box.height))
+    if not edits:
+        raise CleanupError(f"No frames could be read from the edited video for '{name}' ({edited_video}).")
+    index = media.resample_indices(len(edits), len(job.frames))
+    note = ""
+    if len(edits) != len(job.frames):
+        note = f"edited video has {len(edits)} frames for {len(job.frames)} plate frames; matched by time"
+    _, inv = view_processors(job)
+    w, h = job.data_size
+    sx, sy = w / job.proxy_size[0], h / job.proxy_size[1]
+    pattern = element_pattern(job, name)
+    gains = []
+    for i, (number, path) in enumerate(job.frames):
+        header, plate = read_plate(path)
+        m = sample_mask(stack[i], box, sx, sy) >= 0.5
+        hard = masks.dilate(m, grow)
+        matte = masks.feather(hard, softness) if softness else hard
+        matte = np.maximum(matte, hard * (matte > 0))  # keep the grown core solid
+        edit = djob.apply_rgb(inv, edits[index[i]].copy())
+        plate_box = masks.crop(plate, box)
+        if colour_match:
+            ring = masks.dilate(hard, max(8, softness * 2)) - masks.dilate(hard, softness)
+            g = _ring_gain(plate_box, edit, ring)
+            gains.append(g)
+            edit = edit * g
+        rgba = np.zeros((h, w, 4), np.float32)
+        rgba[box.slices()] = masks.element_rgba(edit, matte)
+        hdr = {k: v for k, v in header.items() if k in ("dataWindow", "displayWindow", "framesPerSecond", "timeCode")}
+        hdr |= {"type": OpenEXR.scanlineimage, "compression": combine.COMPRESSION[job.compression]}
+        hdr["prepbuddy/cleanupElement"] = name
+        dtype = np.float16 if job.pixel_type == "HALF" else np.float32
+        out = Path(frame_path(pattern, number))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        OpenEXR.File(hdr, {"RGBA": rgba.astype(dtype)}).write(str(out))
+    if gains:
+        g = np.mean(gains, axis=0)
+        note = "; ".join(
+            filter(None, [note, f"colour matched to the plate (mean gain {g[0]:.2f} {g[1]:.2f} {g[2]:.2f})"])
+        )
+    (job.object_dir(name) / "element.json").write_text(
+        json.dumps({"pattern": pattern, "edited_video": str(edited_video), "frames": n_edit, "note": note})
+    )
+    return pattern, note
+
+
+def element_ready(job: Job, name: str) -> bool:
+    return (job.object_dir(name) / "element.json").is_file()
+
+
+# --- merge -------------------------------------------------------------------------------------
+
+
+@dataclass
+class MergeResult:
+    output_pattern: str
+    nuke_script: str
+    used: list[str]
+    missing: list[str]
+    dropped: list[str]
+
+
+def merge(job: Job, *, drop: list[str] | None = None) -> MergeResult:
+    names = [o["name"] for o in job.objects]
+    drop = [d for d in (drop or []) if d]
+    unknown = [d for d in drop if d not in names]
+    if unknown:
+        raise CleanupError(f"Can't drop {', '.join(unknown)}: not in this job. Objects: {', '.join(names)}.")
+    missing = [n for n in names if not element_ready(job, n)]
+    used = [n for n in names if n not in drop and n not in missing]
+    if not used:
+        raise CleanupError(
+            "No cleanup elements to merge. "
+            + (f"These objects have no element yet: {', '.join(missing)}." if missing else "Every object was dropped.")
+        )
+    first_frame = job.frames[0][0]
+    for number, path in job.frames:
+        header, plate = read_plate(path)
+        elements: dict[str, np.ndarray] = {}
+        mattes: dict[str, np.ndarray] = {}
+        for n in used:
+            e = OpenEXR.File(frame_path(element_pattern(job, n), number), separate_channels=True).channels()
+            rgba = np.stack([np.asarray(e[c].pixels, np.float32) for c in ("R", "G", "B", "A")], axis=-1)
+            elements[n] = rgba
+            mattes[n] = rgba[..., 3]
+        hdr = dict(header)
+        hdr["prepbuddy/cleanupObjects"] = "; ".join(o.describe() for o in job.cleanup_objects() if o.name in used)
+        hdr["prepbuddy/source"] = str(path)
+        combine.write_frame(
+            Path(frame_path(job.output_pattern, number)),
+            plate,
+            elements,
+            mattes,
+            header=hdr,
+            pixel_type=job.pixel_type,
+            compression=job.compression,
+        )
+    fx0, fy0, fx1, fy1 = job.display_window
+    objs = [o for o in job.cleanup_objects() if o.name in used]
+    script = nk.cleanup_script(
+        exr=job.output_pattern,
+        first=first_frame,
+        last=job.frames[-1][0],
+        width=fx1 - fx0 + 1,
+        height=fy1 - fy0 + 1,
+        objects=objs,
+        shot=job.shot,
+        redistort_stmap=job.redistort_stmap,
+        notes=f"Not in the comp: {', '.join(missing + drop)}" if (missing or drop) else "",
+    )
+    Path(job.nuke_script).parent.mkdir(parents=True, exist_ok=True)
+    Path(job.nuke_script).write_text(script)
+    return MergeResult(job.output_pattern, job.nuke_script, used, missing, drop)

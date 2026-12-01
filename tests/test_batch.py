@@ -185,3 +185,50 @@ def test_dry_run_shows_outputs(tmp_path: Path, plate: Path, capsys: pytest.Captu
 
 def test_denoise_task_writes_to_output(config: rb.Config) -> None:
     assert config.tasks["denoise"].set["Denoise (NAFNet)"]["output_file"] == "{output}"
+
+
+# --- lens distortion task ------------------------------------------------------------------------
+
+
+def test_lens_task_runs_after_denoise_on_the_denoised_plate(config: rb.Config) -> None:
+    lens_task = config.tasks["lens_distortion"]
+    assert lens_task.workflow is not None and lens_task.workflow.name == "lens-undistort-workflow-v001.py"
+    assert lens_task.after == ("denoise",)
+    assert list(config.tasks).index("denoise") < list(config.tasks).index("lens_distortion")
+    assert "lens_distortion" not in config.always_run  # on by default in the editor, not forced here
+    assert lens_task.inputs["Start Flow"]["input"]["$sequence"] == "{plate}"  # denoise publishes `plate`
+    node = lens_task.set["Lens Undistort (AnyCalib)"]
+    assert node["output_file"] == "{output}"
+    assert lens_task.publish["plate"] == "End Flow.undistorted"
+    assert {"nuke_script", "undistort_stmap", "redistort_stmap", "lens_json"} <= set(lens_task.publish)
+
+
+def test_lens_workflow_matches_tasks_json(config: rb.Config) -> None:
+    text = config.tasks["lens_distortion"].workflow.read_text()
+    assert "node_name='Lens Undistort (AnyCalib)'" in text
+    assert "node_type='LensUndistort'" in text
+    for ref in config.tasks["lens_distortion"].publish.values():
+        node, _, param = ref.partition(".")
+        assert node == "End Flow"
+        assert f"parameter_name='{param}'" in text, param
+
+
+def test_output_padding_follows_the_plate(config: rb.Config, tmp_path: Path) -> None:
+    assert rb.plate_padding("/p/a.%06d.exr") == 6
+    assert rb.plate_padding("/p/a.######.exr") == 6
+    assert rb.plate_padding("/p/a.001001.exr") == 6
+    assert rb.plate_padding("/p/a.####.exr") == 4
+    assert rb.plate_padding("/p/a.mov") is None
+    plate = tmp_path / "plate" / "a.%06d.exr"
+    ctx = _ctx(config, plate)
+    assert rb.resolve_output(config.default_output, ctx, "denoise").endswith("SH010_denoise.######.exr")
+    assert rb.resolve_output("out/x.#####.exr", ctx, "denoise").endswith("x.#####.exr")  # asked for: kept
+    assert rb.resolve_output("out/x.%04d.exr", ctx, "denoise").endswith("x.%04d.exr")
+
+
+def test_dry_run_plans_denoise_then_lens(tmp_path: Path, plate: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    csv_path = write_csv(tmp_path, f"shot,plate_path,tasks\nSH010,{plate},Lens distortion\n")
+    assert rb.main([str(csv_path), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Denoise -> Lens distortion\n" in out
+    assert str(plate.parent.parent / "prep" / "lens_distortion" / "v001" / "SH010_lens_distortion.####.exr") in out

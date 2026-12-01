@@ -1,7 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
-.venv/
+.venv*/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
@@ -20,3 +20,6 @@ outputs/
 
 # Batch runner output
 batch_runs/
+
+# Flow bridge site settings (no secrets, but site-specific)
+batch/flow_config.json

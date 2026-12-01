@@ -1,0 +1,660 @@
+"""Cleanup nodes: remove one or more objects from a plate with SAM 3 and a video edit model.
+
+A cleanup workflow wires them like this:
+
+    Cleanup Prep ── proxy_video ─────────────┐
+         │ objects                            ▼
+         └─► For Each ─► Get Dict Value(prompt) ─► SAM3 Segment Video ─► Cleanup Crop
+                                                                            │ video, edit_prompt
+                              Retry ┌─────────────────────────────────────────┘
+                                    ▼
+                              FLUX Video Edit ─► Cleanup Element
+    (loop done) ─► Cleanup Merge ─► layered EXR + Nuke script
+
+Every node takes the `job` path from Cleanup Prep, so they share one work folder and the order of
+objects never has to be matched up by hand.
+"""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from griptape.artifacts.video_url_artifact import VideoUrlArtifact
+from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterMode
+from griptape_nodes.exe_types.node_types import SuccessFailureNode
+from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
+from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
+from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
+from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
+from griptape_nodes.exe_types.param_types.parameter_video import ParameterVideo
+from griptape_nodes.files.file import File
+from griptape_nodes.traits.file_system_picker import FileSystemPicker
+from griptape_nodes.traits.options import Options
+from griptape_nodes.utils.async_utils import to_thread
+
+from ob_tools.core import colour
+from ob_tools.core.cleanup import job as cj
+from ob_tools.core.cleanup.objects import detector_prompt
+from ob_tools.core.paths import coerce_path
+
+logger = logging.getLogger("griptape_nodes")
+
+_IN = {ParameterMode.INPUT, ParameterMode.PROPERTY}
+_OUT = {ParameterMode.OUTPUT}
+
+
+def _ffmpeg() -> tuple[str, str]:
+    # static_ffmpeg is installed by the library loader from the manifest's pip dependencies.
+    from static_ffmpeg import run  # type: ignore[import-untyped]  # noqa: PLC0415
+
+    return run.get_or_fetch_platform_executables_else_raise()
+
+
+def _local_file(value: Any, suffix: str = ".mp4") -> str:
+    """A local path for a video input (path, artifact, dict, URL). Downloads it if it isn't on disk."""
+    raw = coerce_path(value)
+    if not raw:
+        return ""
+    if Path(raw).expanduser().is_file():
+        return str(Path(raw).expanduser())
+    try:
+        resolved = File(raw).resolve()
+        if resolved and Path(resolved).is_file():
+            return resolved
+    except Exception:  # noqa: BLE001 - fall through to reading the bytes
+        logger.debug("Could not resolve %s to a local file", raw, exc_info=True)
+    data = File(raw).read_bytes()
+    tmp = tempfile.NamedTemporaryFile(prefix="ob_cleanup_", suffix=suffix, delete=False)  # noqa: SIM115
+    tmp.write(data)
+    tmp.close()
+    return tmp.name
+
+
+def _video_list(value: Any) -> list[str]:
+    if value is None or value == "":
+        return []
+    items = value if isinstance(value, list | tuple) else [value]
+    return [p for p in (_local_file(v) for v in items) if p]
+
+
+class _CleanupNode(SuccessFailureNode):
+    """Shared bits: the job input, status handling, plain str outputs."""
+
+    def _add_job_input(self) -> None:
+        self._job_param = ParameterString(
+            name="job",
+            default_value="",
+            tooltip="The job from Cleanup Prep (path to its job.json). Optional when 'item' comes from Cleanup Prep's objects.",
+            allowed_modes=_IN,
+        )
+        self.add_parameter(self._job_param)
+
+    def _add_status(self, what: str) -> None:
+        self._create_status_parameters(
+            result_details_tooltip=f"Details about the {what}",
+            result_details_placeholder=f"{what.capitalize()} details will appear here.",
+            parameter_group_initially_collapsed=True,
+        )
+
+    def _job(self) -> cj.Job:
+        path = str(self.get_parameter_value("job") or "").strip()
+        if not path and self.get_parameter_by_name("item") is not None:
+            path = str(cj.item_dict(self.get_parameter_value("item")).get("job") or "")
+        return cj.load_job(path)
+
+    def _out(self, name: str, value: Any) -> None:
+        self.parameter_output_values[name] = value
+        self.publish_update_to_parameter(name, value)
+
+    def _fail(self, details: str) -> None:
+        self._set_status_results(was_successful=False, result_details=details)
+        logger.error("%s: %s", self.name, details)
+
+    def _ok(self, details: str) -> None:
+        self._set_status_results(was_successful=True, result_details=details)
+        logger.info("%s: %s", self.name, details)
+
+    def _str(self, name: str) -> str:
+        value = self.get_parameter_value(name)
+        return "" if value is None else str(value).strip()
+
+
+# ------------------------------------------------------------------------------------ Prep
+
+
+class CleanupPrep(_CleanupNode):
+    """Read the objects to remove and make a proxy of the plate for SAM 3.
+
+    task_description takes one object per line or separated by ';'. Name an object with
+    'name: prompt' (e.g. 'boom_mic: boom microphone'); the name becomes its EXR layer.
+    """
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        with ParameterGroup(name="Input") as group:
+            self._plate = ParameterString(
+                name="plate",
+                display_name="Plate (EXR sequence)",
+                default_value="",
+                tooltip="The plate to clean: an EXR #### sequence, usually the undistorted denoised plate.",
+                allowed_modes=_IN,
+            )
+            self._plate.add_trait(FileSystemPicker(allow_files=True, allow_directories=False, file_extensions=[".exr"]))
+            ParameterString(
+                name="task_description",
+                default_value="",
+                multiline=True,
+                tooltip="What to remove: one object per line or ';'. Optional 'name: prompt', e.g. 'boom_mic: boom microphone'.",
+                placeholder_text="boom_mic: boom microphone top left; tracking markers on the wall",
+                allowed_modes=_IN,
+            )
+            ParameterString(
+                name="input_colorspace",
+                default_value=cj.djob.AUTO,
+                tooltip="The plate's colourspace. 'auto' reads the EXR's colorspace tag, else assumes ACEScg.",
+                allowed_modes=_IN,
+                traits={
+                    Options(choices=[cj.djob.AUTO, colour.DEFAULT_OUTPUT, "ACEScct", "ACES2065-1"], allow_custom=True)
+                },
+            )
+            ParameterInt(
+                name="start_frame",
+                default_value=0,
+                min_val=0,
+                tooltip="Skip this many frames (from 0).",
+                allowed_modes=_IN,
+            )
+            ParameterInt(
+                name="max_frames", default_value=0, min_val=0, tooltip="Frames to clean. 0 = all.", allowed_modes=_IN
+            )
+            ParameterString(
+                name="shot",
+                default_value="",
+                tooltip="Shot name, used in file names and the Nuke script.",
+                allowed_modes=_IN,
+            )
+        self.add_node_element(group)
+
+        with ParameterGroup(name="Settings", ui_options={"collapsed": True}) as settings:
+            ParameterInt(
+                name="proxy_width",
+                default_value=1280,
+                min_val=256,
+                max_val=4096,
+                tooltip="Width of the proxy video SAM 3 sees. Smaller is faster; 1280 is plenty for most objects.",
+                allowed_modes=_IN,
+            )
+            ParameterString(
+                name="edit_prompt",
+                default_value=cj.DEFAULT_EDIT_PROMPT,
+                multiline=True,
+                tooltip="Instruction for the video edit model. {prompt} becomes each object's description.",
+                allowed_modes=_IN,
+            )
+            ParameterString(
+                name="redistort_stmap",
+                default_value="",
+                tooltip="Optional redistort STMap from Lens Undistort. The Nuke script then also puts the comp back through the lens.",
+                allowed_modes=_IN,
+            )
+            ParameterString(
+                name="pixel_type", default_value="HALF", allowed_modes=_IN, traits={Options(choices=["HALF", "FLOAT"])}
+            )
+            ParameterString(
+                name="compression",
+                default_value="ZIP",
+                allowed_modes=_IN,
+                traits={Options(choices=list(cj.combine.COMPRESSION))},
+            )
+            ParameterBool(
+                name="redo_all",
+                default_value=False,
+                tooltip=(
+                    "Off: running again on the same output keeps objects that already finished and only redoes "
+                    "the rest (failed ones, or ones whose prompt changed). On: redo every object."
+                ),
+                allowed_modes=_IN,
+            )
+        self.add_node_element(settings)
+
+        self.add_parameter(
+            ParameterString(
+                name="output_file",
+                default_value="",
+                tooltip=(
+                    "Where the cleanup EXR goes: an absolute #### path. Blank writes ../cleanup/<shot>_cleanup.####.exr "
+                    "next to the plate's folder. The work folder (proxy, crops, elements) sits beside it."
+                ),
+                allowed_modes=_IN,
+            )
+        )
+
+        self.add_parameter(
+            ParameterVideo(name="proxy_video", tooltip="Proxy of the plate for SAM 3.", allowed_modes=_OUT)
+        )
+        self.add_parameter(
+            Parameter(
+                name="objects",
+                type="list",
+                output_type="list",
+                default_value=[],
+                tooltip="One item per object (name, prompt, edit_prompt). Feed it to a For Each.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="job",
+                default_value="",
+                tooltip="Path to job.json. Connect it to every other cleanup node.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(ParameterInt(name="object_count", default_value=0, allowed_modes=_OUT))
+        self.add_parameter(
+            ParameterString(
+                name="output_path",
+                default_value="",
+                tooltip="Where the cleanup EXR will be written.",
+                allowed_modes=_OUT,
+            )
+        )
+        self._add_status("cleanup prep")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        plate = coerce_path(self.get_parameter_value("plate"))
+        if not plate:
+            self._fail("No plate. Enter an EXR #### sequence path or connect one.")
+            return
+        try:
+            ffmpeg, _ = await to_thread(_ffmpeg)
+            job = await to_thread(
+                cj.prepare,
+                plate=File(plate).resolve() if "://" in plate else plate,
+                description=self._str("task_description"),
+                ffmpeg=ffmpeg,
+                output_pattern=coerce_path(self.get_parameter_value("output_file")),
+                input_colorspace=self._str("input_colorspace") or cj.djob.AUTO,
+                start_frame=int(self.get_parameter_value("start_frame") or 0),
+                max_frames=int(self.get_parameter_value("max_frames") or 0),
+                proxy_width=int(self.get_parameter_value("proxy_width") or 1280),
+                shot=self._str("shot"),
+                redistort_stmap=coerce_path(self.get_parameter_value("redistort_stmap")),
+                edit_prompt=self._str("edit_prompt"),
+                pixel_type=self._str("pixel_type") or "HALF",
+                compression=self._str("compression") or "ZIP",
+            )
+        except (cj.CleanupError, ValueError) as e:
+            self._fail(str(e))
+            return
+        except Exception as e:
+            logger.exception("Cleanup Prep failed")
+            self._fail(f"Cleanup Prep failed: {e}")
+            return
+        self._out("proxy_video", VideoUrlArtifact(value=job.proxy_video, name=Path(job.proxy_video).name))
+        redo = bool(self.get_parameter_value("redo_all"))
+        if redo:
+            for o in job.objects:
+                marker = job.object_dir(o["name"]) / "element.json"
+                if marker.is_file():
+                    marker.unlink()
+        items = job.items(pending_only=True)
+        self._out("objects", items)
+        self._out("job", job.job_path)
+        self._out("object_count", len(job.objects))
+        self._out("output_path", job.output_pattern)
+        todo = {i["name"] for i in items}
+        listing = "\n".join(
+            f"  {o.describe()}" + ("" if o.name in todo else "  (done in an earlier run, kept)")
+            for o in job.cleanup_objects()
+        )
+        self._ok(
+            f"{len(job.objects)} object(s) to remove from {len(job.frames)} frame(s):\n{listing}\n"
+            f"Proxy {job.proxy_size[0]}x{job.proxy_size[1]}; {'; '.join(job.notes)}.\nOutput: {job.output_pattern}"
+        )
+
+
+# ---------------------------------------------------------------------------------- Object
+
+
+class CleanupObject(_CleanupNode):
+    """Unpack one For Each item from Cleanup Prep: the object's prompt for the mask node, the plate proxy, the job."""
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self.add_parameter(
+            Parameter(
+                name="item",
+                type="any",
+                input_types=["any"],
+                default_value=None,
+                tooltip="The For Each current_item from Cleanup Prep's objects.",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="prompt", default_value="", tooltip="What to segment, for the mask node: lower case and ending in '.', as Grounding DINO expects.", allowed_modes=_OUT
+            )
+        )
+        self.add_parameter(
+            ParameterVideo(name="proxy_video", tooltip="The plate proxy, for the mask node.", allowed_modes=_OUT)
+        )
+        self.add_parameter(
+            ParameterString(
+                name="name", default_value="", tooltip="The object's name (its EXR layer).", allowed_modes=_OUT
+            )
+        )
+        self.add_parameter(ParameterString(name="edit_prompt", default_value="", allowed_modes=_OUT))
+        self.add_parameter(ParameterString(name="job_path", default_value="", allowed_modes=_OUT))
+        self._add_status("object")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        item = cj.item_dict(self.get_parameter_value("item"))
+        if not item.get("name") or not item.get("job"):
+            self._fail("'item' isn't an object from Cleanup Prep. Connect the For Each current_item.")
+            return
+        proxy = str(item.get("proxy_video") or "")
+        self._out("prompt", detector_prompt(str(item.get("prompt") or "")))
+        self._out("proxy_video", VideoUrlArtifact(value=proxy, name=Path(proxy).name))
+        self._out("name", str(item["name"]))
+        self._out("edit_prompt", str(item.get("edit_prompt") or ""))
+        self._out("job_path", str(item["job"]))
+        self._ok(f"{item['name']}: {item.get('prompt')}")
+
+
+# ------------------------------------------------------------------------------------ Crop
+
+
+class CleanupCrop(_CleanupNode):
+    """Join SAM 3's masks for one object and cut a padded box of the plate around it as an MP4.
+
+    The MP4 goes to the video edit model (e.g. FLUX Video Edit) together with edit_prompt.
+    """
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self._add_job_input()
+        self.add_parameter(
+            Parameter(
+                name="item",
+                type="any",
+                input_types=["any"],
+                default_value=None,
+                tooltip="The For Each current_item from Cleanup Prep's objects (or an object name).",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            Parameter(
+                name="masks",
+                type="list",
+                input_types=["list", "list[VideoUrlArtifact]", "VideoUrlArtifact", "str"],
+                default_value=[],
+                tooltip="SAM3 Segment Video's output_masks for this object. Several masks (e.g. many markers) are joined.",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        with ParameterGroup(name="Settings", ui_options={"collapsed": True}) as settings:
+            ParameterFloat(
+                name="padding",
+                default_value=0.5,
+                min_val=0.0,
+                max_val=3.0,
+                tooltip="Extra plate around the object, as a fraction of its size, so the model sees the background.",
+                allowed_modes=_IN,
+            )
+            ParameterInt(
+                name="max_edit_size",
+                default_value=1920,
+                min_val=256,
+                max_val=4096,
+                tooltip="Longest side of the clip sent to the edit model. Bigger crops are scaled down.",
+                allowed_modes=_IN,
+            )
+            ParameterFloat(
+                name="max_seconds",
+                default_value=15.0,
+                min_val=1.0,
+                max_val=120.0,
+                tooltip="Longest clip the edit model takes (FLUX Video Edit: 15 s). Longer shots are played faster to fit.",
+                allowed_modes=_IN,
+            )
+        self.add_node_element(settings)
+        self.add_parameter(
+            ParameterVideo(name="video", tooltip="Cropped plate clip for the edit model.", allowed_modes=_OUT)
+        )
+        self.add_parameter(
+            ParameterString(
+                name="edit_prompt", default_value="", tooltip="Instruction for the edit model.", allowed_modes=_OUT
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="name", default_value="", tooltip="The object's name (its EXR layer).", allowed_modes=_OUT
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="job_path", default_value="", tooltip="The job, passed on to Cleanup Element.", allowed_modes=_OUT
+            )
+        )
+        self._add_status("crop")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        try:
+            job = await to_thread(self._job)
+            name = cj.item_name(self.get_parameter_value("item"))
+            if not name:
+                raise cj.CleanupError("No object. Connect the For Each current_item to 'item'.")
+            videos = await to_thread(_video_list, self.get_parameter_value("masks"))
+            ffmpeg, _ = await to_thread(_ffmpeg)
+            crop = await to_thread(
+                cj.crop_object,
+                job,
+                name,
+                videos,
+                ffmpeg,
+                padding=float(self.get_parameter_value("padding") or 0.5),
+                max_edit_size=int(self.get_parameter_value("max_edit_size") or 1920),
+                max_seconds=float(self.get_parameter_value("max_seconds") or 15.0),
+            )
+        except (cj.CleanupError, ValueError) as e:
+            self._fail(str(e))
+            return
+        except Exception as e:
+            logger.exception("Cleanup Crop failed")
+            self._fail(f"Cleanup Crop failed: {e}")
+            return
+        self._out("video", VideoUrlArtifact(value=crop.video, name=Path(crop.video).name))
+        self._out("edit_prompt", crop.edit_prompt)
+        self._out("name", crop.name)
+        self._out("job_path", job.job_path)
+        x0, y0, x1, y1 = crop.box
+        details = (
+            f"{crop.name}: {len(videos)} mask video(s) joined; box {x1 - x0}x{y1 - y0} at {x0},{y0}, "
+            f"sent at {crop.encode_size[0]}x{crop.encode_size[1]}, {crop.frames} frames @ {crop.fps} fps."
+        )
+        self._ok(details + (f"\n{crop.note}" if crop.note else ""))
+
+
+# --------------------------------------------------------------------------------- Element
+
+
+class CleanupElement(_CleanupNode):
+    """Turn the edited clip into this object's cleanup element: linear, inside the matte, colour-matched."""
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self._add_job_input()
+        self.add_parameter(
+            Parameter(
+                name="item",
+                type="any",
+                input_types=["any"],
+                default_value=None,
+                tooltip="The For Each current_item, or Cleanup Crop's 'name'.",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            ParameterVideo(
+                name="edited_video",
+                tooltip="The edit model's result for this object's crop (e.g. FLUX Video Edit's video_url).",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        with ParameterGroup(name="Matte", ui_options={"collapsed": True}) as group:
+            ParameterInt(
+                name="grow",
+                default_value=6,
+                min_val=0,
+                max_val=200,
+                tooltip="Grow the SAM matte by this many pixels.",
+                allowed_modes=_IN,
+            )
+            ParameterInt(
+                name="softness",
+                default_value=8,
+                min_val=0,
+                max_val=200,
+                tooltip="Soften the matte edge over about this many pixels.",
+                allowed_modes=_IN,
+            )
+            ParameterBool(
+                name="colour_match",
+                default_value=True,
+                tooltip="Match the edit's colour to the plate in a ring around the matte (fixes small global shifts from the model).",
+                allowed_modes=_IN,
+            )
+        self.add_node_element(group)
+        self.add_parameter(
+            ParameterString(
+                name="output_path", default_value="", tooltip="The element's EXR #### sequence.", allowed_modes=_OUT
+            )
+        )
+        self.add_parameter(ParameterString(name="name", default_value="", allowed_modes=_OUT))
+        self._add_status("element")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        try:
+            job = await to_thread(self._job)
+            name = cj.item_name(self.get_parameter_value("item"))
+            if not name:
+                raise cj.CleanupError(
+                    "No object. Connect the For Each current_item (or Cleanup Crop's name) to 'item'."
+                )
+            edited = await to_thread(_local_file, self.get_parameter_value("edited_video"))
+            if not edited:
+                raise cj.CleanupError(f"No edited video for '{name}'. Connect the edit model's video output.")
+            ffmpeg, ffprobe = await to_thread(_ffmpeg)
+            pattern, note = await to_thread(
+                cj.make_element,
+                job,
+                name,
+                edited,
+                ffmpeg,
+                ffprobe,
+                grow=int(self.get_parameter_value("grow") or 0),
+                softness=int(self.get_parameter_value("softness") or 0),
+                colour_match=bool(self.get_parameter_value("colour_match")),
+            )
+        except (cj.CleanupError, ValueError) as e:
+            self._fail(str(e))
+            return
+        except Exception as e:
+            logger.exception("Cleanup Element failed")
+            self._fail(f"Cleanup Element failed: {e}")
+            return
+        self._out("output_path", pattern)
+        self._out("name", name)
+        self._ok(f"{name}: element written to {pattern}" + (f" ({note})" if note else ""))
+
+
+# ----------------------------------------------------------------------------------- Merge
+
+
+class CleanupMerge(_CleanupNode):
+    """Write the layered cleanup EXR (comp, PLATE, MATTES, one layer per object) and a Nuke script.
+
+    Objects whose element failed are left out and listed. Name objects in 'drop' to rebuild the comp
+    without them.
+    """
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self._add_job_input()
+        self.add_parameter(
+            Parameter(
+                name="wait_for",
+                type="any",
+                input_types=["any"],
+                default_value=None,
+                tooltip="Optional: connect the For Each results so this runs after every object is done.",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="drop",
+                default_value="",
+                tooltip="Objects to leave out of the comp, comma-separated, e.g. 'boom_mic'. Blank uses every finished object.",
+                allowed_modes=_IN,
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="output_path",
+                default_value="",
+                tooltip="The layered cleanup EXR #### sequence.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(
+            ParameterString(name="nuke_script", default_value="", tooltip="The .nk script.", allowed_modes=_OUT)
+        )
+        self.add_parameter(
+            ParameterString(
+                name="elements", default_value="", tooltip="Objects in the comp, comma-separated.", allowed_modes=_OUT
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="missing",
+                default_value="",
+                tooltip="Objects with no element (failed), comma-separated.",
+                allowed_modes=_OUT,
+            )
+        )
+        self._add_status("merge")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        try:
+            job = await to_thread(self._job)
+            drop = [d.strip() for d in self._str("drop").replace(";", ",").split(",") if d.strip()]
+            result = await to_thread(cj.merge, job, drop=drop)
+        except (cj.CleanupError, ValueError) as e:
+            self._fail(str(e))
+            return
+        except Exception as e:
+            logger.exception("Cleanup Merge failed")
+            self._fail(f"Cleanup Merge failed: {e}")
+            return
+        self._out("output_path", result.output_pattern)
+        self._out("nuke_script", result.nuke_script)
+        self._out("elements", ",".join(result.used))
+        self._out("missing", ",".join(result.missing))
+        details = f"Wrote {len(job.frames)} frame(s) with {', '.join(result.used)} to {result.output_pattern}; Nuke script {result.nuke_script}."
+        if result.missing:
+            details += f"\nNo element (failed or not run): {', '.join(result.missing)}."
+        if result.dropped:
+            details += f"\nLeft out on request: {', '.join(result.dropped)}."
+        self._ok(details)

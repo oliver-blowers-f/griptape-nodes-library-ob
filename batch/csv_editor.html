@@ -114,7 +114,7 @@
           <th class="col-plate">Plate path<small>/path/plate.####.exr, a frame, or a .mov</small></th>
           <th class="col-cs">Colourspace</th>
           <th class="col-range">Frame range<small>blank = all frames</small></th>
-          <th class="col-tasks">Tasks<small>Denoise always runs</small></th>
+          <th class="col-tasks">Tasks<small>Denoise always runs; Lens distortion on by default</small></th>
           <th class="col-desc">Task description<small>what to clean up / remove</small></th>
           <th class="col-notes">Notes</th>
           <th class="col-out">Outputs<small>per task; blank = default output</small></th>
@@ -135,7 +135,7 @@
     <h2>Run it</h2>
     <div class="hint">Export the CSV, then from the library repo folder in Terminal:</div>
     <pre id="cmd"></pre>
-    <div class="hint" style="margin-top:8px">Add <code>--dry-run</code> to check the CSV and see what would run first. Tasks without a workflow yet (Lens distortion, Key, Roto, Cleanup/Prep) are kept in the CSV and skipped until their workflow is added to <code>batch/tasks.json</code>.</div>
+    <div class="hint" style="margin-top:8px">Add <code>--dry-run</code> to check the CSV and see what would run first. Every shot is denoised, then lens-undistorted if Lens distortion is ticked (on for new shots). Tasks without a workflow yet (Key, Roto, Cleanup/Prep) are kept in the CSV and skipped until their workflow is added to <code>batch/tasks.json</code>.</div>
   </div>
 </main>
 
@@ -153,10 +153,10 @@
 // Keep these ids in step with batch/tasks.json ("label" is what the runner also accepts).
 const TASKS = [
   { id: "denoise",         label: "Denoise",         always: true },
-  { id: "lens_distortion", label: "Lens distortion", later: true },
+  { id: "lens_distortion", label: "Lens distortion", byDefault: true },
   { id: "key",             label: "Key",             later: true },
   { id: "roto",            label: "Roto",            later: true },
-  { id: "cleanup",         label: "Cleanup/Prep",    later: true, needsDescription: true },
+  { id: "cleanup",         label: "Cleanup/Prep",    needsDescription: true },
 ];
 const COLOURSPACES = ["auto", "ACEScg", "ACES2065-1", "ACEScct", "Linear Rec.709 (sRGB)", "sRGB Encoded Rec.709 (sRGB)", "Gamma 2.4 Encoded Rec.709", "ARRI LogC4", "ARRI LogC3 (EI800)", "S-Log3 S-Gamut3.Cine", "Log3G10 REDWideGamutRGB", "V-Log V-Gamut", "Apple Log"];
 // Same as "default_output" in batch/tasks.json.
@@ -179,7 +179,7 @@ const $ = (id) => document.getElementById(id);
 const norm = (s) => String(s || "").trim().toLowerCase().replace(/[\s_\-]+/g, "");
 
 function newRow(extra = {}) {
-  return { shot: "", plate_path: "", colourspace: "auto", first_frame: "", last_frame: "", tasks: ["denoise"], task_description: "", notes: "", outputs: {}, ...extra };
+  return { shot: "", plate_path: "", colourspace: "auto", first_frame: "", last_frame: "", tasks: ["denoise", ...TASKS.filter((t) => t.byDefault).map((t) => t.id)], task_description: "", notes: "", outputs: {}, ...extra };
 }
 
 // ---------------------------------------------------------------- output paths (as batch/run_batch.py resolves them)
@@ -214,7 +214,19 @@ function resolveOutput(r, id) {
     if (part === "..") { if (out.length > 1) out.pop(); }
     else if (part !== "." && !(part === "" && out.length)) out.push(part);
   }
-  return out.join("/") || "/";
+  let path = out.join("/") || "/";
+  // A plain #### follows the plate's padding, as the runner does (%06d plates give ######).
+  const pad = platePadding(r.plate_path);
+  if (pad && pad !== 4) path = path.replace(/([^\/]*)$/, (name) => name.replace(/(^|[^#])####(?!#)/, (m, pre) => pre + "#".repeat(pad)));
+  return path;
+}
+
+function platePadding(plate) {
+  const name = String(plate).trim().split(/[\\/]/).pop();
+  const m = name.match(/(#+|%0(\d+)d|@+)/);
+  if (m) return m[2] ? Number(m[2]) : m[1].length;
+  const d = name.match(/[._](\d{3,})\.[A-Za-z0-9]+$/);
+  return d ? d[1].length : null;
 }
 
 
@@ -352,7 +364,7 @@ function render() {
       const on = t.always || r.tasks.includes(t.id);
       return el("span", {
         class: "chip" + (on ? " on" : "") + (t.always ? " locked" : ""),
-        title: t.always ? "Every shot is denoised first" : t.later ? "Saved in the CSV; skipped until its workflow is added" : "",
+        title: t.always ? "Every shot is denoised first" : t.later ? "Saved in the CSV; skipped until its workflow is added" : t.byDefault ? "On for new shots; click to turn off for this shot" : "",
         onclick: () => { if (t.always) return; r.tasks = on ? r.tasks.filter((x) => x !== t.id) : [...r.tasks, t.id]; save(); render(); },
       }, t.label, t.later ? el("span", { class: "later" }, "soon") : null);
     }));
