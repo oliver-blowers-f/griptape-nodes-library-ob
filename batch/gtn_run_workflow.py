@@ -45,6 +45,20 @@ _FRAME_TOKEN = re.compile(r"(#+|%0(\d+)d|@+)")
 _DIGITS_BEFORE_EXT = re.compile(r"(\d+)(\.[A-Za-z0-9]+)$")
 
 
+def use_system_certificates() -> bool:
+    """Trust the macOS Keychain for TLS, as the desktop app does (truststore.inject_into_ssl in its
+    start_app). Behind a TLS-inspecting proxy, downloads such as Griptape Cloud's hosted results
+    (FLUX Video Edit) otherwise fail with CERTIFICATE_VERIFY_FAILED. Returns whether it was applied."""
+    if os.environ.get("GTN_BATCH_NO_TRUSTSTORE"):
+        return False
+    try:
+        import truststore
+    except ImportError:
+        return False
+    truststore.inject_into_ssl()
+    return True
+
+
 # --------------------------------------------------------------------------- sequences (no engine)
 
 
@@ -233,6 +247,8 @@ def main(argv: list[str]) -> int:
         return 2
     job = json.loads(Path(argv[1]).read_text())
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if use_system_certificates():
+        logging.getLogger("gtn_batch").info("TLS: using the macOS system certificate store (truststore)")
     started = time.time()
     record: dict[str, Any] = {"ok": False, "workflow": job.get("workflow"), "started": started}
     try:

@@ -242,3 +242,53 @@ def test_engine_env_enables_mps_fallback(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_engine_env_keeps_existing_mps_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
     assert rb.engine_env()["PYTORCH_ENABLE_MPS_FALLBACK"] == "0"
+
+
+def test_engine_env_takes_cloud_key_from_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key_file = tmp_path / "griptape_cloud_key"
+    key_file.write_text("gt-test-not-a-real-key\n")
+    monkeypatch.setattr(rb, "CLOUD_KEY_FILE", key_file)
+    monkeypatch.delenv("GT_CLOUD_API_KEY", raising=False)
+    assert rb.engine_env()["GT_CLOUD_API_KEY"] == "gt-test-not-a-real-key"
+    monkeypatch.setenv("GT_CLOUD_API_KEY", "gt-from-env")
+    assert rb.engine_env()["GT_CLOUD_API_KEY"] == "gt-from-env"  # an explicit environment variable wins
+
+
+def test_engine_env_without_cloud_key_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(rb, "CLOUD_KEY_FILE", tmp_path / "missing")
+    monkeypatch.delenv("GT_CLOUD_API_KEY", raising=False)
+    assert "GT_CLOUD_API_KEY" not in rb.engine_env()  # the engine falls back to its own .env as before
+
+
+def test_harness_uses_system_certificates(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    fake = type(sys)("truststore")
+    fake.inject_into_ssl = lambda: calls.append(1)
+    monkeypatch.setitem(sys.modules, "truststore", fake)
+    monkeypatch.delenv("GTN_BATCH_NO_TRUSTSTORE", raising=False)
+    assert harness.use_system_certificates() is True and calls == [1]
+    monkeypatch.setenv("GTN_BATCH_NO_TRUSTSTORE", "1")
+    assert harness.use_system_certificates() is False and calls == [1]
+    monkeypatch.delenv("GTN_BATCH_NO_TRUSTSTORE")
+    monkeypatch.setitem(sys.modules, "truststore", None)  # not installed
+    assert harness.use_system_certificates() is False
+
+
+def test_published_values_that_are_not_files(config: rb.Config, tmp_path: Path) -> None:
+    """Cleanup publishes object names and a 'missing' list beside its files: only paths are checked on disk."""
+    task = config.tasks["cleanup"]
+    exr = tmp_path / "v004" / "SH_cleanup.####.exr"
+    exr.parent.mkdir()
+    (exr.parent / "SH_cleanup.1001.exr").write_bytes(b"x")
+    nk = exr.parent / "SH_cleanup.nk"
+    nk.write_text("Root {}")
+    out = {"End Flow": {"output_path": str(exr), "nuke_script": str(nk), "elements": "buoy_left,buoy_right", "missing": ""}}
+    status, message, pub = rb.collect_published(task, out, 0)
+    assert (status, message) == ("ok", "")
+    assert pub == {"cleanup_exr": str(exr), "cleanup_nuke_script": str(nk), "cleanup_elements": "buoy_left,buoy_right"}
+    # a file path that wasn't written this run still fails
+    status, message, _ = rb.collect_published(task, out, 4_000_000_000)
+    assert status == "failed" and "no files were written" in message
+    # the main output is still required
+    out["End Flow"]["output_path"] = ""
+    assert rb.collect_published(task, out, 0)[0] == "failed"

@@ -62,12 +62,22 @@ PYTHON_CANDIDATES = (
 # becomes a placeholder.
 APP_SUPPORT = Path("~/Library/Application Support/Griptape Nodes").expanduser()
 
+# The desktop app hands its engine GT_CLOUD_API_KEY as an environment variable, not through the
+# engine's .env, so a headless run only sees whatever (possibly stale) key is in that .env and
+# Griptape Cloud nodes (FLUX Video Edit) answer 401. Put the app's key in this file (one line,
+# chmod 600) and every batch run gets it; an environment variable that is already set wins.
+CLOUD_KEY_FILE = Path("~/.config/csstudio/griptape_cloud_key").expanduser()
+
 
 def engine_env() -> dict[str, str]:
     env = dict(os.environ)
     for var, sub in (("XDG_CONFIG_HOME", "xdg_config_home"), ("XDG_DATA_HOME", "xdg_data_home")):
         if not env.get(var) and (APP_SUPPORT / sub).is_dir():
             env[var] = str(APP_SUPPORT / sub)
+    if not env.get("GT_CLOUD_API_KEY") and CLOUD_KEY_FILE.is_file():
+        key = CLOUD_KEY_FILE.read_text().strip()
+        if key:
+            env["GT_CLOUD_API_KEY"] = key
     # Some SAM2 / G-DINO ops (e.g. aten::_cummax_helper) aren't implemented on Apple MPS: run those on CPU.
     env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     return env
@@ -472,6 +482,31 @@ def lookup_output(output: dict[str, Any], ref: str) -> Any:
     return (output.get(node) or {}).get(param)
 
 
+def collect_published(task: Task, output: dict[str, Any], started: float) -> tuple[str, str, dict[str, str]]:
+    """(status, message, published) from a finished workflow's End Flow values.
+
+    The first publish entry is the task's main output and must be set. Others may be empty (e.g.
+    cleanup_missing when every object worked). Values that are file paths must have been written
+    this run; other values (e.g. cleanup_elements "buoy_left,buoy_right") are published as they are.
+    """
+    published: dict[str, str] = {}
+    for i, (var, ref) in enumerate(task.publish.items()):
+        path = output_path(lookup_output(output, ref))
+        if not path:
+            if i == 0:
+                return "failed", f"workflow finished but {ref} is empty", published
+            continue
+        if task.check_new_files and is_file_path(path) and not fresh_on_disk(path, started):
+            return "failed", f"{ref} = {path}, but no files were written there this run", published
+        published[var] = path
+    return "ok", "", published
+
+
+def is_file_path(value: str) -> bool:
+    """A published value that names a file or sequence on disk (absolute or ~ path), not a plain value."""
+    return os.path.isabs(os.path.expanduser(value))
+
+
 def fresh_on_disk(path: str, since: float) -> bool:
     """The output exists and at least one file of it was written during this run."""
     pattern = re.sub(r"%0\d+d|#+|@+", "*", path)
@@ -564,16 +599,7 @@ def run_task(
     output = record.get("output") or {}
     published: dict[str, str] = {}
     if rc == 0 and record.get("ok"):
-        status = "ok"
-        for var, ref in task.publish.items():
-            path = output_path(lookup_output(output, ref))
-            if not path:
-                status, message = "failed", f"workflow finished but {ref} is empty"
-                break
-            if task.check_new_files and not fresh_on_disk(path, started):
-                status, message = "failed", f"{ref} = {path}, but no files were written there this run"
-                break
-            published[var] = path
+        status, message, published = collect_published(task, output, started)
     elif not message:
         message = record.get("error") or f"exit code {rc}; see log"
 
