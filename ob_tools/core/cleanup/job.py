@@ -420,6 +420,7 @@ class Crop:
     frames: int
     fps: str
     note: str = ""
+    mask_video: str = ""  # the object's mask over the same crop (white on black), for checking and inpainting
 
 
 def crop_object(  # noqa: PLR0913
@@ -499,6 +500,14 @@ def crop_object(  # noqa: PLR0913
 
     video = d / f"{name}_crop.mp4"
     media.write_mp4(ffmpeg, video, _frames(), box.width, box.height, fps, out_size=(ew, eh))
+
+    def _mask_frames():  # noqa: ANN202
+        for m in stack:
+            g = media.to_uint8(sample_mask(m, box, sx, sy))
+            yield np.repeat(g[..., None], 3, axis=2)
+
+    mask_video = d / f"{name}_crop_mask.mp4"
+    media.write_mp4(ffmpeg, mask_video, _mask_frames(), box.width, box.height, fps, out_size=(ew, eh), crf=1)
     crop = Crop(
         name=name,
         video=str(video),
@@ -508,6 +517,7 @@ def crop_object(  # noqa: PLR0913
         frames=n,
         fps=str(fps),
         note=note,
+        mask_video=str(mask_video),
     )
     (d / "crop.json").write_text(json.dumps(asdict(crop), indent=2))
     return crop
@@ -523,6 +533,59 @@ def _load_crop(job: Job, name: str) -> tuple[Crop, np.ndarray]:
     shape = tuple(int(v) for v in packed["shape"])
     stack = np.unpackbits(packed["masks"], axis=-1, count=shape[-1]).astype(bool).reshape(shape)
     return Crop(**data), stack
+
+
+# --- per-object state between the mask/crop loop and the edit loop ------------------------------
+
+FAILED_FILE = "failed.txt"
+
+
+def mark_failed(job: Job, name: str, reason: str, *, overwrite: bool = False) -> None:
+    """Note why an object has no crop, for the edit loop and the task's note. Keeps the first reason
+    (the mask node's) unless `overwrite`."""
+    d = job.object_dir(name)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / FAILED_FILE
+    if overwrite or not path.is_file():
+        path.write_text(str(reason).strip() + "\n")
+
+
+def failure_reason(job: Job, name: str) -> str:
+    path = job.object_dir(name) / FAILED_FILE
+    return path.read_text().strip() if path.is_file() else ""
+
+
+def reset_object(job: Job, name: str) -> None:
+    """Forget an object's crop and failure from an earlier attempt, before masking it again."""
+    d = job.object_dir(name)
+    for stale in (d / "crop.json", d / FAILED_FILE):
+        stale.unlink(missing_ok=True)
+
+
+def edit_items(job: Job, items: list[dict]) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Split the mask/crop loop's objects into those ready to edit (with their crop clip, crop mask
+    and edit prompt) and those that failed, with why."""
+    ready: list[dict] = []
+    failed: list[tuple[str, str]] = []
+    for item in items:
+        name = item_name(item)
+        if not name:
+            continue
+        if (job.object_dir(name) / "crop.json").is_file() and not failure_reason(job, name):
+            crop, _ = _load_crop(job, name)
+            ready.append(
+                {
+                    **item_dict(item),
+                    "name": name,
+                    "job": job.job_path,
+                    "crop_video": crop.video,
+                    "crop_mask_video": crop.mask_video,
+                    "edit_prompt": crop.edit_prompt,
+                }
+            )
+        else:
+            failed.append((name, failure_reason(job, name) or "no mask or crop (see the log)"))
+    return ready, failed
 
 
 # --- elements ----------------------------------------------------------------------------------

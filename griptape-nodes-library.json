@@ -31,7 +31,9 @@
         "opencolorio>=2.4",
         "static-ffmpeg>=3.0",
         "torch==2.7.0",
-        "pyyaml>=6.0"
+        "pyyaml>=6.0",
+        "transformers==5.13.0",
+        "torchvision==0.22.0"
       ]
     }
   },
@@ -168,6 +170,17 @@
       }
     },
     {
+      "class_name": "Sam3VideoMask",
+      "file_path": "ob_tools/nodes/sam3.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Find and track a text prompt through a video with Meta's SAM 3 on the Mac (MPS): mask video for Cleanup Crop plus a tinted preview",
+        "display_name": "Video Mask (SAM 3)",
+        "icon": "scan-eye",
+        "group": "cleanup"
+      }
+    },
+    {
       "class_name": "CleanupCrop",
       "file_path": "ob_tools/nodes/cleanup.py",
       "metadata": {
@@ -175,6 +188,28 @@
         "description": "Join SAM 3's masks for one object and cut a padded clip of the plate around it for a video edit model",
         "display_name": "Cleanup Crop",
         "icon": "crop",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupReady",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Between the mask + crop loop and the edit loop: pass on the objects that got a crop, list the ones that didn't and why",
+        "display_name": "Cleanup Ready",
+        "icon": "list-filter",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupEditItem",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Unpack one object in the edit loop: its crop clip, crop mask and edit prompt",
+        "display_name": "Cleanup Edit Item",
+        "icon": "scissors",
         "group": "cleanup"
       }
     },

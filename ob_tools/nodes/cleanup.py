@@ -4,7 +4,7 @@ A cleanup workflow wires them like this:
 
     Cleanup Prep ── proxy_video ─────────────┐
          │ objects                            ▼
-         └─► For Each ─► Get Dict Value(prompt) ─► SAM3 Segment Video ─► Cleanup Crop
+         └─► For Each ─► Cleanup Object ─► Video Mask (SAM 3) ─► Cleanup Crop
                                                                             │ video, edit_prompt
                               Retry ┌─────────────────────────────────────────┘
                                     ▼
@@ -596,6 +596,13 @@ class CleanupCrop(_CleanupNode):
             ParameterVideo(name="video", tooltip="Cropped plate clip for the edit model.", allowed_modes=_OUT)
         )
         self.add_parameter(
+            ParameterVideo(
+                name="mask_video",
+                tooltip="The object's mask over the same crop (white on black): to check the crop, or for an inpainting model.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(
             ParameterString(
                 name="edit_prompt", default_value="", tooltip="Instruction for the edit model.", allowed_modes=_OUT
             )
@@ -611,6 +618,15 @@ class CleanupCrop(_CleanupNode):
             )
         )
         self._add_status("crop")
+
+    def _note_failed(self, reason: str) -> None:
+        """Leave the reason in the object's folder for Cleanup Ready (keeps the mask node's, if any)."""
+        try:
+            name = cj.item_name(self.get_parameter_value("item"))
+            if name:
+                cj.mark_failed(self._job(), name, reason)
+        except Exception:  # noqa: BLE001 - only a note
+            logger.debug("Could not record the crop failure", exc_info=True)
 
     async def aprocess(self) -> None:
         self._clear_execution_status()
@@ -634,12 +650,16 @@ class CleanupCrop(_CleanupNode):
             )
         except (cj.CleanupError, ValueError) as e:
             self._fail(str(e))
+            self._note_failed(str(e))
             return
         except Exception as e:
             logger.exception("Cleanup Crop failed")
             self._fail(f"Cleanup Crop failed: {e}")
+            self._note_failed(f"Cleanup Crop failed: {e}")
             return
         self._out("video", VideoUrlArtifact(value=crop.video, name=Path(crop.video).name))
+        if crop.mask_video:
+            self._out("mask_video", VideoUrlArtifact(value=crop.mask_video, name=Path(crop.mask_video).name))
         self._out("edit_prompt", crop.edit_prompt)
         self._out("name", crop.name)
         self._out("job_path", job.job_path)
@@ -649,6 +669,128 @@ class CleanupCrop(_CleanupNode):
             f"sent at {crop.encode_size[0]}x{crop.encode_size[1]}, {crop.frames} frames @ {crop.fps} fps."
         )
         self._ok(details + (f"\n{crop.note}" if crop.note else ""))
+
+
+# ----------------------------------------------------------------------------------- Ready
+
+
+class CleanupReady(_CleanupNode):
+    """Between the two loops: the objects that got a mask and a crop go on to the edit loop.
+
+    Masking and cropping run in one For Each, editing in a second, so an object SAM 3 can't find
+    is dropped here (with why) and never reaches the paid edit model or stops the run.
+    """
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self.add_parameter(
+            Parameter(
+                name="objects",
+                type="list",
+                input_types=["list", "any"],
+                default_value=[],
+                tooltip="Cleanup Prep's objects (the same list the mask + crop loop ran over).",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            Parameter(
+                name="wait_for",
+                type="any",
+                input_types=["any"],
+                default_value=None,
+                tooltip="Connect the mask + crop loop's results so this runs after it.",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(
+            Parameter(
+                name="ready",
+                type="list",
+                output_type="list",
+                default_value=[],
+                tooltip="Objects with a crop, for the edit loop's For Each.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(ParameterInt(name="ready_count", default_value=0, allowed_modes=_OUT))
+        self.add_parameter(
+            ParameterString(
+                name="failed",
+                default_value="",
+                multiline=True,
+                tooltip="Objects that got no mask or crop, one 'name: why' per line.",
+                allowed_modes=_OUT,
+            )
+        )
+        self._add_status("ready")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        items = self.get_parameter_value("objects") or []
+        if not isinstance(items, list):
+            items = [items]
+        try:
+            job_path = next((str(cj.item_dict(i).get("job") or "") for i in items if cj.item_dict(i).get("job")), "")
+            if not job_path:
+                raise cj.CleanupError("No objects from Cleanup Prep. Connect its objects output.")
+            job = await to_thread(cj.load_job, job_path)
+            ready, failed = await to_thread(cj.edit_items, job, items)
+        except (cj.CleanupError, ValueError) as e:
+            self._fail(str(e))
+            return
+        failed_text = "\n".join(f"{n}: {why}" for n, why in failed)
+        self._out("ready", ready)
+        self._out("ready_count", len(ready))
+        self._out("failed", failed_text)
+        if not ready:
+            self._fail("No object got a mask and a crop, so nothing was edited:\n" + failed_text)
+            return
+        names = ", ".join(i["name"] for i in ready)
+        self._ok(f"Ready to edit: {names}." + (f"\nDropped:\n{failed_text}" if failed else ""))
+
+
+class CleanupEditItem(_CleanupNode):
+    """Unpack one object in the edit loop: its crop clip and edit prompt for the edit model."""
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self.add_parameter(
+            Parameter(
+                name="item",
+                type="any",
+                input_types=["any"],
+                default_value=None,
+                tooltip="The edit loop's For Each current_item (from Cleanup Ready).",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        self.add_parameter(ParameterVideo(name="video", tooltip="The crop clip to edit.", allowed_modes=_OUT))
+        self.add_parameter(
+            ParameterVideo(name="mask_video", tooltip="The object's mask over the crop.", allowed_modes=_OUT)
+        )
+        self.add_parameter(
+            ParameterString(name="edit_prompt", default_value="", tooltip="Instruction for the edit model.", allowed_modes=_OUT)
+        )
+        self.add_parameter(ParameterString(name="name", default_value="", allowed_modes=_OUT))
+        self.add_parameter(ParameterString(name="job_path", default_value="", allowed_modes=_OUT))
+        self._add_status("edit item")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        item = cj.item_dict(self.get_parameter_value("item"))
+        video = str(item.get("crop_video") or "")
+        if not item.get("name") or not video:
+            self._fail("'item' isn't an object from Cleanup Ready. Connect the edit loop's current_item.")
+            return
+        mask = str(item.get("crop_mask_video") or "")
+        self._out("video", VideoUrlArtifact(value=video, name=Path(video).name))
+        if mask:
+            self._out("mask_video", VideoUrlArtifact(value=mask, name=Path(mask).name))
+        self._out("edit_prompt", str(item.get("edit_prompt") or ""))
+        self._out("name", str(item["name"]))
+        self._out("job_path", str(item.get("job") or ""))
+        self._ok(f"{item['name']}: {item.get('edit_prompt')}")
 
 
 # --------------------------------------------------------------------------------- Element

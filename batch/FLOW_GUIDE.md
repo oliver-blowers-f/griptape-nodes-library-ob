@@ -103,7 +103,7 @@ Failed jobs are counted too: the generations were still paid for. Providers repo
 Griptape Cloud bill. To price finished runs without touching Flow:
 `flow_bridge.py cost ~/CSStudio/flow_runs/<run> ...`
 
-## Cleanup notes (workflow v002)
+## Cleanup notes (workflow v002 and later)
 
 Paste the client's notes into the Cleanup task's **Description** as they are. Before anything is
 removed, a Claude vision agent (Griptape **Describe Image**, `claude-sonnet-5-5` through Griptape
@@ -119,6 +119,29 @@ per object, e.g. "Please remove the buoys" became `buoy_left`, `buoy_right`, `ro
   `cleanup` in `tasks.json` back at `cleanup-workflow-v001.py`.
 - The agent's own Claude usage is billed by Griptape Cloud but is not in **CS Cost** (only paid
   generations, such as FLUX edits, are logged with a cost).
+
+## Masks and the graph (workflow v003, current)
+
+v003 finds each object with Meta's **SAM 3** on the Mac (Apple GPU, free, about 0.7 s a frame at
+proxy size) instead of Grounding DINO + SAM 2. SAM 3 understands whole phrases ("metal camera
+dolly track"), so structures are masked as one object. The graph runs in two loops so each stage
+can be checked:
+
+1. **For Each Object** (mask + crop, no cost): Cleanup Object → **Video Mask (SAM 3)** → Cleanup
+   Crop. The SAM 3 node shows a red-tinted **preview** of its mask; Crop shows the crop clip and
+   its crop mask. All are kept in the job's `_work_*/<object>/` folder
+   (`<object>_sam3_preview.mp4`, `<object>_sam3_mask.mp4`, `<object>_crop.mp4`, `<object>_crop_mask.mp4`).
+2. **Cleanup Ready**: passes on the objects that got a crop and lists the rest with the reason
+   (e.g. SAM 3 found nothing for the prompt). If none got one, the task fails before any paid edit.
+3. **For Each Edit** (paid): Cleanup Edit Item → FLUX Video Edit → Cleanup Element.
+
+An object SAM 3 can't find is left out of the comp (and listed as missing) instead of stopping the
+shot. Position words pick one instance: "left orange buoy" keeps the leftmost buoy when SAM 3
+finds several. If nothing scores 0.5, instances scoring 0.3 or more are used and the node says so.
+
+SAM 3 weights (`facebook/sam3`, gated on Hugging Face, ~3.4 GB) are cached in
+`~/.cache/huggingface`; the node only asks for Griptape's `HF_TOKEN` if they're missing. To go
+back, point `cleanup` in `tasks.json` at `cleanup-workflow-v002.py`.
 
 ## Later: faster triggers
 

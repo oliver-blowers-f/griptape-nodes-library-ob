@@ -130,7 +130,7 @@
         "denoise",
         "lens_distortion"
       ],
-      "workflow": "../workflows/cleanup-workflow-v002.py",
+      "workflow": "../workflows/cleanup-workflow-v003.py",
       "_help": "Client notes go in task_description (the Flow task's Description), e.g. 'Please remove the buoys and their ropes'. A Claude vision agent (Interpret Notes) looks at the first/middle/last frame and turns them into 'name: prompt' objects; each is removed on its own layer. Exact 'name: prompt' lines also work. Re-running the same shot keeps objects that already finished. v001 (prompts typed by hand, no agent): ../workflows/cleanup-workflow-v001.py.",
       "inputs": {
         "Start Flow": {
