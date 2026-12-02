@@ -9,6 +9,13 @@ All maths happens in the denoise working space (a log or display encoding, rough
     edges = smoothstep(threshold, threshold + softness, |sobel(luma(denoised))|)
     hi    = hi_dn + (hi_src - hi_dn) * edges * edge_detail
     out   = source + (low + hi - source) * strength
+
+NAFNet's SIDD weights were trained on 0-1 camera images. A log space like ACEScct squeezes a plate
+into roughly 0.07-0.55, which is outside what the network knows, and on some patches it blows up
+into bursts of coloured pixels (thousands in linear after the log is undone). So the network sees
+the working values rescaled so that [network_low, network_high] (the node sets these to the working
+values of scene-linear 0 and 4) fills 0-1, and its output is kept within the local range of what it
+was given (`guard`): denoising never needs to go beyond the values in a pixel's neighbourhood.
 """
 
 from __future__ import annotations
@@ -36,6 +43,11 @@ class DenoiseSettings:
     strength: float = 1.0  # 0 = source, 1 = full result
     tile: int = 512
     tile_overlap: int = 32
+    network_low: float = 0.0  # working value shown to NAFNet as 0
+    network_high: float = 1.0  # working value shown to NAFNet as 1
+    guard: bool = True  # keep NAFNet's output within the local range of its input
+    guard_radius: int = 2  # px: neighbourhood for the guard (5x5)
+    guard_margin: float = 0.02  # how far beyond that range it may go, in network (0-1) units
 
 
 def _to_tensor(img: np.ndarray, device: torch.device) -> torch.Tensor:
@@ -99,15 +111,39 @@ def recombine(
         return _to_numpy(out), _to_numpy(mask)[..., 0]
 
 
+def local_range_clamp(
+    result: np.ndarray, reference: np.ndarray, radius: int, margin: float, device: torch.device
+) -> tuple[np.ndarray, int]:
+    """Clamp each channel of `result` to the min/max of `reference` within `radius` px, +-`margin`.
+    Returns (clamped, number of pixels that were out of range by more than 4 x margin)."""
+    with torch.inference_mode():
+        r = _to_tensor(result.astype(np.float32, copy=False), device)
+        x = _to_tensor(reference.astype(np.float32, copy=False), device)
+        k = 2 * radius + 1
+        hi = F.max_pool2d(F.pad(x, (radius,) * 4, mode="replicate"), k, stride=1) + margin
+        lo = -F.max_pool2d(F.pad(-x, (radius,) * 4, mode="replicate"), k, stride=1) - margin
+        clamped = torch.minimum(torch.maximum(r, lo), hi)
+        wild = int(((r - clamped).abs().amax(1) > 4 * margin).sum())
+        return _to_numpy(clamped), wild
+
+
 def denoise(
     model: nafnet.NAFNet, source: np.ndarray, settings: DenoiseSettings, device: torch.device
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run NAFNet on an (H, W, 3) working-space image and recombine. Returns (result, edge mask).
 
-    NAFNet only sees values clipped to 0-1; whatever was clipped (e.g. highlights above 1 in a log
-    space) is added back afterwards, so it passes through un-denoised instead of being lost.
+    NAFNet sees the working values rescaled from [network_low, network_high] to 0-1 and clipped
+    there; whatever was clipped (e.g. bright highlights) is added back afterwards, so it passes
+    through un-denoised instead of being lost. With `guard`, the network's output is kept within
+    the local range of its input (see local_range_clamp), which removes the bursts of coloured
+    pixels it sometimes makes.
     """
-    clipped = np.clip(source, 0.0, 1.0).astype(np.float32)
+    lo, hi = float(settings.network_low), float(settings.network_high)
+    scale = hi - lo if hi - lo > 1e-6 else 1.0
+    net_in = ((source - lo) / scale).astype(np.float32)
+    clipped = np.clip(net_in, 0.0, 1.0).astype(np.float32)
     dn = nafnet.run(model, clipped, device, tile=settings.tile, overlap=settings.tile_overlap)
-    dn += source - clipped
-    return recombine(source, dn, settings, device)
+    if settings.guard:
+        dn, _ = local_range_clamp(dn, clipped, settings.guard_radius, settings.guard_margin, device)
+    dn = (dn + (net_in - clipped)) * scale + lo
+    return recombine(source, dn.astype(np.float32), settings, device)

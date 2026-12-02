@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from pathlib import Path
 from typing import Any
@@ -453,7 +454,8 @@ class DenoiseNAFNet(SuccessFailureNode):
     def _describe(self, settings: denoise.DenoiseSettings, device: Any, colour_text: str, config_src: str) -> str:
         return (
             f"{nafnet.DEFAULT_MODEL} on {device}; strength {settings.strength:g}, frequency_blur "
-            f"{settings.frequency_blur:g}px, edge_detail {settings.edge_detail:g}; colour: {colour_text}; "
+            f"{settings.frequency_blur:g}px, edge_detail {settings.edge_detail:g}; network input "
+            f"{settings.network_low:.3f}-{settings.network_high:.3f}{', guarded' if settings.guard else ''}; colour: {colour_text}; "
             f"OCIO config: {config_src}"
         )
 
@@ -480,6 +482,8 @@ class DenoiseNAFNet(SuccessFailureNode):
         except (job.DenoiseJobError, OSError, RuntimeError) as e:
             self._on_fail(str(e))
             return
+        low, high = job.network_range(plan.to_working)
+        settings = dataclasses.replace(settings, network_low=low, network_high=high)
 
         def _one(src_path: Path, out_path: Path) -> str:
             header, channels = job.read_exr(src_path)
@@ -550,6 +554,8 @@ class DenoiseNAFNet(SuccessFailureNode):
                 to_working = job.processor(config, plan.input_colorspace, ws, context_vars)
                 from_working = job.processor(config, ws, plan.input_colorspace, context_vars)
                 working_text = f"'{ws}'"
+            low, high = job.network_range(to_working, top=1.0)
+            settings = dataclasses.replace(settings, network_low=low, network_high=high)
         except (video.VideoError, colour.ColourError, job.DenoiseJobError) as e:
             self._on_fail(str(e))
             return

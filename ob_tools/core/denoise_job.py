@@ -128,6 +128,24 @@ def plan_exr(
     )
 
 
+NETWORK_LINEAR_TOP = 4.0  # scene-linear value shown to NAFNet as 1 (brighter highlights pass through)
+
+
+def network_range(to_working, top: float = NETWORK_LINEAR_TOP) -> tuple[float, float]:  # noqa: ANN001 - ocio.CPUProcessor | None
+    """(working value of 0, working value of `top`) in the input's encoding, for NAFNet's 0-1.
+
+    EXRs pass top=4 (scene-linear 0-4, about 0.073-0.67 in ACEScct); encoded video passes top=1.
+    Falls back to (0, 1) when the working space doesn't spread those apart (or there is none).
+    """
+    if to_working is None:
+        return 0.0, 1.0
+    px = np.array([[[0.0, 0.0, 0.0], [top, top, top]]], np.float32)
+    lo, hi = (float(v) for v in apply_rgb(to_working, px)[0].mean(axis=-1))
+    if not (np.isfinite(lo) and np.isfinite(hi)) or hi - lo < 0.05:  # noqa: PLR2004
+        return 0.0, 1.0
+    return lo, hi
+
+
 def apply_rgb(processor, rgb: np.ndarray) -> np.ndarray:
     rgb = np.ascontiguousarray(rgb, dtype=np.float32)
     if processor is not None:

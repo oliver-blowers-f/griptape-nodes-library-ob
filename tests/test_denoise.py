@@ -4,6 +4,7 @@ against the official architecture's parameter names, and a small blur stands in 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -119,6 +120,56 @@ def test_values_outside_0_1_pass_through():
     source[:, :16] = -0.05
     out, _ = denoise.denoise(Identity(), source, denoise.DenoiseSettings(frequency_blur=0), CPU)
     np.testing.assert_allclose(out, source, atol=1e-6)
+
+
+class Burst(nn.Module):
+    """Stand-in for NAFNet blowing up: identity, plus a burst of wild colour in one 6x6 patch."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = x.clone()
+        y[:, 0, 10:16, 10:16] += 0.6
+        y[:, 1, 10:16, 10:16] -= 0.5
+        return y
+
+
+class Record(nn.Module):
+    """Identity that remembers what it was given."""
+
+    seen: torch.Tensor | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        Record.seen = x.clone()
+        return x
+
+
+def test_guard_removes_bursts_of_wild_colour():
+    rng = np.random.default_rng(1)
+    source = (0.3 + rng.normal(0, 0.01, (32, 32, 3))).astype(np.float32)
+    settings = denoise.DenoiseSettings(frequency_blur=0, edge_detail=0)
+    wild, _ = denoise.denoise(Burst(), source, dataclasses.replace(settings, guard=False), CPU)
+    assert np.abs(wild - source).max() > 0.4
+    out, _ = denoise.denoise(Burst(), source, settings, CPU)
+    assert np.abs(out - source).max() < 0.08  # within the local range (+ margin)
+
+
+def test_network_sees_the_working_range_spread_over_0_1():
+    source = np.linspace(0.0729, 0.669, 32 * 32 * 3, dtype=np.float32).reshape(32, 32, 3)  # ACEScct of linear 0-4
+    settings = denoise.DenoiseSettings(frequency_blur=0, network_low=0.0729, network_high=0.669)
+    out, _ = denoise.denoise(Record(), source, settings, CPU)
+    seen = Record.seen[0].numpy()
+    assert seen.min() == pytest.approx(0.0, abs=1e-4) and seen.max() == pytest.approx(1.0, abs=1e-4)
+    np.testing.assert_allclose(out, source, atol=1e-5)  # mapped back
+
+
+def test_network_range_for_acescct_and_fallbacks():
+    import PyOpenColorIO as ocio
+
+    from ob_tools.core import colour
+
+    config = ocio.Config.CreateFromFile(colour.config_source())
+    lo, hi = job.network_range(job.processor(config, "ACEScg", "ACEScct", {}))
+    assert lo == pytest.approx(0.0729, abs=1e-3) and hi == pytest.approx(0.669, abs=2e-3)
+    assert job.network_range(None) == (0.0, 1.0)
 
 
 # --- Node --------------------------------------------------------------------------------------
