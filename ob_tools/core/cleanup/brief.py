@@ -55,9 +55,9 @@ No verbs, no "please", no full sentences.
 separate, well-spaced objects, give each its own line (buoy_left, buoy_right) so each gets its own \
 layer. Many small identical things close together (a cluster of markers) can share one line.
 - One connected structure is one object, named as the whole thing: a camera or dolly track (rails, sleepers and blocks together) is "metal camera dolly track", a light stand is "black light stand", a fence is "wooden fence". Never split a structure into its parts: the edit model keeps whatever part is still in view and rebuilds the rest.
+- Write each prompt as a plain noun phrase, plus left / right / top / bottom when there are several of the same thing: "right rope", "left orange buoy". Never describe one object by another (not "rope tied to the right buoy"): the segmenter can't find relations.
 - Describe the object itself, never its surroundings: "in the water", "on the ground", "in the \
-sky" make the detector find the water, ground or sky. Use what the object is attached to only \
-for thin things: "rope tied to the orange buoy", "wire from the boom pole".
+sky" make the detector find the water, ground or sky.
 - Include things that belong to a removed object and would be left behind if not named, as their \
 own line: its rope, pole, stand, cable or shadow, if you can see them.
 - Only include things you can see in the frames, or that the notes clearly ask for.

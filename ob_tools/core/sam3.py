@@ -93,6 +93,14 @@ def pick_by_position(centres: dict[int, tuple[float, float]], word: str) -> int 
     return choose(centres, key=lambda k: centres[k][axis])
 
 
+def without_position(prompt: str) -> str:
+    """The prompt with its position words removed ('right rope' -> 'rope'). SAM 3 scores the plain
+    concept much higher (0.75 for 'rope' against 0.52 on 3 frames for 'right rope' on PINE_0020);
+    the position then picks the instance."""
+    kept = [w for w in str(prompt or "").split() if w.lower().strip(",.") not in _POSITIONS]
+    return " ".join(kept) or str(prompt or "").strip()
+
+
 def text_prompt(prompt: str) -> str:
     """SAM 3 takes a short noun phrase: drop Grounding DINO's trailing '.' and extra spaces."""
     return " ".join(str(prompt or "").split()).rstrip(" .")
@@ -181,9 +189,9 @@ def segment_video(  # noqa: PLR0913
     """Segment `prompt` in `frames` ((n, h, w, 3) uint8 RGB). Keeps instances scoring at least
     `score_threshold`; with `max_instances` > 0, only the best-scoring ones (by their best score).
 
-    With `by_position`, a prompt naming a position ('left orange buoy') keeps only the instance
-    furthest that way when several match: SAM 3 finds every instance of the concept and takes little
-    notice of position words."""
+    With `by_position`, a prompt naming a position ('left orange buoy') is sent to SAM 3 without it
+    ('orange buoy'), and only the instance furthest that way is kept when several match: SAM 3 finds
+    every instance of a concept, and position words only lower its scores."""
     import torch  # noqa: PLC0415
 
     text = text_prompt(prompt)
@@ -197,7 +205,8 @@ def segment_video(  # noqa: PLR0913
     session = proc.init_video_session(
         video=list(frames), inference_device=dev, processing_device="cpu", video_storage_device="cpu", dtype=dtype
     )
-    session = proc.add_text_prompt(session, text)
+    word = position_word(text) if by_position else ""
+    session = proc.add_text_prompt(session, without_position(text) if word else text)
 
     floor = min(score_threshold, fallback_threshold)
     per_frame: list[dict[int, tuple[float, np.ndarray]]] = [{} for _ in range(n)]
@@ -224,12 +233,11 @@ def segment_video(  # noqa: PLR0913
             note = f"nothing scored {score_threshold:.2f} or more, so kept instances scoring {fallback_threshold:.2f}+"
     best = {k: s for k, s in best.items() if s >= used}
     keep = sorted(best, key=lambda k: -best[k])
-    word = position_word(text) if by_position else ""
     if word and len(keep) > 1:
         centres = _mean_centres(per_frame, keep)
         chosen = pick_by_position(centres, word)
         if chosen is not None:
-            picked = f"{len(keep)} instances matched; kept the {word.removesuffix('most')}most one"
+            picked = f"{len(keep)} instances of '{without_position(text)}'; kept the {word.removesuffix('most')}most one"
             note = f"{note}; {picked}" if note else picked
             keep = [chosen]
     if max_instances > 0:

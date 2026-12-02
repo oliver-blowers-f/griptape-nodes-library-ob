@@ -304,3 +304,30 @@ def test_later_element_keeps_off_earlier_objects_and_matte_jumps(tmp_path: Path,
         assert float(a[by, bx].max()) < 0.01  # never over the boom
         assert float((a > 0.5).mean()) < 0.1  # and not most of the frame on 1005
         assert abs(float(np.asarray(ch["R"].pixels, np.float32)[by, bx].mean()) - BG) < 0.05  # boom stays gone
+
+
+def test_edit_items_split_ready_from_failed(tmp_path: Path, plate: str):
+    """v003's Cleanup Ready: only objects with a crop and no failure reach the paid edit loop."""
+    job = cj.prepare(
+        plate=plate,
+        description="boom: remove the boom mic; marker: tracking marker",
+        ffmpeg=FFMPEG,
+        output_pattern=str(tmp_path / "out" / "sh010_cleanup.####.exr"),
+        proxy_width=160,
+    )
+    items = job.items()
+    crop = cj.crop_object(job, "boom", [_fake_sam(job, "boom", tmp_path / "sam_boom.mp4")], FFMPEG, max_edit_size=256)
+    assert Path(crop.mask_video).is_file()
+    cj.mark_failed(job, "marker", "SAM 3 found nothing for 'tracking marker'", overwrite=True)
+    cj.mark_failed(job, "marker", "crop failed later")  # keeps the first (the mask node's) reason
+    ready, failed = cj.edit_items(job, items)
+    assert [r["name"] for r in ready] == ["boom"]
+    assert ready[0]["crop_video"] == crop.video and ready[0]["crop_mask_video"] == crop.mask_video
+    assert ready[0]["job"] == job.job_path and ready[0]["edit_prompt"]
+    assert failed == [("marker", "SAM 3 found nothing for 'tracking marker'")]
+
+    cj.reset_object(job, "marker")
+    cj.reset_object(job, "boom")
+    ready, failed = cj.edit_items(job, items)
+    assert not ready
+    assert failed == [("boom", "no mask or crop (see the log)"), ("marker", "no mask or crop (see the log)")]

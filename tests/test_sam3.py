@@ -110,10 +110,16 @@ def test_mask_video_reads_back_for_cleanup_crop(tmp_path) -> None:  # noqa: ANN0
 def test_position_word_keeps_the_instance_on_that_side(monkeypatch: pytest.MonkeyPatch) -> None:
     frames = np.zeros((2, 4, 6, 3), np.uint8)
     per_frame = [[(1, 0.9, _mask(0, 2)), (2, 0.85, _mask(4, 6))]] * 2
-    monkeypatch.setattr(sam3, "load", lambda *a, **k: (_FakeModel(2), _FakeProc(per_frame), "cpu"))
+    proc = _FakeProc(per_frame)
+    monkeypatch.setattr(sam3, "load", lambda *a, **k: (_FakeModel(2), proc, "cpu"))
     right = sam3.segment_video(frames, "right orange buoy")
+    assert proc.prompt == "orange buoy"  # SAM 3 gets the plain concept; the position picks
     assert right.object_ids == [2]
     assert "kept the rightmost one" in right.summary()
+    sam3.segment_video(frames, "right orange buoy", by_position=False)
+    assert proc.prompt == "right orange buoy"
+    assert sam3.without_position("Right rope") == "rope"
+    assert sam3.without_position("left") == "left"
     left = sam3.segment_video(frames, "left orange buoy")
     assert left.object_ids == [1]
     both = sam3.segment_video(frames, "orange buoys")
