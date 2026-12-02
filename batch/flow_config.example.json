@@ -1,25 +1,48 @@
 {
   "_help": "Copy to flow_config.json and fill in. See batch/FLOW_GUIDE.md. The API key is NOT stored here: put it in $CSSTUDIO_FLOW_KEY or the api_key_file.",
-  "site": "https://YOURSTUDIO.shotgrid.autodesk.com",
+  "site": "https://ob-f.shotgrid.autodesk.com",
   "script_name": "csstudio_batch",
   "api_key_env": "CSSTUDIO_FLOW_KEY",
   "api_key_file": "~/.config/csstudio/flow_key",
-  "projects": [],
-  "statuses": {"queued": "csq", "running": "csr", "done": "csd", "failed": "csf"},
-  "_task_map_help": "Flow task name or pipeline step -> batch task id in tasks.json. Names that already match tasks.json labels/aliases (Key, Roto, Cleanup, Prep, Paint...) work without an entry.",
-  "task_map": {"Comp Prep": "cleanup", "Rotoscoping": "roto"},
-  "_add_tasks_help": "Batch tasks added to every shot from Flow (denoise is always run by tasks.json).",
-  "add_tasks": ["lens_distortion"],
+  "_ca_certs_help": "Only behind a TLS-inspecting proxy: path to a CA bundle (or set $SSL_CERT_FILE).",
+  "ca_certs": "",
+  "projects": [
+    "Pine"
+  ],
+  "_statuses_help": "queued = Run In Griptape, running = Running In Griptape, done = Pending Review (rev), failed = Griptape Failed. approved_statuses unlock the next task when auto_queue_next is true.",
+  "statuses": {
+    "queued": "csq",
+    "running": "csr",
+    "done": "rev",
+    "failed": "csf"
+  },
+  "approved_statuses": [
+    "apr",
+    "fin"
+  ],
+  "auto_queue_next": true,
+  "_task_map_help": "Flow task name or pipeline step -> batch task id in tasks.json. Denoise, Lens, Key, Roto and Cleanup already match.",
+  "task_map": {},
   "task_description_field": "sg_description",
   "_plate_help": "Where the plate path comes from. shot_field: a text or file/link field on the Shot. version: latest Version on the shot ('Path to Frames'), optional name_contains. published_file: latest PublishedFile of the given types.",
-  "plate": {"source": "shot_field", "field": "sg_cs_plate_path"},
+  "plate": {
+    "source": "shot_field",
+    "field": "sg_cs_plate_path"
+  },
   "colourspace_field": "sg_cs_colourspace",
   "first_frame_field": "sg_head_in",
   "last_frame_field": "sg_tail_out",
   "output_field": "sg_cs_output",
-  "output_columns": {},
   "post_notes": true,
-  "create_versions": false,
+  "_versions_help": "create_versions: make a review Version per finished task (Path to Frames, frame range, Nuke script in nuke_script_field, linked to the task). write_nuke_script: when a task publishes no .nk (Denoise), write <name>.nk with a Read node beside the frames. version_department marks them so plate lookups skip them.",
+  "create_versions": true,
+  "nuke_script_field": "sg_cs_nuke_script",
+  "write_nuke_script": true,
+  "_movie_help": "upload_movie: render <name>_proxy.mov beside the frames (OCIO ACEScg or the shot colourspace -> sRGB display, ACES 2.0 SDR view, H.264, max 1920 wide, frame burn-in), set Path to Movie and upload it. A failure only warns. proxy_python: Python with numpy/OpenEXR/PyOpenColorIO/Pillow; blank = the repo .venv.",
+  "upload_movie": true,
+  "proxy_fps": 24,
+  "proxy_python": "",
+  "version_department": "CS Studio",
   "work_dir": "~/CSStudio/flow_runs",
   "tasks_file": "tasks.json",
   "batch_args": []

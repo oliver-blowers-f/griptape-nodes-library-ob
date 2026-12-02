@@ -513,7 +513,7 @@ class CleanupElement(_CleanupNode):
         with ParameterGroup(name="Matte", ui_options={"collapsed": True}) as group:
             ParameterInt(
                 name="grow",
-                default_value=6,
+                default_value=16,
                 min_val=0,
                 max_val=200,
                 tooltip="Grow the SAM matte by this many pixels.",
@@ -521,7 +521,7 @@ class CleanupElement(_CleanupNode):
             )
             ParameterInt(
                 name="softness",
-                default_value=8,
+                default_value=40,
                 min_val=0,
                 max_val=200,
                 tooltip="Soften the matte edge over about this many pixels.",
@@ -530,7 +530,7 @@ class CleanupElement(_CleanupNode):
             ParameterBool(
                 name="colour_match",
                 default_value=True,
-                tooltip="Match the edit's colour to the plate in a ring around the matte (fixes small global shifts from the model).",
+                tooltip="Match the edit's colour to the plate around the matte, locally (fixes colour shifts from the model, including ones that differ across the crop).",
                 allowed_modes=_IN,
             )
             ParameterFloat(
@@ -539,6 +539,28 @@ class CleanupElement(_CleanupNode):
                 min_val=0.0,
                 max_val=1.0,
                 tooltip="When the mask has several separate parts (e.g. it found both buoys), keep only parts the edit changed by at least this much (display 0-1). 0 keeps every part.",
+                allowed_modes=_IN,
+            )
+            ParameterBool(
+                name="extend_to_changes",
+                default_value=True,
+                tooltip="Also take what the edit changed right next to the object that the mask missed (reflections, clips, rope ends). Only colour changes connected to the object count, so regenerated texture such as water is left alone.",
+                allowed_modes=_IN,
+            )
+            ParameterInt(
+                name="reach",
+                default_value=0,
+                min_val=0,
+                max_val=2000,
+                tooltip="How far (pixels) from the object the matte may extend to changes. 0 = 15% of the crop's diagonal.",
+                allowed_modes=_IN,
+            )
+            ParameterFloat(
+                name="change_threshold",
+                default_value=0.035,
+                min_val=0.0,
+                max_val=1.0,
+                tooltip="How much the edit must change a pixel's colour (display 0-1) to count as a change. Lower takes more; raise it if the matte spreads into areas that should stay plate.",
                 allowed_modes=_IN,
             )
         self.add_node_element(group)
@@ -574,6 +596,9 @@ class CleanupElement(_CleanupNode):
                 softness=int(self.get_parameter_value("softness") or 0),
                 colour_match=bool(self.get_parameter_value("colour_match")),
                 min_change=float(self.get_parameter_value("min_change") or 0.0),
+                extend_to_changes=bool(self.get_parameter_value("extend_to_changes")),
+                reach=int(self.get_parameter_value("reach") or 0),
+                change_threshold=float(self.get_parameter_value("change_threshold") or 0.0),
             )
         except (cj.CleanupError, ValueError) as e:
             self._fail(str(e))

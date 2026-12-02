@@ -150,8 +150,11 @@ def test_nuke_script_has_a_merge_per_object():
         shot="sh010",
         redistort_stmap="/shots/sh010/prep/lens/redistort.exr",
     )
-    assert script.count("Merge2 {") == 2
-    assert "in boom_mic" in script and "name Over_markers" in script
+    assert script.count("Merge2 {") == 2 and script.count("Premult {") == 2
+    assert "in1 boom_mic" in script and "name Over_markers" in script
+    assert "Shuffle {" not in script and script.count("Shuffle2 {") == 3
+    assert "add_layer {boom_mic boom_mic.red boom_mic.green boom_mic.blue boom_mic.alpha}" in script
+    assert "white -1 -1 rgba.alpha 0 3" in script
     assert "STMap {" in script and "[x]" not in script
     assert script.count("{") == script.count("}")
 
@@ -162,3 +165,153 @@ def test_detector_prompt():
     assert detector_prompt("Buoy") == "buoy."
     assert detector_prompt("  orange  Buoy . ") == "orange buoy."
     assert detector_prompt("") == ""
+
+
+def test_soft_matte_fades_outward_without_a_step():
+    from ob_tools.core.cleanup.job import soft_matte
+
+    m = np.zeros((200, 400), np.float32)
+    m[50:150, 100:200] = 1
+    row = soft_matte(m, 16, 40)[100]
+    assert row[100:216].min() == 1.0  # object + grow is solid
+    assert np.abs(np.diff(row)).max() < 0.05  # no hard step anywhere
+    assert row[216 + 90 :].max() == 0.0
+
+
+def test_elements_are_unpremultiplied_and_old_premultiplied_files_still_rebuild(tmp_path):
+    matte = np.zeros((16, 24), np.float32)
+    matte[0:8, 0:8] = 0.5
+    el = masks.element_rgba(np.full((16, 24, 3), 1.0, np.float32), matte)
+    assert float(el[12, 20, 0]) == 1.0  # the patch is kept outside the matte
+    path = combine.write_frame(tmp_path / "c.1001.exr", _plate(), {"boom": el})
+    ch = OpenEXR.File(str(path), separate_channels=True).channels()
+    assert float(ch["R"].pixels[0, 0]) == pytest.approx(0.5 + 0.18 * 0.5, abs=1e-3)
+    assert float(ch["R"].pixels[12, 20]) == pytest.approx(0.18, abs=1e-3)
+
+    # An older file with premultiplied elements and no flag rebuilds the same comp.
+    old = masks.element_rgba(np.full((16, 24, 3), 1.0, np.float32), matte, premultiply=True)
+    exr = OpenEXR.File(str(path), separate_channels=True)
+    hdr = {k: v for k, v in exr.header().items() if k != combine.PREMULT_ATTR}
+    pixels = {k: v.pixels for k, v in exr.channels().items()}
+    for i, c in enumerate("RGBA"):
+        pixels[f"boom.{c}"] = old[..., i].astype(np.float16)
+    hdr = {k: v for k, v in hdr.items() if k not in ("channels", "chunkCount")}
+    OpenEXR.File(hdr, pixels).write(str(tmp_path / "old.1001.exr"))
+    combine.rebuild_frame(tmp_path / "old.1001.exr", tmp_path / "r.1001.exr")
+    r = OpenEXR.File(str(tmp_path / "r.1001.exr"), separate_channels=True).channels()
+    assert float(r["R"].pixels[0, 0]) == pytest.approx(0.5 + 0.18 * 0.5, abs=1e-3)
+
+
+# --- matte extension to nearby changes ----------------------------------------------------------
+
+
+def _scene():
+    """Display-referred plate: grey water with an orange buoy, its red reflection below it, a blue
+    clip on its side, and a far-off red thing the edit also changes but that isn't the buoy's."""
+    rng = np.random.default_rng(1)
+    plate = np.full((240, 400, 3), 0.4, np.float32) + rng.normal(0, 0.01, (240, 400, 1)).astype(np.float32)
+    yy, xx = np.mgrid[:240, :400]
+    buoy = (yy - 100) ** 2 + (xx - 120) ** 2 < 30**2
+    reflection = (np.abs(xx - 120) < 26) & (yy >= 130) & (yy < 165)
+    clip = (np.abs(yy - 100) < 5) & (xx >= 150) & (xx < 162)
+    far = (yy - 120) ** 2 + (xx - 340) ** 2 < 15**2
+    plate[buoy] = (0.9, 0.4, 0.1)
+    plate[reflection] = (0.55, 0.33, 0.28)
+    plate[clip] = (0.15, 0.2, 0.7)
+    plate[far] = (0.8, 0.2, 0.2)
+    return plate, buoy, reflection, clip, far
+
+
+def test_change_extension_takes_attached_changes_only():
+    from ob_tools.core.cleanup.job import change_extension
+
+    plate, buoy, reflection, clip, far = _scene()
+    edit = np.full_like(plate, 0.4)
+    # The model also regenerates the water: brightness changes all over, little colour change.
+    edit += np.random.default_rng(2).uniform(-0.12, 0.12, (240, 400, 1)).astype(np.float32)
+    sam = buoy.copy()  # SAM got the buoy only
+    ext, zone = change_extension(sam, np.zeros_like(sam), edit, plate, reach=80)
+    assert ext[reflection].mean() > 0.9  # the reflection below it is taken...
+    assert ext[clip].mean() > 0.9  # ...and the clip on its side...
+    assert not ext[far].any()  # ...but not the red thing far away, nor regenerated water
+    assert ext[(~zone) | far].sum() == 0
+    water = ~(buoy | reflection | clip | far) & ~masks.dilate_round(buoy | reflection | clip, 12)
+    assert ext[water].mean() < 0.02
+
+
+def test_change_extension_leaves_other_objects_alone():
+    from ob_tools.core.cleanup.job import change_extension
+
+    plate, buoy, reflection, clip, _ = _scene()
+    yy, xx = np.mgrid[:240, :400]
+    other = (yy - 100) ** 2 + (xx - 230) ** 2 < 30**2  # a second buoy, which this edit kept...
+    other_reflection = (np.abs(xx - 230) < 26) & (yy >= 130) & (yy < 165)
+    plate[other] = (0.9, 0.4, 0.1)
+    plate[other_reflection] = (0.55, 0.33, 0.28)
+    edit = np.full_like(plate, 0.4)
+    edit[other] = (0.85, 0.42, 0.12)  # ...but re-rendered a little differently
+    edit[other_reflection] = (0.45, 0.36, 0.36)
+    ext, _ = change_extension(buoy, other, edit, plate, reach=150)
+    assert ext[reflection].mean() > 0.9
+    assert not ext[other | other_reflection].any()
+
+
+def test_change_extension_off_or_unchanged():
+    from ob_tools.core.cleanup.job import change_extension
+
+    plate, buoy, *_ = _scene()
+    ext, _ = change_extension(buoy, np.zeros_like(buoy), plate.copy(), plate, reach=80)
+    assert not ext.any()  # nothing changed outside the mask
+    ext, _ = change_extension(buoy, np.zeros_like(buoy), np.full_like(plate, 0.4), plate, reach=0)
+    assert not ext.any()
+
+
+def test_dilate_round_is_round_and_soft_matte_is_not_a_box():
+    from ob_tools.core.cleanup.job import soft_matte
+
+    m = np.zeros((201, 201), bool)
+    m[100, 100] = True
+    d = masks.dilate_round(m, 40)
+    assert d[100, 60] and d[100, 140] and d[60, 100]  # 40 px along the axes
+    assert not d[60, 60] and not d[65, 65]  # the corners of the square are not reached
+    sq = masks.dilate(m, 40) > 0.5
+    assert d.sum() < 0.9 * sq.sum()
+    matte = soft_matte(m, 10, 20)
+    assert matte[100, 100 + 10] == 1.0 and matte[100 - 25, 100 - 25] < 0.5
+
+
+def test_reconstruct_and_nearer_zone():
+    region = np.zeros((20, 40), bool)
+    region[5:8, 2:30] = True
+    region[15:18, 2:10] = True
+    seed = np.zeros_like(region)
+    seed[6, 3] = True
+    kept = masks.reconstruct(region, seed)
+    assert kept[5:8, 2:30].all() and not kept[15:18].any()
+    a = np.zeros((10, 41), bool)
+    a[5, 0] = True
+    b = np.zeros_like(a)
+    b[5, 40] = True
+    zone = masks.nearer_zone(a, b, 100)
+    assert zone[5, 19] and not zone[5, 21]
+
+
+def test_local_gain_follows_a_shift_that_varies_across_the_crop():
+    from ob_tools.core.cleanup.job import _local_gain
+
+    plate = np.full((100, 300, 3), 0.2, np.float32)
+    edit = plate.copy()
+    edit[:, :150] *= 1.5  # the model brightened the left half only
+    trust = np.ones((100, 300), bool)
+    trust[30:70, 60:90] = False  # the matte, on the left
+    g = _local_gain(plate, edit, trust, 48)
+    assert np.allclose(g[50, 75], 1 / 1.5, atol=0.05)
+    assert np.allclose(g[50, 280], 1.0, atol=0.02)
+
+
+def test_edge_fade_spares_frame_edges():
+    from ob_tools.core.cleanup.job import _edge_fade
+
+    f = _edge_fade((50, 80), masks.Box(0, 10, 80, 60), (80, 100), 10)
+    assert f[25, 0] == 1.0 and f[25, 79] == 1.0  # box sides on the frame edge: no fade
+    assert f[0, 40] == 0.0 and f[49, 40] == 0.0 and f[25, 40] == 1.0

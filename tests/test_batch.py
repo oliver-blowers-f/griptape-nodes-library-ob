@@ -232,3 +232,13 @@ def test_dry_run_plans_denoise_then_lens(tmp_path: Path, plate: Path, capsys: py
     out = capsys.readouterr().out
     assert "Denoise -> Lens distortion\n" in out
     assert str(plate.parent.parent / "prep" / "lens_distortion" / "v001" / "SH010_lens_distortion.####.exr") in out
+
+
+def test_engine_env_enables_mps_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTORCH_ENABLE_MPS_FALLBACK", raising=False)
+    assert rb.engine_env()["PYTORCH_ENABLE_MPS_FALLBACK"] == "1"
+
+
+def test_engine_env_keeps_existing_mps_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTORCH_ENABLE_MPS_FALLBACK", "0")
+    assert rb.engine_env()["PYTORCH_ENABLE_MPS_FALLBACK"] == "0"

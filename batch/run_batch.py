@@ -68,6 +68,8 @@ def engine_env() -> dict[str, str]:
     for var, sub in (("XDG_CONFIG_HOME", "xdg_config_home"), ("XDG_DATA_HOME", "xdg_data_home")):
         if not env.get(var) and (APP_SUPPORT / sub).is_dir():
             env[var] = str(APP_SUPPORT / sub)
+    # Some SAM2 / G-DINO ops (e.g. aten::_cummax_helper) aren't implemented on Apple MPS: run those on CPU.
+    env.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     return env
 
 

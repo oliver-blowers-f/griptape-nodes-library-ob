@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""CS Studio Flow bridge: run the batch runner on tasks queued in Autodesk Flow Production Tracking.
+"""CS Studio Flow bridge: run Griptape workflows from task statuses in Autodesk Flow Production Tracking.
 
-Someone sets Key / Roto / Cleanup tasks in Flow to the "CS Queued" status. This script finds them,
-writes the shots CSV that run_batch.py reads (plate path, colourspace, frame range, task names,
-task description), marks the tasks "CS Running", runs the batch, then sets each task to
-"CS Done" or "CS Failed" and adds a note with the output path and log.
+Each shot has one Flow task per workflow (Denoise -> Lens -> Key / Roto / Cleanup), chained with
+Flow task dependencies (the "CS Studio - ..." task templates). Setting a task to "Run In Griptape"
+runs that one workflow: its input is the upstream task's output (CS Output), or the shot's plate
+for the first task. It goes "Running In Griptape", then "Pending Review" with its output path, or
+"Griptape Failed" with a note so it can be handed to an artist. Approving a task queues the next
+one (auto_queue_next).
 
     python3 batch/flow_bridge.py check              # test the connection and the Flow setup, change nothing
     python3 batch/flow_bridge.py run --dry-run      # show what would run, change nothing in Flow
     python3 batch/flow_bridge.py run                # do one pass: claim, run, report
     python3 batch/flow_bridge.py watch --every 300  # keep doing passes every 5 minutes
-    python3 batch/flow_bridge.py report RUN_FOLDER  # send a finished run's results to Flow again
+    python3 batch/flow_bridge.py report TASK_FOLDER # send one finished task's results to Flow again
+    python3 batch/flow_bridge.py version TASK_FOLDER...  # make the review Version for finished task(s), nothing else
+
+Each review Version gets a proxy movie (batch/make_proxy.py: EXR -> OCIO display -> H.264 MOV beside the
+frames) set as Path to Movie and uploaded to Uploaded Movie, so it plays in Flow.
 
 Settings are in flow_config.json next to this file (see batch/FLOW_GUIDE.md). The API key is read
 from $CSSTUDIO_FLOW_KEY or the file named by "api_key_file"; it is never written anywhere.
@@ -23,6 +29,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -52,21 +59,28 @@ class FlowConfig:
     script_name: str
     api_key_env: str = "CSSTUDIO_FLOW_KEY"
     api_key_file: str = "~/.config/csstudio/flow_key"
+    ca_certs: str = ""  # CA bundle for a TLS-inspecting proxy; blank = $SSL_CERT_FILE, else Python's default
     projects: list[Any] = field(default_factory=list)  # project names or ids; empty = all active projects
     statuses: dict[str, str] = field(
-        default_factory=lambda: {"queued": "csq", "running": "csr", "done": "csd", "failed": "csf"}
+        default_factory=lambda: {"queued": "csq", "running": "csr", "done": "rev", "failed": "csf"}
     )
+    approved_statuses: list[str] = field(default_factory=lambda: ["apr", "fin"])  # upstream counts as signed off
+    auto_queue_next: bool = True  # approving a task sets the downstream task(s) to "queued"
     task_map: dict[str, str] = field(default_factory=dict)  # Flow task name or step -> batch task id
-    add_tasks: list[str] = field(default_factory=list)  # batch tasks added to every shot (e.g. lens_distortion)
     task_description_field: str = "sg_description"
     plate: dict[str, Any] = field(default_factory=lambda: {"source": "shot_field", "field": "sg_cs_plate_path"})
     colourspace_field: str = "sg_cs_colourspace"
     first_frame_field: str = "sg_head_in"
     last_frame_field: str = "sg_tail_out"
     output_field: str = "sg_cs_output"
-    output_columns: dict[str, str] = field(default_factory=dict)  # batch task id -> Shot field with an output path
     post_notes: bool = True
     create_versions: bool = False
+    nuke_script_field: str = "sg_cs_nuke_script"  # Version field for the task's Nuke script; blank = description only
+    write_nuke_script: bool = True  # task published no .nk (Denoise): write a Read-node script beside the frames
+    upload_movie: bool = True  # make a proxy MOV for each review Version and upload it (warns only on failure)
+    proxy_fps: float = 24.0
+    proxy_python: str = ""  # Python with numpy/OpenEXR/PyOpenColorIO/Pillow; blank = the repo's .venv
+    version_department: str = "CS Studio"  # Version.sg_department on bridge Versions (kept out of plate lookups)
     work_dir: str = "~/CSStudio/flow_runs"
     tasks_file: str = "tasks.json"
     batch_args: list[str] = field(default_factory=list)
@@ -114,7 +128,9 @@ def connect(cfg: FlowConfig) -> Any:
     except ImportError as e:
         raise BridgeError(f"shotgun_api3 is not installed for {sys.executable}: run  {sys.executable} -m pip install shotgun_api3") from e
     try:
-        return shotgun_api3.Shotgun(cfg.site, script_name=cfg.script_name, api_key=read_api_key(cfg))
+        ca = os.path.expanduser(cfg.ca_certs or os.environ.get("SSL_CERT_FILE", ""))
+        kwargs = {"ca_certs": ca} if ca else {}
+        return shotgun_api3.Shotgun(cfg.site, script_name=cfg.script_name, api_key=read_api_key(cfg), **kwargs)
     except Exception as e:  # noqa: BLE001 - surface any login problem plainly
         raise BridgeError(f"could not connect to {cfg.site} as script '{cfg.script_name}': {e}") from e
 
@@ -131,6 +147,7 @@ class Flow:
         self.dry_run = dry_run
         self._fields: dict[str, set[str]] = {}
         self.warnings: list[str] = []
+        self.last_proxy_problem = ""
 
     def fields(self, entity: str) -> set[str]:
         if entity not in self._fields:
@@ -161,7 +178,6 @@ class Flow:
         wanted = [self.cfg.colourspace_field, self.cfg.first_frame_field, self.cfg.last_frame_field]
         if self.cfg.plate.get("source", "shot_field") == "shot_field":
             wanted.append(self.cfg.plate.get("field", ""))
-        wanted += list(self.cfg.output_columns.values())
         out = []
         for name in wanted:
             if not name:
@@ -178,18 +194,30 @@ class Flow:
             print(f"warning: {text}", file=sys.stderr)
 
     def queued_tasks(self) -> list[dict[str, Any]]:
-        fields = ["content", "step.Step.code", "entity", "entity.Shot.code", "project", "sg_status_list"]
+        return self.tasks_with_status(self.cfg.statuses["queued"])
+
+    def tasks_with_status(self, status: str) -> list[dict[str, Any]]:
+        fields = ["content", "step.Step.code", "entity", "entity.Shot.code", "project", "sg_status_list",
+                  "upstream_tasks", "downstream_tasks"]
         if self.has("Task", self.cfg.task_description_field):
             fields.append(self.cfg.task_description_field)
         elif self.cfg.task_description_field:
             self.warn(f"Task field '{self.cfg.task_description_field}' doesn't exist, task descriptions will be blank")
         fields += self.shot_fields()
         filters = [
-            ["sg_status_list", "is", self.cfg.statuses["queued"]],
+            ["sg_status_list", "is", status],
             ["entity", "type_is", "Shot"],
             *self.project_filter(),
         ]
         return self.sg.find("Task", filters, fields, order=[{"field_name": "id", "direction": "asc"}])
+
+    def get_tasks(self, ids: list[int]) -> dict[int, dict[str, Any]]:
+        if not ids:
+            return {}
+        fields = ["content", "sg_status_list", "upstream_tasks"]
+        if self.has("Task", self.cfg.output_field):
+            fields.append(self.cfg.output_field)
+        return {t["id"]: t for t in self.sg.find("Task", [["id", "in", ids]], fields)}
 
     def set_status(self, task_ids: list[int], status: str, extra: dict[int, dict[str, Any]] | None = None) -> None:
         if not task_ids or self.dry_run:
@@ -214,9 +242,21 @@ class Flow:
             },
         )
 
-    def version(self, project: dict, shot: dict, task_id: int, code: str, path: str, body: str) -> None:
-        if self.dry_run or not self.cfg.create_versions or not path:
-            return
+    def version(self, project: dict, shot: dict, task_id: int, code: str, path: str, body: str,
+                nuke_script: str = "", force: bool = False, colourspace: str = "") -> str:
+        """Make the review Version for a finished task: Path to Frames, frame range and Nuke script.
+        Returns "created", "exists" (same name already on the shot) or "skipped". A proxy movie problem
+        never fails it: it is left in last_proxy_problem (and warned)."""
+        self.last_proxy_problem = ""
+        if self.dry_run or not path or not (self.cfg.create_versions or force):
+            return "skipped"
+        movie_field = "sg_uploaded_movie" if self.has("Version", "sg_uploaded_movie") else ""
+        existing = self.sg.find_one("Version", [["entity", "is", shot], ["code", "is", code]],
+                                    ["id", *([movie_field] if movie_field else [])])
+        if existing:  # re-sending a report must not make a duplicate; just add a missing movie
+            if movie_field and not existing.get(movie_field) and frames_on_disk(path)[2]:
+                self.last_proxy_problem = self.attach_proxy(existing["id"], path, colourspace)
+            return "exists"
         data: dict[str, Any] = {
             "project": project,
             "code": code,
@@ -224,9 +264,128 @@ class Flow:
             "sg_task": {"type": "Task", "id": task_id},
             "description": body,
         }
-        if self.has("Version", "sg_path_to_frames"):
-            data["sg_path_to_frames"] = path
-        self.sg.create("Version", data)
+        optional: dict[str, Any] = {"sg_path_to_frames": path}
+        first, last, count = frames_on_disk(path)
+        if not nuke_script and self.cfg.write_nuke_script and count:
+            nuke_script = write_read_script(path, first, last, colourspace)
+        if count:
+            optional.update(sg_first_frame=first, sg_last_frame=last, frame_range=f"{first}-{last}", frame_count=count)
+        if self.cfg.version_department:
+            optional["sg_department"] = self.cfg.version_department
+        if nuke_script and self.cfg.nuke_script_field:
+            if self.has("Version", self.cfg.nuke_script_field):
+                optional[self.cfg.nuke_script_field] = nuke_script
+            else:
+                self.warn(f"Version field '{self.cfg.nuke_script_field}' doesn't exist; the Nuke script path is "
+                          "only in the Version description")
+        data.update({k: v for k, v in optional.items() if self.has("Version", k)})
+        made = self.sg.create("Version", data)
+        if count:
+            self.last_proxy_problem = self.attach_proxy(made["id"], path, colourspace)
+        return "created"
+
+    def attach_proxy(self, version_id: int, frames: str, colourspace: str = "") -> str:
+        """Render the proxy movie and upload it to the Version. Returns '' or what went wrong."""
+        if self.dry_run or not self.cfg.upload_movie:
+            return ""
+        try:
+            movie = make_proxy_movie(self.cfg, frames, colourspace)
+            if self.has("Version", "sg_path_to_movie"):
+                self.sg.update("Version", version_id, {"sg_path_to_movie": movie})
+            self.sg.upload("Version", version_id, movie, field_name="sg_uploaded_movie")
+        except Exception as e:  # noqa: BLE001 - a missing movie must never fail the task
+            problem = f"proxy movie not uploaded: {e}"
+            self.warn(problem)
+            return problem
+        return ""
+
+
+def proxy_python(cfg: FlowConfig) -> str:
+    cand = os.path.expanduser(cfg.proxy_python) if cfg.proxy_python else str(HERE.parent / ".venv" / "bin" / "python")
+    if not os.path.isfile(cand):
+        raise BridgeError(f"no Python for proxy movies at {cand} (set proxy_python in flow_config.json)")
+    return cand
+
+
+def make_proxy_movie(cfg: FlowConfig, frames: str, colourspace: str = "") -> str:
+    """Run make_proxy.py for an EXR sequence; returns the movie path."""
+    cmd = [proxy_python(cfg), str(HERE / "make_proxy.py"), frames, "--fps", f"{cfg.proxy_fps:g}"]
+    if colourspace and colourspace.lower() != "auto":
+        cmd += ["--colourspace", colourspace]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4 * 3600)
+    line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("PROXY_RESULT ")), "")
+    if not line:
+        raise BridgeError(f"make_proxy.py gave no result (exit {proc.returncode}): {proc.stderr.strip()[-300:]}")
+    result = json.loads(line[len("PROXY_RESULT "):])
+    if not result.get("ok") or not os.path.isfile(result.get("movie", "")):
+        raise BridgeError(result.get("error") or "make_proxy.py made no movie")
+    return result["movie"]
+
+
+_FRAME_TOKEN = re.compile(r"(#+|%0(\d+)d|@+)")
+
+
+def frames_on_disk(pattern: str) -> tuple[int | None, int | None, int]:
+    """(first, last, count) of the frames that exist for a '####' / '%04d' sequence path."""
+    folder, base = os.path.split(pattern)
+    tokens = list(_FRAME_TOKEN.finditer(base))
+    if not tokens or not os.path.isdir(folder or "."):
+        return None, None, 0
+    m = tokens[-1]
+    rx = re.compile(re.escape(base[: m.start()]) + r"(-?\d+)" + re.escape(base[m.end():]) + "$")
+    frames = sorted(int(f.group(1)) for f in map(rx.match, os.listdir(folder or ".")) if f)
+    return (frames[0], frames[-1], len(frames)) if frames else (None, None, 0)
+
+
+def write_read_script(pattern: str, first: int, last: int, colourspace: str = "") -> str:
+    """A small Nuke script with one Read node for the sequence, beside the frames. Returns its path
+    ('' if it couldn't be written). An existing script is left alone."""
+    folder, base = os.path.split(pattern)
+    m = list(_FRAME_TOKEN.finditer(base))[-1]
+    pad = int(m.group(2)) if m.group(2) else len(m.group(1))
+    nuke_file = os.path.join(folder, base[: m.start()] + f"%0{pad}d" + base[m.end():]).replace(os.sep, "/")
+    stem = base[: m.start()].rstrip("._-") or "frames"
+    path = os.path.join(folder, f"{stem}.nk")
+    cs = colourspace if colourspace and colourspace.lower() != "auto" else "ACEScg"
+    name = re.sub(r"[^A-Za-z0-9_]", "_", f"Read_{stem}")
+    text = (
+        f"# Written by the CS Studio Flow bridge\n"
+        f"Root {{\n inputs 0\n first_frame {first}\n last_frame {last}\n}}\n"
+        f"Read {{\n inputs 0\n file \"{nuke_file}\"\n first {first}\n last {last}\n"
+        f" origfirst {first}\n origlast {last}\n origset true\n colorspace \"{cs}\"\n name {name}\n"
+        f" selected true\n}}\n"
+    )
+    try:
+        if not os.path.exists(path):
+            Path(path).write_text(text)
+    except OSError:
+        return ""
+    return path
+
+
+def published_files(files: str) -> dict[str, str]:
+    """run_batch's 'name=path; name=path' column as a dict."""
+    out: dict[str, str] = {}
+    for part in (files or "").split(";"):
+        name, sep, path = part.strip().partition("=")
+        if sep and path.strip():
+            out[name.strip()] = path.strip()
+    return out
+
+
+def nuke_script_of(files: str) -> str:
+    """The task's Nuke script from its published files (nuke_script, cleanup_nuke_script, any .nk)."""
+    pub = published_files(files)
+    for name, path in pub.items():
+        if "nuke_script" in name:
+            return path
+    return next((p for p in pub.values() if p.lower().endswith(".nk")), "")
+
+
+def version_code(shot: str, batch_task: str, output: str, run_name: str) -> str:
+    """PINE_0010_denoise_v002 from the output's version folder, else a run-stamped name."""
+    m = re.search(r"[\\/](v\d+)[\\/]", output or "")
+    return f"{shot}_{batch_task}_{m.group(1)}" if m else f"{shot}_{batch_task}_csstudio_{run_name[-15:]}"
 
 
 def local_path(value: Any) -> str:
@@ -251,6 +410,8 @@ def resolve_plate(flow: Flow, shot: dict[str, Any], row: dict[str, Any]) -> tupl
         return local_path(row.get(f"entity.Shot.{spec.get('field', '')}")), None, None
     if source == "version":
         filters: list[Any] = [["entity", "is", shot], *spec.get("filters", [])]
+        if flow.cfg.version_department and flow.has("Version", "sg_department"):
+            filters.append(["sg_department", "is_not", flow.cfg.version_department])  # not our own review Versions
         if spec.get("name_contains"):
             filters.append(["code", "contains", spec["name_contains"]])
         v = flow.sg.find_one(
@@ -276,12 +437,12 @@ def resolve_plate(flow: Flow, shot: dict[str, Any], row: dict[str, Any]) -> tupl
     raise BridgeError(f"plate.source must be shot_field, version or published_file (got '{source}')")
 
 
-# --------------------------------------------------------------------------- claim -> CSV
+# --------------------------------------------------------------------------- queued task -> job
 
 
 @dataclass
-class Claimed:
-    """A Flow task that will be run: its id, shot, and the batch task it maps to."""
+class Job:
+    """One queued Flow task to run as one batch task."""
 
     flow_task_id: int
     flow_task_name: str
@@ -289,14 +450,14 @@ class Claimed:
     shot: str
     shot_entity: dict[str, Any]
     project: dict[str, Any]
+    row: dict[str, str]  # the one-row shots CSV for run_batch.py
 
 
 @dataclass
 class Plan:
-    rows: list[dict[str, str]]
-    claimed: list[Claimed]
-    rejected: list[tuple[dict[str, Any], str]]  # (task row, why) -> set failed with this message
-    ignored: list[tuple[dict[str, Any], str]]  # queued but not ours to run (unknown task name)
+    jobs: list[Job]
+    rejected: list[tuple[dict[str, Any], str]]  # (task, why) -> set failed with this message
+    ignored: list[tuple[dict[str, Any], str]]  # queued but not a CS Studio task (unknown name)
 
 
 def map_task(row: dict[str, Any], cfg: FlowConfig, config: rb.Config) -> str | None:
@@ -323,72 +484,70 @@ def _int(value: Any) -> str:
         return ""
 
 
+def absolute_output(template: str, shot_plate: str) -> str:
+    """Output template made absolute against the shot's original plate folder, so every task in the
+    chain writes beside the plate (../prep/<task>/v###/) and not beside the upstream task's output."""
+    text = os.path.expanduser(template.strip())
+    if os.path.isabs(text):
+        return text
+    trailing = text.endswith(("/", os.sep))
+    out = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(shot_plate)), text))
+    return out + os.sep if trailing else out
+
+
 def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Plan:
     cfg = flow.cfg
-    by_shot: dict[int, list[tuple[dict[str, Any], str]]] = {}
+    jobs: list[Job] = []
+    rejected: list[tuple[dict[str, Any], str]] = []
     ignored: list[tuple[dict[str, Any], str]] = []
+    upstream_ids = sorted({u["id"] for t in tasks for u in (t.get("upstream_tasks") or [])})
+    upstream = flow.get_tasks(upstream_ids)
+    plates: dict[int, tuple[str, int | None, int | None]] = {}
     for t in tasks:
         tid = map_task(t, cfg, config)
         if tid is None:
             ignored.append((t, f"no batch task matches '{t.get('content')}' (step '{t.get('step.Step.code')}')"))
             continue
-        by_shot.setdefault(t["entity"]["id"], []).append((t, tid))
-
-    codes: dict[str, int] = {}
-    for items in by_shot.values():
-        code = items[0][0].get("entity.Shot.code") or items[0][0]["entity"].get("name") or ""
-        codes[code] = codes.get(code, 0) + 1
-
-    rows: list[dict[str, str]] = []
-    claimed: list[Claimed] = []
-    rejected: list[tuple[dict[str, Any], str]] = []
-    for shot_id, items in by_shot.items():
-        first = items[0][0]
-        shot_entity = {"type": "Shot", "id": shot_id}
-        code = first.get("entity.Shot.code") or first["entity"].get("name") or f"shot{shot_id}"
-        name = code if codes.get(code, 0) <= 1 else f"{code}_{shot_id}"
-        plate, v_first, v_last = resolve_plate(flow, shot_entity, first)
-        why = ""
-        if not plate:
-            why = "no plate path found in Flow for this shot"
-        elif not rb.plate_exists(os.path.expanduser(plate)):
-            why = f"plate not found on disk: {plate}"
-        if why:
-            rejected += [(t, why) for t, _ in items]
+        if config.tasks[tid].workflow is None:
+            rejected.append((t, f"{config.tasks[tid].label} has no Griptape workflow yet (tasks.json)"))
             continue
-        batch_tasks: list[str] = []
-        for t, tid in items:
-            if tid not in batch_tasks:
-                batch_tasks.append(tid)
-        extra = [t for t in cfg.add_tasks if t not in batch_tasks]
-        ordered = [t for t in config.tasks if t in set(batch_tasks) | set(extra)]
-        descs = []
-        for t, tid in items:
-            d = (t.get(cfg.task_description_field) or "").strip()
-            if d and d not in descs:
-                descs.append(d)
-        cleanup_desc = [
-            (t.get(cfg.task_description_field) or "").strip() for t, tid in items if tid == "cleanup"
-        ]
-        description = next((d for d in cleanup_desc if d), "") or "; ".join(descs)
+        shot_entity = {"type": "Shot", "id": t["entity"]["id"]}
+        shot = t.get("entity.Shot.code") or t["entity"].get("name") or f"shot{shot_entity['id']}"
+        if shot_entity["id"] not in plates:
+            plates[shot_entity["id"]] = resolve_plate(flow, shot_entity, t)
+        shot_plate, v_first, v_last = plates[shot_entity["id"]]
+        if not shot_plate:
+            rejected.append((t, "no plate path found in Flow for this shot"))
+            continue
+
+        # Input: the upstream task's output, or the shot's plate for the first task in the chain.
+        ups = [upstream[u["id"]] for u in (t.get("upstream_tasks") or []) if u["id"] in upstream]
+        if ups:
+            outs = [(u, local_path(u.get(cfg.output_field))) for u in ups]
+            missing = [u.get("content") or str(u["id"]) for u, o in outs if not o]
+            if missing:
+                rejected.append((t, f"upstream task {', '.join(missing)} has no CS Output yet; run it first"))
+                continue
+            plate = outs[0][1]
+        else:
+            plate = shot_plate
+        if not rb.plate_exists(os.path.expanduser(plate)):
+            rejected.append((t, f"input not found on disk: {plate}"))
+            continue
+
         row = {
-            "shot": name,
+            "shot": shot,
             "plate_path": plate,
-            "colourspace": (first.get(f"entity.Shot.{cfg.colourspace_field}") or "").strip() or "auto",
-            "first_frame": _int(first.get(f"entity.Shot.{cfg.first_frame_field}")) or _int(v_first),
-            "last_frame": _int(first.get(f"entity.Shot.{cfg.last_frame_field}")) or _int(v_last),
-            "tasks": ";".join(config.tasks[t].label for t in ordered),
-            "task_description": description,
-            "notes": f"Flow shot {shot_id}, tasks {', '.join(str(t['id']) for t, _ in items)}",
+            "colourspace": (t.get(f"entity.Shot.{cfg.colourspace_field}") or "").strip() or "auto",
+            "first_frame": _int(t.get(f"entity.Shot.{cfg.first_frame_field}")) or _int(v_first),
+            "last_frame": _int(t.get(f"entity.Shot.{cfg.last_frame_field}")) or _int(v_last),
+            "tasks": config.tasks[tid].label,
+            "task_description": (t.get(cfg.task_description_field) or "").strip(),
+            "notes": f"Flow task {t['id']}",
+            f"{tid}_output": absolute_output(config.output_template(tid), shot_plate),
         }
-        for btask, sfield in cfg.output_columns.items():
-            value = local_path(first.get(f"entity.Shot.{sfield}"))
-            if value:
-                row[f"{btask}_output"] = value
-        rows.append(row)
-        for t, tid in items:
-            claimed.append(Claimed(t["id"], t.get("content") or "", tid, name, shot_entity, t["project"]))
-    return Plan(rows, claimed, rejected, ignored)
+        jobs.append(Job(t["id"], t.get("content") or "", tid, shot, shot_entity, t["project"], row))
+    return Plan(jobs, rejected, ignored)
 
 
 def write_csv(path: Path, rows: list[dict[str, str]]) -> None:
@@ -403,61 +562,74 @@ def write_csv(path: Path, rows: list[dict[str, str]]) -> None:
         w.writerows(rows)
 
 
+# --------------------------------------------------------------------------- approvals -> next task
+
+
+def queue_next(flow: Flow) -> list[int]:
+    """Approved tasks unlock their downstream tasks: each downstream task still waiting (wtg) whose
+    upstream tasks are all approved is set to "queued". Returns the task ids queued."""
+    cfg = flow.cfg
+    if not cfg.auto_queue_next:
+        return []
+    approved: list[dict[str, Any]] = []
+    for status in cfg.approved_statuses:
+        approved += flow.tasks_with_status(status)
+    down_ids = sorted({d["id"] for t in approved for d in (t.get("downstream_tasks") or [])})
+    down = flow.get_tasks(down_ids)
+    ready: list[int] = []
+    up_needed = sorted({u["id"] for d in down.values() for u in (d.get("upstream_tasks") or [])})
+    ups = flow.get_tasks(up_needed)
+    for did, d in down.items():
+        if d.get("sg_status_list") != "wtg":
+            continue
+        if all(ups.get(u["id"], {}).get("sg_status_list") in cfg.approved_statuses for u in d.get("upstream_tasks") or []):
+            ready.append(did)
+    if ready:
+        print(f"Approved upstream: queuing task(s) {', '.join(map(str, ready))}")
+        flow.set_status(ready, cfg.statuses["queued"])
+    return ready
+
+
 # --------------------------------------------------------------------------- results -> Flow
 
 
-def summarise(results: list[dict[str, Any]], shot: str, config: rb.Config) -> str:
-    lines = []
-    for r in results:
-        if r["shot"] != shot:
-            continue
-        label = config.tasks[r["task"]].label if r["task"] in config.tasks else r["task"]
-        line = f"{label}: {r['status'].upper()}"
-        if r.get("seconds"):
-            line += f" ({r['seconds']}s)"
-        if r.get("output"):
-            line += f"\n  output: {r['output']}"
-        if r.get("files"):
-            line += f"\n  files: {r['files']}"
-        if r.get("message") and r["status"] != "ok":
-            line += f"\n  {r['message']}"
-        if r.get("log") and r["status"] == "failed":
-            line += f"\n  log: {r['log']}"
-        lines.append(line)
-    return "\n".join(lines)
+def describe(r: dict[str, Any] | None, label: str) -> str:
+    if not r:
+        return f"{label}: did not run (no result recorded)"
+    line = f"{label}: {r['status'].upper()}"
+    if r.get("seconds"):
+        line += f" ({r['seconds']}s)"
+    if r.get("output"):
+        line += f"\noutput: {r['output']}"
+    if r.get("files"):
+        line += f"\nfiles: {r['files']}"
+    if r.get("message") and r["status"] != "ok":
+        line += f"\n{r['message']}"
+    if r.get("log"):
+        line += f"\nlog: {r['log']}"
+    return line
 
 
-def report(flow: Flow, config: rb.Config, claimed: list[Claimed], results: list[dict[str, Any]], run_dir: Path) -> dict[str, int]:
-    """Set each claimed Flow task to done/failed from results.json, with a note (and Version if enabled)."""
-    st = flow.cfg.statuses
-    by_key = {(r["shot"], r["task"]): r for r in results}
-    done, failed = [], []
-    extra: dict[int, dict[str, Any]] = {}
-    output_ok = flow.has("Task", flow.cfg.output_field)
-    for c in claimed:
-        r = by_key.get((c.shot, c.batch_task))
-        status = r["status"] if r else "missing"
-        label = config.tasks[c.batch_task].label if c.batch_task in config.tasks else c.batch_task
-        body = f"CS Studio batch run {run_dir.name}\n\n{summarise(results, c.shot, config)}"
-        if status == "ok":
-            done.append(c.flow_task_id)
-            if output_ok:
-                extra[c.flow_task_id] = {flow.cfg.output_field: r.get("output") or r.get("output_file", "")}
-            subject = f"CS Studio: {label} done for {c.shot}"
-        else:
-            failed.append(c.flow_task_id)
-            if not r:
-                body += f"\n\n{label} did not run (no result recorded). Run folder: {run_dir}"
-            subject = f"CS Studio: {label} {'skipped' if status == 'skipped' else 'failed'} for {c.shot}"
-        flow.note(c.project, c.shot_entity, c.flow_task_id, subject, body)
-        if status == "ok":
-            flow.version(
-                c.project, c.shot_entity, c.flow_task_id, f"{c.shot}_{c.batch_task}_csstudio_{run_dir.name[-15:]}",
-                r.get("output") or "", body,
-            )
-    flow.set_status(done, st["done"], extra)
-    flow.set_status(failed, st["failed"])
-    return {"done": len(done), "failed": len(failed)}
+def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, Any]], run_dir: Path) -> str:
+    """Set the Flow task to done (Pending Review) or failed, with a note. Returns "done" or "failed"."""
+    cfg = flow.cfg
+    r = next((x for x in results if x["task"] == job.batch_task), None)
+    label = config.tasks[job.batch_task].label
+    body = f"CS Studio run {run_dir.name}\n\n{describe(r, label)}"
+    if r and r["status"] == "ok":
+        out = r.get("output") or r.get("output_file", "")
+        extra = {job.flow_task_id: {cfg.output_field: out}} if flow.has("Task", cfg.output_field) else None
+        flow.version(job.project, job.shot_entity, job.flow_task_id,
+                     version_code(job.shot, job.batch_task, out, run_dir.name), out, body,
+                     nuke_script=nuke_script_of(r.get("files", "")), colourspace=job.row.get("colourspace", ""))
+        if flow.last_proxy_problem:
+            body += f"\n\n{flow.last_proxy_problem}"
+        flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} ready for review ({job.shot})", body)
+        flow.set_status([job.flow_task_id], cfg.statuses["done"], extra)
+        return "done"
+    flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} failed ({job.shot})", body)
+    flow.set_status([job.flow_task_id], cfg.statuses["failed"])
+    return "failed"
 
 
 # --------------------------------------------------------------------------- commands
@@ -472,10 +644,9 @@ def cmd_check(cfg: FlowConfig, flow: Flow) -> int:
     ok = True
     print(f"Connected to {cfg.site} as script '{cfg.script_name}'.")
     have = flow.status_values()
-    for key, code in cfg.statuses.items():
-        mark = "ok" if code in have else "MISSING"
+    for key, code in [*cfg.statuses.items(), *(("approved", c) for c in cfg.approved_statuses)]:
         ok &= code in have
-        print(f"  task status {key:<8} '{code}': {mark}")
+        print(f"  task status {key:<8} '{code}': {'ok' if code in have else 'MISSING'}")
     checks = [("Task", cfg.task_description_field, "task description"), ("Task", cfg.output_field, "output path")]
     if cfg.plate.get("source", "shot_field") == "shot_field":
         checks.append(("Shot", cfg.plate.get("field", ""), "plate path"))
@@ -488,13 +659,9 @@ def cmd_check(cfg: FlowConfig, flow: Flow) -> int:
         if not name:
             continue
         present = flow.has(entity, name)
-        required = what == "plate path"
+        required = what in ("plate path", "output path")
         ok &= present or not required
         print(f"  {entity}.{name:<22} ({what}): {'ok' if present else ('MISSING' if required else 'missing, optional')}")
-    for b in cfg.add_tasks:
-        if b not in config.tasks:
-            ok = False
-            print(f"  add_tasks: unknown batch task '{b}'")
     for k, v in cfg.task_map.items():
         if v not in config.tasks:
             ok = False
@@ -502,8 +669,10 @@ def cmd_check(cfg: FlowConfig, flow: Flow) -> int:
     if ok:
         tasks = flow.queued_tasks()
         plan = build_plan(flow, config, tasks)
-        print(f"\n{len(tasks)} task(s) queued now: {len(plan.claimed)} would run, {len(plan.rejected)} have a problem, "
-              f"{len(plan.ignored)} aren't CS Studio tasks.")
+        print(f"\n{len(tasks)} task(s) set to Run In Griptape: {len(plan.jobs)} ready, "
+              f"{len(plan.rejected)} have a problem, {len(plan.ignored)} aren't CS Studio tasks.")
+        for j in plan.jobs:
+            print(f"  {j.shot} / {j.flow_task_name}: input {j.row['plate_path']}")
         for t, why in plan.rejected + plan.ignored:
             print(f"  {t.get('entity.Shot.code')} / {t.get('content')}: {why}")
     print("\nAll set." if ok else "\nFix the items marked MISSING (FLOW_GUIDE.md shows how).")
@@ -512,6 +681,7 @@ def cmd_check(cfg: FlowConfig, flow: Flow) -> int:
 
 def cmd_run(cfg: FlowConfig, flow: Flow, extra_args: list[str]) -> int:
     config = batch_config(cfg)
+    queue_next(flow)
     tasks = flow.queued_tasks()
     if not tasks:
         print("Nothing queued.")
@@ -519,74 +689,99 @@ def cmd_run(cfg: FlowConfig, flow: Flow, extra_args: list[str]) -> int:
     plan = build_plan(flow, config, tasks)
     for t, why in plan.ignored:
         print(f"ignoring {t.get('entity.Shot.code')} / {t.get('content')}: {why}")
-    if not plan.rows and not plan.rejected:
-        return 0
-
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    work = cfg.work_path / (f"dryrun_{stamp}" if flow.dry_run else stamp)
-    work.mkdir(parents=True, exist_ok=True)
-    csv_path = work / "shots.csv"
-    write_csv(csv_path, plan.rows)
-    (work / "flow_tasks.json").write_text(json.dumps([c.__dict__ for c in plan.claimed], indent=2))
-    print(f"{len(plan.rows)} shot(s), {len(plan.claimed)} Flow task(s) -> {csv_path}")
-
-    # Problems found before running (no plate, plate missing) fail straight away, with the reason.
     for t, why in plan.rejected:
-        print(f"  {t.get('entity.Shot.code')} / {t.get('content')}: FAILED, {why}")
+        print(f"{t.get('entity.Shot.code')} / {t.get('content')}: FAILED, {why}")
         flow.note(t["project"], t["entity"], t["id"], f"CS Studio: could not start {t.get('content')}", why)
     flow.set_status([t["id"] for t, _ in plan.rejected], cfg.statuses["failed"])
-    if not plan.rows:
-        return 1
+    if not plan.jobs:
+        return 1 if plan.rejected else 0
 
-    flow.set_status([c.flow_task_id for c in plan.claimed], cfg.statuses["running"])
-    runs = work / "batch_runs"
-    cmd = [sys.executable, str(HERE / "run_batch.py"), str(csv_path), "--tasks-file",
-           str((HERE / cfg.tasks_file).resolve()), "--runs-dir", str(runs), "--force", *cfg.batch_args, *extra_args]
-    if flow.dry_run:
-        cmd.append("--dry-run")
-    print("Running:", " ".join(cmd), flush=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    session = cfg.work_path / (f"dryrun_{stamp}" if flow.dry_run else stamp)
+    flow.set_status([j.flow_task_id for j in plan.jobs], cfg.statuses["running"])
+    counts = {"done": 0, "failed": 0}
+    pending = list(plan.jobs)
     try:
-        proc = subprocess.run(cmd)
-        code = proc.returncode
+        while pending:
+            job = pending.pop(0)
+            work = session / f"{rb.safe_name(job.shot)}__{job.batch_task}__{job.flow_task_id}"
+            work.mkdir(parents=True, exist_ok=True)
+            csv_path = work / "shots.csv"
+            write_csv(csv_path, [job.row])
+            (work / "flow_task.json").write_text(json.dumps(job.__dict__, indent=2))
+            runs = work / "batch_runs"
+            cmd = [sys.executable, str(HERE / "run_batch.py"), str(csv_path), "--tasks-file",
+                   str((HERE / cfg.tasks_file).resolve()), "--runs-dir", str(runs), "--tasks", job.batch_task,
+                   *cfg.batch_args, *extra_args]
+            if flow.dry_run:
+                cmd.append("--dry-run")
+            print(f"\n[{job.shot}] {job.flow_task_name} (Flow task {job.flow_task_id}): input {job.row['plate_path']}", flush=True)
+            proc = subprocess.run(cmd)
+            if flow.dry_run:
+                continue
+            run_dirs = sorted(p for p in runs.glob("*") if (p / "results.json").exists()) if runs.exists() else []
+            if run_dirs:
+                results = json.loads((run_dirs[-1] / "results.json").read_text())
+                run_dir = run_dirs[-1]
+            else:
+                results = [{"task": job.batch_task, "status": "failed",
+                            "message": f"the batch stopped before running (exit code {proc.returncode}); see {work}"}]
+                run_dir = work
+            outcome = report_job(flow, config, job, results, run_dir)
+            counts[outcome] += 1
+            print(f"[{job.shot}] {job.flow_task_name}: {'Pending Review' if outcome == 'done' else 'FAILED'}")
     except BaseException:
-        # Don't leave tasks stuck in "running" if the batch can't start or is interrupted.
-        flow.set_status([c.flow_task_id for c in plan.claimed], cfg.statuses["failed"])
+        # Don't leave tasks stuck in "running" if the bridge is stopped or crashes mid-pass.
+        flow.set_status([j.flow_task_id for j in pending], cfg.statuses["queued"])
         raise
     if flow.dry_run:
-        print(f"\nDry run: nothing changed in Flow. CSV: {csv_path}")
-        return code
-    run_dirs = sorted(p for p in runs.glob("*") if (p / "results.json").exists()) if runs.exists() else []
-    if not run_dirs:
-        msg = f"the batch stopped before running anything (exit code {code}); see the terminal output"
-        for c in plan.claimed:
-            flow.note(c.project, c.shot_entity, c.flow_task_id, "CS Studio: batch did not start", msg)
-        flow.set_status([c.flow_task_id for c in plan.claimed], cfg.statuses["failed"])
-        print(f"error: {msg}", file=sys.stderr)
-        return 1
-    run_dir = run_dirs[-1]
-    results = json.loads((run_dir / "results.json").read_text())
-    counts = report(flow, config, plan.claimed, results, run_dir)
-    print(f"Flow updated: {counts['done']} done, {counts['failed']} failed. Run folder: {run_dir}")
+        print(f"\nDry run: nothing changed in Flow. Files: {session}")
+        return 0
+    print(f"\nFlow updated: {counts['done']} ready for review, {counts['failed']} failed. Run folder: {session}")
     return 1 if counts["failed"] else 0
 
 
-def cmd_report(cfg: FlowConfig, flow: Flow, run_dir: Path) -> int:
-    """Re-send a finished run's results (e.g. after the network dropped while reporting)."""
-    run_dir = run_dir.resolve()
-    work = run_dir.parent.parent if run_dir.parent.name == "batch_runs" else run_dir
-    tasks_json = work / "flow_tasks.json"
-    if not tasks_json.exists():
-        raise BridgeError(f"no flow_tasks.json in {work}")
-    claimed = [Claimed(**c) for c in json.loads(tasks_json.read_text())]
-    if run_dir == work:
-        dirs = sorted(p for p in (work / "batch_runs").glob("*") if (p / "results.json").exists())
-        if not dirs:
-            raise BridgeError(f"no results.json under {work / 'batch_runs'}")
-        run_dir = dirs[-1]
-    results = json.loads((run_dir / "results.json").read_text())
-    counts = report(flow, batch_config(cfg), claimed, results, run_dir)
-    print(f"Flow updated: {counts['done']} done, {counts['failed']} failed.")
+def cmd_report(cfg: FlowConfig, flow: Flow, work: Path) -> int:
+    """Re-send one task's results (e.g. after the network dropped while reporting)."""
+    job, run_dir, results = latest_results(work)
+    outcome = report_job(flow, batch_config(cfg), job, results, run_dir)
+    print(f"Flow updated: {job.shot} / {job.flow_task_name} -> {outcome}")
     return 0
+
+
+def latest_results(work: Path) -> tuple[Job, Path, list[dict[str, Any]]]:
+    work = work.resolve()
+    if not (work / "flow_task.json").exists():
+        raise BridgeError(f"no flow_task.json in {work} (pass a <shot>__<task>__<id> folder from the run)")
+    job = Job(**json.loads((work / "flow_task.json").read_text()))
+    dirs = sorted(p for p in (work / "batch_runs").glob("*") if (p / "results.json").exists())
+    if not dirs:
+        raise BridgeError(f"no results.json under {work / 'batch_runs'}")
+    return job, dirs[-1], json.loads((dirs[-1] / "results.json").read_text())
+
+
+def cmd_version(cfg: FlowConfig, flow: Flow, works: list[Path]) -> int:
+    """Make the review Version for already-finished task folders. Changes no task status and posts no note."""
+    config = batch_config(cfg)
+    bad = 0
+    for work in works:
+        job, run_dir, results = latest_results(work)
+        r = next((x for x in results if x["task"] == job.batch_task), None)
+        if not r or r["status"] != "ok":
+            print(f"{job.shot} / {job.flow_task_name}: no successful result in {run_dir}, no Version made")
+            bad += 1
+            continue
+        out = r.get("output") or r.get("output_file", "")
+        label = config.tasks[job.batch_task].label
+        code = version_code(job.shot, job.batch_task, out, run_dir.name)
+        what = flow.version(job.project, job.shot_entity, job.flow_task_id, code, out,
+                            f"CS Studio run {run_dir.name}\n\n{describe(r, label)}",
+                            nuke_script=nuke_script_of(r.get("files", "")), force=True,
+                            colourspace=job.row.get("colourspace", ""))
+        print(f"{job.shot} / {job.flow_task_name}: Version {code} {what if not flow.dry_run else '(dry run)'}")
+        if flow.last_proxy_problem:
+            print(f"  {flow.last_proxy_problem}")
+    return 1 if bad else 0
 
 
 class Lock:
@@ -622,8 +817,11 @@ def main(argv: list[str] | None = None, sg: Any = None) -> int:
     p_run.add_argument("--dry-run", action="store_true", help="build the CSV and show the plan; change nothing in Flow")
     p_watch = sub.add_parser("watch", help="do a pass every N seconds until stopped (Ctrl+C)")
     p_watch.add_argument("--every", type=float, default=300, help="seconds between passes (default 300)")
-    p_rep = sub.add_parser("report", help="send a finished run's results to Flow again")
-    p_rep.add_argument("run_dir", type=Path)
+    p_rep = sub.add_parser("report", help="send one finished task's results to Flow again")
+    p_rep.add_argument("run_dir", type=Path, help="the <shot>__<task>__<id> folder inside a run")
+    p_ver = sub.add_parser("version", help="make the review Version for finished task folder(s); no status or note")
+    p_ver.add_argument("run_dirs", type=Path, nargs="+", help="<shot>__<task>__<id> folder(s) inside runs")
+    p_ver.add_argument("--dry-run", action="store_true", help="show the Version names; change nothing in Flow")
     args, extra = ap.parse_known_args(argv)
     if extra and args.cmd not in ("run", "watch"):
         ap.error(f"unrecognised arguments: {' '.join(extra)}")
@@ -636,6 +834,8 @@ def main(argv: list[str] | None = None, sg: Any = None) -> int:
             return cmd_check(cfg, flow)
         if args.cmd == "report":
             return cmd_report(cfg, flow, args.run_dir)
+        if args.cmd == "version":
+            return cmd_version(cfg, flow, args.run_dirs)
         lock = Lock(cfg.work_path / ".bridge.lock")
         while True:
             with lock as got:

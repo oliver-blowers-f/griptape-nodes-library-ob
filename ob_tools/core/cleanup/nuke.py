@@ -1,6 +1,8 @@
 """Nuke script for a cleanup EXR: the plate with each element merged over it, one switchable Merge each.
 
 The artist disables an element's Merge (or its Dissolve to 0) to drop it; nothing else needs redoing.
+Elements are unpremultiplied (the whole clean patch, alpha = matte), so each goes through a Premult;
+re-matte between the Shuffle and the Premult.
 If a redistort STMap is given, the comp also goes back through it to the plate's lens.
 
 Stack rule in .nk files: for a node with `inputs N`, the item pushed first becomes input 0. Merge2's
@@ -29,6 +31,31 @@ def _text(text: str) -> str:
         .replace("{", "(")
         .replace("}", ")")
     )
+
+
+def _shuffle2(layer: str, name: str, label: str, x: int, y: int, *, alpha: bool = True) -> str:
+    """Shuffle2 (Nuke 12.1+) copying `layer` into rgba; with alpha=False, alpha is set to white."""
+    rgb = " ".join(f"{layer}.{c} 0 {i} rgba.{c} 0 {i}" for i, c in enumerate(("red", "green", "blue")))
+    a = f"{layer}.alpha 0 3 rgba.alpha 0 3" if alpha else "white -1 -1 rgba.alpha 0 3"
+    channels = f"{layer}.red {layer}.green {layer}.blue" + (f" {layer}.alpha" if alpha else "")
+    return f"""add_layer {{{layer} {channels}}}
+Shuffle2 {{
+ fromInput1 {{
+  {{0}}
+  B
+ }}
+ in1 {layer}
+ fromInput2 {{
+  {{0}}
+  B
+ }}
+ mappings "4 {rgb} {a}"
+ name {name}
+ label "{label}"
+ xpos {x}
+ ypos {y}
+}}
+"""
 
 
 def cleanup_script(
@@ -76,28 +103,20 @@ Read {{
  ypos -400
 }}
 set N_read [stack 0]
-Shuffle {{
- in {PLATE_LAYER}
- alpha white
- name Plate
- label "{PLATE_LAYER}"
- xpos 0
- ypos -300
-}}
 """
+        + _shuffle2(PLATE_LAYER, "Plate", PLATE_LAYER, 0, -300, alpha=False)
     ]
     y = -300
     for i, obj in enumerate(objects):
         y += 100
         x = 200 + 150 * (i % 3)
         parts.append(
-            f"""push $N_read
-Shuffle {{
- in {obj.name}
- name Element_{obj.name}
- label "{_text(obj.prompt)}"
+            "push $N_read\n"
+            + _shuffle2(obj.name, f"Element_{obj.name}", _text(obj.prompt), x, y - 75)
+            + f"""Premult {{
+ name Premult_{obj.name}
  xpos {x}
- ypos {y - 50}
+ ypos {y - 40}
 }}
 Merge2 {{
  inputs 2

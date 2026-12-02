@@ -5,8 +5,10 @@
 2. `crop_object`: per object, join SAM's mask videos into one matte per frame, find a padded box
    around it for the whole shot, and write that box of the plate as an MP4 for the video edit model.
 3. `make_element`: per object, bring the edited video back to scene-linear, keep it only inside the
-   parts of the object's matte that the edit changed (grown and softened), match its colour to the
-   plate around the matte, and write it as a premultiplied RGBA element sequence.
+   parts of the object's matte that the edit changed, extended to what the edit also changed right
+   next to the object (reflections, clips, rope ends the mask missed), grown and softened; match its
+   colour locally to the plate around the matte, and write it as an unpremultiplied RGBA element
+   sequence (RGB = the whole clean patch, A = the matte).
 4. `merge`: write the multilayer cleanup EXR (comp, PLATE, one RGBA layer per element, whose alpha is
    its matte) and a Nuke script. Objects with no element (failed or skipped) are left out and reported.
 """
@@ -469,6 +471,28 @@ def _ring_gain(plate: np.ndarray, edit: np.ndarray, ring: np.ndarray) -> np.ndar
     return np.clip(gain, 0.5, 2.0).astype(np.float32)
 
 
+def _local_gain(plate: np.ndarray, edit: np.ndarray, trust: np.ndarray, radius: int) -> np.ndarray:
+    """Per-pixel, per-channel gain that makes the edit's local average match the plate's, (H, W, 3).
+
+    Averages are taken only where `trust` is set (outside the matte, where the plate is the truth) and
+    spread inward over about `radius` pixels, so a model that shifts colour differently across the
+    crop is corrected where it is pasted. Deep inside a big matte, where no plate is near, it falls
+    back to the median gain over the trusted pixels.
+    """
+    t = (np.asarray(trust) >= 0.5).astype(np.float32)
+    fallback = _ring_gain(plate, edit, t)
+    wsum = masks.blur(t, radius)
+    weight = np.clip(wsum / 0.25, 0.0, 1.0)[..., None]
+    out = np.empty(plate.shape, np.float32)
+    for c in range(3):
+        num = masks.blur(plate[..., c] * t, radius)
+        den = masks.blur(edit[..., c] * t, radius)
+        ok = (np.abs(den) > 1e-4) & (wsum > 1e-3)
+        local = np.where(ok, num / np.where(ok, den, 1.0), fallback[c])
+        out[..., c] = np.clip(local, 0.5, 2.0)
+    return weight * out + (1.0 - weight) * fallback[None, None, :]
+
+
 def changed_parts(  # noqa: PLR0913
     mask: np.ndarray,
     box: masks.Box,
@@ -477,43 +501,152 @@ def changed_parts(  # noqa: PLR0913
     edit_display: np.ndarray,
     plate_display: np.ndarray,
     min_change: float,
-) -> tuple[np.ndarray, int]:
+) -> tuple[np.ndarray, int, np.ndarray]:
     """The parts of a (proxy) mask that the edit actually changed, at full res over `box`.
 
     The text-prompted mask often holds more than the object asked for (G-DINO finds both buoys for
     "left buoy"). The edit model only removes the one in its prompt, so each separate blob is kept
     only if the edit differs from the plate there by at least `min_change` (display 0-1, mean of
-    RGB). A single blob is always kept; if no blob changed enough, the one that changed most is.
-    Returns (mask, number of blobs left out).
+    RGB) and by at least half as much as the most-changed blob. A single blob is always kept, and so
+    is the most-changed one.
+    Returns (mask, number of blobs left out, the blobs left out as one mask).
     """
     parts = [sample_mask(p, box, scale_x, scale_y) >= 0.5 for p in masks.components(mask)]
     parts = [p for p in parts if p.any()]
+    none = np.zeros((box.height, box.width), bool)
     if not parts:
-        return np.zeros((box.height, box.width), bool), 0
+        return none, 0, none
     if len(parts) == 1 or min_change <= 0:
-        return np.logical_or.reduce(parts), 0
+        return np.logical_or.reduce(parts), 0, none
     diff = np.abs(np.asarray(edit_display, np.float32) - np.asarray(plate_display, np.float32)).mean(axis=-1)
     scores = [float(diff[p].mean()) for p in parts]
-    keep = [p for p, s in zip(parts, scores, strict=True) if s >= min_change] or [parts[int(np.argmax(scores))]]
-    return np.logical_or.reduce(keep), len(parts) - len(keep)
+    # Video re-encoding changes everything a little, so a part must also change at least half as much
+    # as the most-changed part: the removed object stands far above the rest.
+    bar = max(min_change, 0.5 * max(scores))
+    keep = [p for p, s in zip(parts, scores, strict=True) if s >= bar]
+    drop = [p for p, s in zip(parts, scores, strict=True) if s < bar]
+    others = np.logical_or.reduce(drop) if drop else none
+    return np.logical_or.reduce(keep), len(drop), others
 
 
-def make_element(  # noqa: PLR0913
+_LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
+
+
+def change_maps(edit_display: np.ndarray, plate_display: np.ndarray, blur: int = 4) -> tuple[np.ndarray, np.ndarray]:
+    """(colour change, brightness change) between the edit and the plate, display 0-1, lightly blurred.
+
+    Colour change is the distance between the two images' chroma (RGB minus luma) after taking out
+    the edit's overall colour shift (its median), so a model that tints the whole clip doesn't light
+    up everywhere. Video models regenerate busy texture such as water, which changes brightness all
+    over but barely changes colour; what the object leaves behind (a red reflection, a blue clip)
+    changes colour. Brightness change is kept for thin bright things like ropes.
+    """
+    e = np.asarray(edit_display, np.float32)
+    p = np.asarray(plate_display, np.float32)
+    ye, yp = e @ _LUMA, p @ _LUMA
+    dc = (e - ye[..., None]) - (p - yp[..., None])
+    dc -= np.median(dc.reshape(-1, 3), axis=0)
+    colour = masks.feather(np.linalg.norm(dc, axis=-1), blur)
+    luma = masks.feather(np.abs(ye - yp), max(1, blur // 2))
+    return colour, luma
+
+
+def change_extension(  # noqa: PLR0913
+    mask: np.ndarray,
+    others: np.ndarray,
+    edit_display: np.ndarray,
+    plate_display: np.ndarray,
+    *,
+    reach: int,
+    threshold: float = 0.035,
+    luma_threshold: float = 0.15,
+) -> tuple[np.ndarray, np.ndarray]:
+    """What the edit changed next to the object that the mask missed. Returns (extension, zone).
+
+    1. Change region: colour change above `threshold`, cleaned with open/close, grown from seeds
+       that change at least twice as much (hysteresis).
+    2. Only change connected to the object counts: components touching the zone within `reach`
+       pixels of the mask (and nearer to it than to `others`, the other objects in the mask), and
+       only the part of them inside that zone, so busy regenerated texture can't run off across the
+       crop.
+    3. Bright thin changes (ropes) above `luma_threshold` are added where they touch the result.
+    """
+    m = np.asarray(mask) >= 0.5
+    if reach <= 0 or not m.any():
+        none = np.zeros(m.shape, bool)
+        return none, none
+    zone = masks.nearer_zone(m, others, reach)
+    colour, luma = change_maps(edit_display, plate_display)
+    region = masks.open_close(colour > threshold, 2, 4) & zone
+    seeds = region & ((colour > 2 * threshold) | masks.dilate_round(m, 2))
+    kept = masks.reconstruct(region, seeds)
+    if luma_threshold > 0:
+        bright = (luma > luma_threshold) & zone
+        kept |= masks.reconstruct(bright, masks.dilate_round(kept | m, 6))
+    return kept & ~m, zone
+
+
+def _edge_fade(shape: tuple[int, int], box: masks.Box, frame: tuple[int, int], width: int) -> np.ndarray:
+    """1 inside the crop, falling to 0 at crop sides that are inside the frame, so a matte never ends
+    in a hard line at the crop edge. Sides on the frame edge are left alone."""
+    h, w = shape
+    fw, fh = frame
+    width = max(1, width)
+
+    def _ramp(n: int, lo_open: bool, hi_open: bool) -> np.ndarray:
+        i = np.arange(n, dtype=np.float32)
+        r = np.ones(n, np.float32)
+        if lo_open:
+            r = np.minimum(r, i / width)
+        if hi_open:
+            r = np.minimum(r, (n - 1 - i) / width)
+        return np.clip(r, 0.0, 1.0)
+
+    ry = _ramp(h, box.y0 > 0, box.y1 < fh)
+    rx = _ramp(w, box.x0 > 0, box.x1 < fw)
+    return ry[:, None] * rx[None, :]
+
+
+def soft_matte(mask: np.ndarray, grow: int, softness: int) -> np.ndarray:
+    """Matte that is solid over the object grown by `grow` and fades to 0 over about 2 x `softness` outside it.
+
+    The edge is blurred around a line `softness` further out, so the fade starts at the grown edge
+    (value ~1 there) instead of cutting from 1 to 0.5 at it. Growing is round, so a round object
+    gets a round matte (a square kernel made a rounded rectangle, which read as a flat patch).
+    """
+    hard = masks.dilate_round(mask, grow).astype(np.float32)
+    if softness <= 0:
+        return hard
+    return np.maximum(masks.feather(masks.dilate_round(mask, grow + softness), softness), hard)
+
+
+def auto_reach(box: masks.Box) -> int:
+    """Default `reach`: 15% of the crop's diagonal."""
+    return int(round(0.15 * float(np.hypot(box.width, box.height))))
+
+
+def make_element(  # noqa: PLR0913, PLR0915
     job: Job,
     name: str,
     edited_video: str,
     ffmpeg: str,
     ffprobe: str,
     *,
-    grow: int = 6,
-    softness: int = 8,
+    grow: int = 16,
+    softness: int = 40,
     colour_match: bool = True,
     min_change: float = 0.04,
+    extend_to_changes: bool = True,
+    reach: int = 0,
+    change_threshold: float = 0.035,
 ) -> tuple[str, str]:
     """Write the object's cleanup element sequence. Returns (#### pattern, note).
 
-    The element's alpha is its matte: only the parts of the mask the edit changed (see changed_parts),
-    grown and softened.
+    The element's alpha is its matte: the parts of the mask the edit changed (see changed_parts),
+    plus, with `extend_to_changes`, what the edit also changed right next to the object that the
+    mask missed (reflections, clips, rope ends; see change_extension) within `reach` pixels (0 =
+    15% of the crop's diagonal), held for a frame either side so it doesn't flicker; then grown
+    and softened, and faded out before the crop's edge.
     """
     crop, stack = _load_crop(job, name)
     box = masks.Box(*crop.box)
@@ -522,48 +655,89 @@ def make_element(  # noqa: PLR0913
     if not edits:
         raise CleanupError(f"No frames could be read from the edited video for '{name}' ({edited_video}).")
     index = media.resample_indices(len(edits), len(job.frames))
-    note = ""
+    notes = []
     if len(edits) != len(job.frames):
-        note = f"edited video has {len(edits)} frames for {len(job.frames)} plate frames; matched by time"
+        notes.append(f"edited video has {len(edits)} frames for {len(job.frames)} plate frames; matched by time")
     fwd, inv = view_processors(job)
     w, h = job.data_size
     sx, sy = w / job.proxy_size[0], h / job.proxy_size[1]
+    n = len(job.frames)
+    reach = int(reach) if reach and reach > 0 else auto_reach(box)
+    # What the edit model saw: the crop clip, with the same video compression as its result.
+    sources: list[np.ndarray] = []
+    if extend_to_changes and Path(crop.video).is_file():
+        sources = list(media.read_frames(ffmpeg, crop.video, box.width, box.height))
+        if len(sources) != n:
+            sources = []
+
+    # Pass 1: the matte for every frame (needs neighbours for the temporal hold).
+    cores: list[np.ndarray] = []
+    extensions: list[np.ndarray] = []
+    zones: list[np.ndarray] = []
+    left_out = 0
+    for i, (_, path) in enumerate(job.frames):
+        _, plate = read_plate(path)
+        plate_display = djob.apply_rgb(fwd, masks.crop(plate, box).copy())
+        edit_display = edits[index[i]]
+        m, dropped, others = changed_parts(stack[i], box, sx, sy, edit_display, plate_display, min_change)
+        left_out += dropped > 0
+        cores.append(m)
+        if extend_to_changes:
+            ext, zone = change_extension(
+                m, others, edit_display, sources[i] if sources else plate_display,
+                reach=reach, threshold=change_threshold,
+            )  # fmt: skip
+        else:
+            ext = zone = np.zeros(m.shape, bool)
+        extensions.append(ext)
+        zones.append(zone)
+    added = []
+    hards = []
+    for i in range(n):
+        ext = extensions[i]
+        if extend_to_changes:
+            near = [extensions[j] for j in (i - 1, i + 1) if 0 <= j < n]
+            ext = (np.logical_or.reduce([ext, *near]) & zones[i]) & ~cores[i]
+            added.append(int(ext.sum()))
+        hards.append(cores[i] | ext)
+
+    # Pass 2: write the element.
+    fade = _edge_fade((box.height, box.width), box, (w, h), max(8, softness))
+    radius = max(48, 3 * (grow + softness))
     pattern = element_pattern(job, name)
     gains = []
-    left_out = 0
     for i, (number, path) in enumerate(job.frames):
         header, plate = read_plate(path)
         plate_box = masks.crop(plate, box)
-        plate_display = djob.apply_rgb(fwd, plate_box.copy())
-        m, dropped = changed_parts(stack[i], box, sx, sy, edits[index[i]], plate_display, min_change)
-        left_out += dropped > 0
-        hard = masks.dilate(m, grow)
-        matte = masks.feather(hard, softness) if softness else hard
-        matte = np.maximum(matte, hard * (matte > 0))  # keep the grown core solid
+        matte = soft_matte(hards[i], grow, softness) * fade
         edit = djob.apply_rgb(inv, edits[index[i]].copy())
         if colour_match:
-            ring = masks.dilate(hard, max(8, softness * 2)) - masks.dilate(hard, softness)
-            g = _ring_gain(plate_box, edit, ring)
-            gains.append(g)
+            g = _local_gain(plate_box, edit, matte < 0.01, radius)
+            inside = matte > 0.5
+            gains.append(g[inside].mean(axis=0) if inside.any() else np.ones(3, np.float32))
             edit = edit * g
         rgba = np.zeros((h, w, 4), np.float32)
         rgba[box.slices()] = masks.element_rgba(edit, matte)
         hdr = {k: v for k, v in header.items() if k in ("dataWindow", "displayWindow", "framesPerSecond", "timeCode")}
         hdr |= {"type": OpenEXR.scanlineimage, "compression": combine.COMPRESSION[job.compression]}
         hdr["prepbuddy/cleanupElement"] = name
+        hdr[combine.PREMULT_ATTR] = "0"
         dtype = np.float16 if job.pixel_type == "HALF" else np.float32
         out = Path(frame_path(pattern, number))
         out.parent.mkdir(parents=True, exist_ok=True)
         OpenEXR.File(hdr, {"RGBA": rgba.astype(dtype)}).write(str(out))
     if left_out:
-        note = "; ".join(
-            filter(None, [note, f"left out mask parts the edit didn't change on {left_out} frame(s) (other objects)"])
+        notes.append(f"left out mask parts the edit didn't change on {left_out} frame(s) (other objects)")
+    if added:
+        core = float(np.mean([c.sum() for c in cores])) or 1.0
+        notes.append(
+            f"matte extended to nearby changes on {sum(a > 0 for a in added)} frame(s), "
+            f"+{100 * np.mean(added) / core:.0f}% of the mask on average (reach {reach} px)"
         )
     if gains:
         g = np.mean(gains, axis=0)
-        note = "; ".join(
-            filter(None, [note, f"colour matched to the plate (mean gain {g[0]:.2f} {g[1]:.2f} {g[2]:.2f})"])
-        )
+        notes.append(f"colour matched to the plate locally (mean gain {g[0]:.2f} {g[1]:.2f} {g[2]:.2f})")
+    note = "; ".join(notes)
     (job.object_dir(name) / "element.json").write_text(
         json.dumps({"pattern": pattern, "edited_video": str(edited_video), "frames": n_edit, "note": note})
     )
@@ -604,8 +778,13 @@ def merge(job: Job, *, drop: list[str] | None = None) -> MergeResult:
         header, plate = read_plate(path)
         elements: dict[str, np.ndarray] = {}
         for n in used:
-            e = OpenEXR.File(frame_path(element_pattern(job, n), number), separate_channels=True).channels()
-            elements[n] = np.stack([np.asarray(e[c].pixels, np.float32) for c in ("R", "G", "B", "A")], axis=-1)
+            e = OpenEXR.File(frame_path(element_pattern(job, n), number), separate_channels=True)
+            ch = e.channels()
+            rgba = np.stack([np.asarray(ch[c].pixels, np.float32) for c in ("R", "G", "B", "A")], axis=-1)
+            if str(e.header().get(combine.PREMULT_ATTR, "1")) != "0":  # element from an older run
+                a = rgba[..., 3:4]
+                rgba[..., :3] = np.where(a > 1e-6, rgba[..., :3] / np.maximum(a, 1e-6), 0.0)
+            elements[n] = rgba
         hdr = dict(header)
         hdr["prepbuddy/cleanupObjects"] = "; ".join(o.describe() for o in job.cleanup_objects() if o.name in used)
         hdr["prepbuddy/source"] = str(path)

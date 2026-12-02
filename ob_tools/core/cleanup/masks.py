@@ -52,16 +52,109 @@ def dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     return (_box_sum(binary, radius) > 0.5).astype(np.float32)
 
 
-def feather(mask: np.ndarray, radius: int) -> np.ndarray:
-    """Soften a mask's edge over about `radius` pixels (three box blurs, close to a Gaussian)."""
-    out = np.asarray(mask, dtype=np.float32)
+def blur(image: np.ndarray, radius: int) -> np.ndarray:
+    """Blur a 2D float array over about `radius` pixels (three box blurs, close to a Gaussian). Not clipped."""
+    out = np.asarray(image, dtype=np.float32)
     if radius <= 0:
         return out.copy()
     r = max(1, radius // 3)
     area = float((2 * r + 1) ** 2)
     for _ in range(3):
         out = (_box_sum(out, r) / area).astype(np.float32)
-    return np.clip(out, 0.0, 1.0)
+    return out
+
+
+def feather(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Soften a mask's edge over about `radius` pixels (three box blurs, close to a Gaussian)."""
+    return np.clip(blur(mask, radius), 0.0, 1.0)
+
+
+def erode(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Shrink a mask by `radius` pixels (square kernel). Soft masks are thresholded at 0.5 first."""
+    binary = (np.asarray(mask) >= 0.5).astype(np.float32)
+    if radius <= 0:
+        return binary
+    return 1.0 - dilate(1.0 - binary, radius)
+
+
+def open_close(mask: np.ndarray, open_radius: int, close_radius: int) -> np.ndarray:
+    """Morphological open (drops specks and threads thinner than 2 x open_radius) then close (fills
+    holes and gaps up to 2 x close_radius). Bool result."""
+    m = np.asarray(mask) >= 0.5
+    if open_radius > 0:
+        m = dilate(erode(m, open_radius), open_radius) >= 0.5
+    if close_radius > 0:
+        m = erode(dilate(m, close_radius), close_radius) >= 0.5
+    return m
+
+
+def _step(m: np.ndarray, diagonal: bool) -> np.ndarray:
+    """Grow a bool mask by one pixel: 4-neighbours, plus the diagonals if `diagonal`."""
+    p = np.pad(m, 1)
+    g = m | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:]
+    if diagonal:
+        g |= p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+    return g
+
+
+def dilate_round(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Grow a mask by `radius` pixels with a round (octagonal) kernel, so a blob stays blob-shaped.
+
+    `dilate` uses a square kernel, which turns a round object grown by tens of pixels into a rounded
+    rectangle. This alternates 8- and 4-neighbour steps, the usual cheap octagon. Bool result.
+    Works only around the mask, so it is quick for a small object in a big crop.
+    """
+    m = np.asarray(mask) >= 0.5
+    if radius <= 0 or not m.any():
+        return m.copy()
+    ys, xs = np.nonzero(m)
+    h, w = m.shape
+    y0, y1 = max(0, ys.min() - radius), min(h, ys.max() + radius + 1)
+    x0, x1 = max(0, xs.min() - radius), min(w, xs.max() + radius + 1)
+    out = m[y0:y1, x0:x1].copy()
+    for step in range(radius):
+        out = _step(out, step % 2 == 0)
+    full = np.zeros_like(m)
+    full[y0:y1, x0:x1] = out
+    return full
+
+
+def reconstruct(region: np.ndarray, seed: np.ndarray, *, step: int = 2, max_steps: int = 4000) -> np.ndarray:
+    """The parts of `region` connected to `seed` (geodesic reconstruction).
+
+    Grows the seed inside the region `step` pixels at a time until it stops changing, so gaps in the
+    region narrower than about `step` pixels are bridged. Bool result.
+    """
+    region = np.asarray(region) >= 0.5
+    kept = region & (np.asarray(seed) >= 0.5)
+    if not kept.any():
+        return kept
+    for _ in range(max_steps):
+        grown = (dilate(kept, step) >= 0.5) & region
+        if np.array_equal(grown, kept):
+            break
+        kept = grown
+    return kept
+
+
+def nearer_zone(this: np.ndarray, others: np.ndarray, radius: int) -> np.ndarray:
+    """Pixels within `radius` of `this` that are strictly nearer to `this` than to `others`.
+
+    Both grow one (octagonal) step at a time and a pixel belongs to whichever reaches it first, so a
+    neighbouring object's surroundings are never claimed. Bool result.
+    """
+    mine = np.asarray(this) >= 0.5
+    theirs = (np.asarray(others) >= 0.5) & ~mine
+    if not theirs.any():
+        return dilate_round(mine, radius)
+    for step in range(max(0, radius)):
+        taken = mine | theirs
+        diagonal = step % 2 == 0
+        new_mine = _step(mine, diagonal) & ~taken
+        new_theirs = _step(theirs, diagonal) & ~taken
+        mine = mine | (new_mine & ~new_theirs)
+        theirs = theirs | new_theirs
+    return mine
 
 
 def components(mask: np.ndarray) -> list[np.ndarray]:
@@ -152,10 +245,13 @@ def hero_frame(masks: list[np.ndarray] | np.ndarray, threshold: float = 0.5) -> 
     return int(np.argmax(areas)) if areas.any() else len(stack) // 2
 
 
-def element_rgba(patch_rgb: np.ndarray, matte: np.ndarray) -> np.ndarray:
-    """Premultiplied RGBA cleanup element: the clean patch where the matte is, transparent elsewhere."""
+def element_rgba(patch_rgb: np.ndarray, matte: np.ndarray, *, premultiply: bool = False) -> np.ndarray:
+    """RGBA cleanup element: alpha is the matte; RGB is the whole clean patch (unpremultiplied, the
+    default, so an artist can re-matte it) or the patch times the matte (premultiply=True)."""
     matte = np.clip(np.asarray(matte, dtype=np.float32), 0.0, 1.0)
     rgba = np.empty((*matte.shape, 4), dtype=np.float32)
-    rgba[..., :3] = np.asarray(patch_rgb, dtype=np.float32)[..., :3] * matte[..., None]
+    rgba[..., :3] = np.asarray(patch_rgb, dtype=np.float32)[..., :3]
+    if premultiply:
+        rgba[..., :3] *= matte[..., None]
     rgba[..., 3] = matte
     return rgba

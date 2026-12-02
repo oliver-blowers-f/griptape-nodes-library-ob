@@ -3,7 +3,8 @@
 Layout of each frame:
     R G B A                  the comp: every element merged over the plate (A = 1)
     PLATE.R/G/B              the plate the cleanup was made on
-    <name>.R/G/B/A           each cleanup element, premultiplied; its alpha is the object's matte
+    <name>.R/G/B/A           each cleanup element: RGB is the whole clean patch, unpremultiplied
+                             (so it can be re-matted in Nuke); A is the object's matte
 
 `mattes` can still add MATTES.<name> channels for callers that want them; the cleanup job doesn't.
 
@@ -24,6 +25,9 @@ from ob_tools.core.cleanup.objects import RESERVED
 PLATE_LAYER = "PLATE"
 MATTES_LAYER = "MATTES"
 ELEMENTS_ATTR = "prepbuddy/cleanupElements"  # comma-separated element names, in merge order
+PREMULT_ATTR = (
+    "prepbuddy/elementsPremultiplied"  # "0" for unpremultiplied elements; missing = premultiplied (old files)
+)
 
 COMPRESSION = {
     "ZIP": OpenEXR.ZIP_COMPRESSION,
@@ -40,12 +44,17 @@ class CombineError(ValueError):
     """Layers that can't be combined: wrong shapes, bad names, missing layers."""
 
 
-def merge_over(plate_rgb: np.ndarray, elements: Iterable[np.ndarray]) -> np.ndarray:
-    """Premultiplied 'over' of each RGBA element onto the plate, in order (later elements on top)."""
+def merge_over(plate_rgb: np.ndarray, elements: Iterable[np.ndarray], *, premultiplied: bool = False) -> np.ndarray:
+    """'Over' of each RGBA element onto the plate, in order (later elements on top).
+
+    Elements are unpremultiplied unless `premultiplied` (older cleanup files).
+    """
     comp = np.array(plate_rgb[..., :3], dtype=np.float32, copy=True)
     for rgba in elements:
         rgba = np.asarray(rgba, dtype=np.float32)
-        comp = rgba[..., :3] + comp * (1.0 - rgba[..., 3:4])
+        a = rgba[..., 3:4]
+        fg = rgba[..., :3] if premultiplied else rgba[..., :3] * a
+        comp = fg + comp * (1.0 - a)
     return comp
 
 
@@ -109,6 +118,7 @@ def write_frame(
     out_header["type"] = OpenEXR.scanlineimage
     out_header["compression"] = COMPRESSION[compression]
     out_header[ELEMENTS_ATTR] = ",".join(elements)
+    out_header[PREMULT_ATTR] = "0"
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     OpenEXR.File(out_header, channels).write(str(path))
@@ -147,7 +157,7 @@ def rebuild_frame(src: Path, dst: Path, *, drop: Iterable[str] = (), keep_droppe
     used = [n for n in names if n not in drop]
     plate = np.stack([pixels[f"{PLATE_LAYER}.{c}"].astype(np.float32) for c in "RGB"], axis=-1)
     elements = [np.stack([pixels[f"{n}.{c}"].astype(np.float32) for c in "RGBA"], axis=-1) for n in used]
-    comp = merge_over(plate, elements)
+    comp = merge_over(plate, elements, premultiplied=str(header.get(PREMULT_ATTR, "1")) != "0")
     dtype = pixels["R"].dtype
     for i, c in enumerate("RGB"):
         pixels[c] = comp[..., i].astype(dtype)
