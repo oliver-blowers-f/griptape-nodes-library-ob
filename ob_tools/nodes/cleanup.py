@@ -22,11 +22,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from griptape.artifacts.image_url_artifact import ImageUrlArtifact
 from griptape.artifacts.video_url_artifact import VideoUrlArtifact
 from griptape_nodes.exe_types.core_types import Parameter, ParameterGroup, ParameterMode
 from griptape_nodes.exe_types.node_types import SuccessFailureNode
 from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
 from griptape_nodes.exe_types.param_types.parameter_float import ParameterFloat
+from griptape_nodes.exe_types.param_types.parameter_image import ParameterImage
 from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
 from griptape_nodes.exe_types.param_types.parameter_video import ParameterVideo
@@ -36,6 +38,7 @@ from griptape_nodes.traits.options import Options
 from griptape_nodes.utils.async_utils import to_thread
 
 from ob_tools.core import colour
+from ob_tools.core.cleanup import brief
 from ob_tools.core.cleanup import job as cj
 from ob_tools.core.cleanup.objects import detector_prompt
 from ob_tools.core.paths import coerce_path
@@ -125,6 +128,156 @@ class _CleanupNode(SuccessFailureNode):
     def _str(self, name: str) -> str:
         value = self.get_parameter_value(name)
         return "" if value is None else str(value).strip()
+
+
+# ----------------------------------------------------------------------------------- Brief
+
+
+class CleanupBrief(_CleanupNode):
+    """Get client notes ready for a vision agent: a reference image of the plate and the agent's prompt.
+
+    Wire it Start Flow -> Cleanup Brief -> Describe Image (Claude; image + prompt) -> Cleanup Brief
+    Check -> Cleanup Prep. The agent turns "please remove the buoys" into the 'name: prompt' lines
+    the detector and the video edit model work with.
+    """
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self.add_parameter(
+            ParameterString(
+                name="plate",
+                default_value="",
+                tooltip="The plate to clean: an EXR #### sequence (the same one Cleanup Prep gets).",
+                allowed_modes=_IN,
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="notes",
+                default_value="",
+                multiline=True,
+                tooltip="The client's notes, as written, e.g. 'Please remove the buoys and their ropes'.",
+                placeholder_text="Please remove the buoys and the ropes.",
+                allowed_modes=_IN,
+            )
+        )
+        self.add_parameter(ParameterString(name="shot", default_value="", tooltip="Shot name.", allowed_modes=_IN))
+        self.add_parameter(
+            ParameterString(
+                name="output_file",
+                default_value="",
+                tooltip="The cleanup EXR path given to Cleanup Prep; the reference image goes in its work folder.",
+                allowed_modes=_IN,
+            )
+        )
+        with ParameterGroup(name="Settings", ui_options={"collapsed": True}) as settings:
+            ParameterString(name="input_colorspace", default_value=cj.djob.AUTO, allowed_modes=_IN)
+            ParameterInt(name="start_frame", default_value=0, min_val=0, allowed_modes=_IN)
+            ParameterInt(name="max_frames", default_value=0, min_val=0, allowed_modes=_IN)
+            ParameterString(
+                name="instructions",
+                default_value=brief.INSTRUCTIONS,
+                multiline=True,
+                tooltip="The agent's prompt. {notes}, {shot} and {frames} are filled in.",
+                allowed_modes=_IN,
+            )
+        self.add_node_element(settings)
+        self.add_parameter(
+            ParameterImage(
+                name="reference_image",
+                tooltip="First, middle and last frame of the plate, for the agent to look at.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="prompt", default_value="", multiline=True, tooltip="The agent's prompt.", allowed_modes=_OUT
+            )
+        )
+        self._add_status("brief")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        plate = coerce_path(self.get_parameter_value("plate"))
+        notes = self._str("notes")
+        try:
+            if not plate:
+                raise brief.BriefError("No plate. Enter an EXR #### sequence path or connect one.")
+            if not notes:
+                raise brief.BriefError("No client notes. Put what to remove in the task's description in Flow.")
+            _, work = cj.output_and_work_dir(
+                plate, coerce_path(self.get_parameter_value("output_file")), self._str("shot")
+            )
+            sheet, frames = await to_thread(
+                brief.reference_sheet,
+                plate,
+                work / "brief.jpg",
+                input_colorspace=self._str("input_colorspace") or cj.djob.AUTO,
+                start_frame=int(self.get_parameter_value("start_frame") or 0),
+                max_frames=int(self.get_parameter_value("max_frames") or 0),
+            )
+            template = self._str("instructions") or brief.INSTRUCTIONS
+            prompt = template.replace("{notes}", notes).replace("{shot}", self._str("shot") or "this shot")
+            prompt = prompt.replace("{frames}", ", ".join(str(f) for f in frames))
+        except (brief.BriefError, cj.CleanupError, ValueError, OSError) as e:
+            self._fail(str(e))
+            return
+        except Exception as e:
+            logger.exception("Cleanup Brief failed")
+            self._fail(f"Cleanup Brief failed: {e}")
+            return
+        self._out("reference_image", ImageUrlArtifact(value=str(sheet), name=sheet.name))
+        self._out("prompt", prompt)
+        self._ok(f"Reference image of frames {', '.join(map(str, frames))}: {sheet}\nNotes: {notes}")
+
+
+class CleanupBriefCheck(_CleanupNode):
+    """Read the agent's reply: keep its 'name: prompt' lines for Cleanup Prep, list what it skipped."""
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self.add_parameter(
+            ParameterString(
+                name="reply",
+                default_value="",
+                multiline=True,
+                tooltip="The agent's reply (Describe Image output).",
+                allowed_modes=_IN,
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="task_description",
+                default_value="",
+                multiline=True,
+                tooltip="The objects to remove, one 'name: prompt' per line. Connect to Cleanup Prep.",
+                allowed_modes=_OUT,
+            )
+        )
+        self.add_parameter(
+            ParameterString(
+                name="skipped",
+                default_value="",
+                multiline=True,
+                tooltip="Notes the agent didn't turn into a removal, and why.",
+                allowed_modes=_OUT,
+            )
+        )
+        self._add_status("check")
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        reply = self.get_parameter_value("reply")
+        try:
+            description, skipped = brief.read_reply(str(reply or ""))
+            cj.parse_objects(description)  # the same check Cleanup Prep makes
+        except (brief.BriefError, ValueError) as e:
+            self._fail(str(e))
+            return
+        self._out("task_description", description)
+        self._out("skipped", "\n".join(skipped))
+        lines = "\n".join(f"  {d}" for d in description.splitlines())
+        self._ok(f"Objects:\n{lines}" + (f"\nSkipped: {'; '.join(skipped)}" if skipped else ""))
 
 
 # ------------------------------------------------------------------------------------ Prep

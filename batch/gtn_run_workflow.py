@@ -189,6 +189,32 @@ def _decode(value: Any) -> Any:
     return value
 
 
+class _ErrorLog(logging.Handler):
+    """The node errors logged during the run, for failures whose End Flow carries no details."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = record.getMessage().strip()
+        except Exception:  # noqa: BLE001 - never let logging break the run
+            return
+        if msg and msg not in self.messages:
+            self.messages.append(msg)
+
+
+def _details(details: Any, errors: _ErrorLog, keep: int = 3) -> str:
+    """End Flow's result_details, or the run's first node errors when it has none."""
+    text = str(details or "").strip()
+    if text and "No details supplied" not in text:
+        return text
+    if errors.messages:
+        return " | ".join(m[:600] for m in errors.messages[:keep])
+    return text or "failed"
+
+
 async def _run(job: dict[str, Any]) -> dict[str, Any]:
     from griptape_nodes.bootstrap.workflow_executors.local_workflow_executor import LocalWorkflowExecutor
     from griptape_nodes.exe_types.node_types import EndNode
@@ -249,13 +275,15 @@ def main(argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if use_system_certificates():
         logging.getLogger("gtn_batch").info("TLS: using the macOS system certificate store (truststore)")
+    errors = _ErrorLog()
+    logging.getLogger().addHandler(errors)
     started = time.time()
     record: dict[str, Any] = {"ok": False, "workflow": job.get("workflow"), "started": started}
     try:
         output = asyncio.run(_run(job))
         record["output"] = to_jsonable(output)
         failed = [
-            f"{node}: {values.get('result_details') or 'failed'}"
+            f"{node}: {_details(values.get('result_details'), errors)}"
             for node, values in output.items()
             if isinstance(values, dict) and values.get("was_successful") is False
         ]

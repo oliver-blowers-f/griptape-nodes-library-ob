@@ -124,6 +124,28 @@
       }
     },
     {
+      "class_name": "CleanupBrief",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Get client notes ready for a vision agent: a reference image of the plate and the agent's prompt",
+        "display_name": "Cleanup Brief",
+        "icon": "message-square-text",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "CleanupBriefCheck",
+      "file_path": "ob_tools/nodes/cleanup.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Read the agent's reply into the object list for Cleanup Prep, and list what it skipped",
+        "display_name": "Cleanup Brief Check",
+        "icon": "list-checks",
+        "group": "cleanup"
+      }
+    },
+    {
       "class_name": "CleanupPrep",
       "file_path": "ob_tools/nodes/cleanup.py",
       "metadata": {

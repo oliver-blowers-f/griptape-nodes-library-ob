@@ -34,7 +34,7 @@ Every Griptape workflow is its own Flow task on the shot, and a task's status is
 | Task statuses | `csq` Run In Griptape, `csr` Running In Griptape, `csf` Griptape Failed, plus `rev` Pending Review and `apr` Approved |
 | Shot fields | **CS Plate Path** `sg_cs_plate_path` (`/path/plate.######.exr`), **CS Colourspace** `sg_cs_colourspace` (blank or `auto` reads the EXR) |
 | Shot frame range | **Head In / Tail Out** (`sg_head_in`, `sg_tail_out`); blank = whole plate |
-| Task fields | **Description** `sg_description` (Cleanup: what to remove, e.g. `boom: boom mic top left; sign`), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional) |
+| Task fields | **Description** `sg_description` (Cleanup: the client notes as written, e.g. `Please remove the buoys and their ropes`; see Cleanup notes below), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional) |
 | Pipeline steps | Denoise, Lens, Key, Roto, Cleanup |
 | Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup |
 | Script | `csstudio_batch` (API key on the Mac in `~/.config/csstudio/flow_key`, never in the repo) |
@@ -102,6 +102,23 @@ Failed jobs are counted too: the generations were still paid for. Providers repo
 `cost_usd_per_credit` (0.01, Black Forest Labs' rate) turns them into USD. Check it against the
 Griptape Cloud bill. To price finished runs without touching Flow:
 `flow_bridge.py cost ~/CSStudio/flow_runs/<run> ...`
+
+## Cleanup notes (workflow v002)
+
+Paste the client's notes into the Cleanup task's **Description** as they are. Before anything is
+removed, a Claude vision agent (Griptape **Describe Image**, `claude-sonnet-5-5` through Griptape
+Cloud) looks at the first, middle and last frame and turns the notes into one `name: prompt` line
+per object, e.g. "Please remove the buoys" became `buoy_left`, `buoy_right`, `rope_left`,
+`rope_right` on PINE_0020. Each object gets its own EXR layer, as before.
+
+- The task's note lists the objects the agent made (**Objects (from the client notes)**) and any
+  note it did not act on, such as a grade request (**Not removed**).
+- If the notes name nothing it can see ("remove the red car" on a shot with no car), the task goes
+  to Griptape Failed before any paid edit, and the note says why.
+- Exact `name: prompt` lines still work; the agent keeps them. To skip the agent entirely, point
+  `cleanup` in `tasks.json` back at `cleanup-workflow-v001.py`.
+- The agent's own Claude usage is billed by Griptape Cloud but is not in **CS Cost** (only paid
+  generations, such as FLUX edits, are logged with a cost).
 
 ## Later: faster triggers
 

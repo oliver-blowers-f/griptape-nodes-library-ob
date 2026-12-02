@@ -1,0 +1,181 @@
+"""Turn client notes ("please remove the buoys") into the object list the cleanup workflow needs.
+
+The cleanup workflow v002 runs a vision agent (Griptape's Describe Image node, with Claude) before
+Cleanup Prep. This module makes what the agent is given and checks what it gives back:
+
+- `reference_sheet`: first, middle and last frame of the plate, display-referred, stacked into one
+  JPEG with frame numbers, so the agent can see what the notes are about.
+- `instructions`: the agent's prompt: the client notes and the rules that make prompts work with
+  the detector (Grounding DINO + SAM 2) and the video edit model (FLUX Video Edit).
+- `read_reply`: the object lines from the agent's reply ("name: prompt", one per line), and the
+  notes it couldn't turn into a removal (lines starting with '#').
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import numpy as np
+import OpenEXR
+import PyOpenColorIO as ocio
+from PIL import Image, ImageDraw, ImageFont
+
+from ob_tools.core import colour
+from ob_tools.core import denoise_job as djob
+
+SHEET_WIDTH = 1280
+
+INSTRUCTIONS = """\
+You are a VFX prep supervisor. A client has written notes about what to remove from a shot. Turn \
+them into the object list that our automatic cleanup tool runs on.
+
+The image shows frames {frames} of shot {shot} (first, middle and last frame, top to bottom).
+
+CLIENT NOTES:
+<<<
+{notes}
+>>>
+
+How the tool works: for each object, a text-prompted detector (Grounding DINO + SAM 2) finds it \
+in every frame from your prompt, and a video edit model is then told "Remove the <prompt> from the \
+video" inside a crop around it. So every prompt must work both as a detector query and as the \
+object in that sentence.
+
+Write one line per object, exactly:
+name: prompt
+
+Rules:
+- name: lower case snake_case, 1-3 words, unique, e.g. buoy_left, boom_mic, sign.
+- prompt: a short noun phrase (2-6 words) naming the visible thing, as it looks in these frames: \
+colour, material or shape, plus position when there are several alike (left/right, near/far, \
+top/bottom). Good: "left orange buoy", "black boom microphone", "white tracking marker". \
+No verbs, no "please", no full sentences.
+- Look at the frames. If the notes name a group ("the buoys", "the markers") and they are \
+separate, well-spaced objects, give each its own line (buoy_left, buoy_right) so each gets its own \
+layer. Many small identical things close together (a cluster of markers) can share one line.
+- One connected structure is one object, named as the whole thing: a camera or dolly track (rails, sleepers and blocks together) is "metal camera dolly track", a light stand is "black light stand", a fence is "wooden fence". Never split a structure into its parts: the edit model keeps whatever part is still in view and rebuilds the rest.
+- Describe the object itself, never its surroundings: "in the water", "on the ground", "in the \
+sky" make the detector find the water, ground or sky. Use what the object is attached to only \
+for thin things: "rope tied to the orange buoy", "wire from the boom pole".
+- Include things that belong to a removed object and would be left behind if not named, as their \
+own line: its rope, pole, stand, cable or shadow, if you can see them.
+- Only include things you can see in the frames, or that the notes clearly ask for.
+- If the notes already hold lines written as "name: prompt", keep those lines exactly as written.
+- Order: biggest or most important object first.
+- A note that isn't a removal (a grade, a retime, "make it look nicer"), or that names something \
+you can't find in the frames, gets its own line starting with "# skipped:" and the reason.
+
+Reply with only these lines: no introduction, no explanation, no code block.\
+"""
+
+_FENCE = re.compile(r"^\s*```")
+_OBJECT_LINE = re.compile(r"^\s*[-*•]?\s*([A-Za-z][A-Za-z0-9_ -]{0,40})\s*:\s*(\S.*)$")
+
+
+class BriefError(ValueError):
+    """The notes or the plate can't be briefed, or the agent's reply holds no objects."""
+
+
+def instructions(notes: str, shot: str, frames: list[int]) -> str:
+    notes = (notes or "").strip()
+    if not notes:
+        raise BriefError("No client notes. Put what to remove in the task's description in Flow.")
+    shown = ", ".join(str(f) for f in frames) if frames else "of the plate"
+    return INSTRUCTIONS.format(notes=notes, shot=shot or "this shot", frames=shown)
+
+
+def pick_frames(frames: list[tuple[int | None, Path]], count: int = 3) -> list[tuple[int | None, Path]]:
+    """First, middle and last (fewer if the plate is shorter)."""
+    if len(frames) <= count:
+        return list(frames)
+    idx = sorted({round(i * (len(frames) - 1) / (count - 1)) for i in range(count)})
+    return [frames[i] for i in idx]
+
+
+def _display(config: ocio.Config, src: str) -> ocio.CPUProcessor:
+    display = config.getDefaultDisplay()
+    view = config.getDefaultView(display)
+    return config.getProcessor(ocio.DisplayViewTransform(src=src, display=display, view=view)).getDefaultCPUProcessor()
+
+
+def reference_sheet(  # noqa: PLR0913
+    plate: str,
+    out_path: str | Path,
+    *,
+    input_colorspace: str = "auto",
+    start_frame: int = 0,
+    max_frames: int = 0,
+    width: int = SHEET_WIDTH,
+) -> tuple[Path, list[int]]:
+    """Write the first/middle/last frames as one labelled JPEG. Returns (path, frame numbers)."""
+    frames = djob.exr_frames(plate, start_frame, max_frames)
+    if not frames:
+        raise BriefError(f"No frames found for {plate}.")
+    picked = pick_frames(frames)
+    config = colour.load_config(colour.config_source())
+    header = OpenEXR.File(str(picked[0][1]), header_only=True).header()
+    plan = djob.plan_exr(config, header, input_colorspace, "auto", {})
+    proc = _display(config, plan.input_colorspace)
+    tiles = []
+    numbers = []
+    for i, (number, path) in enumerate(picked):
+        _, ch = djob.read_exr(Path(path))
+        names = djob.rgb_names(ch, Path(path))
+        rgb = np.ascontiguousarray(np.stack([ch[n] for n in names], axis=-1), dtype=np.float32)
+        rgb = np.nan_to_num(rgb, nan=0.0, posinf=0.0, neginf=0.0)
+        proc.applyRGB(rgb)
+        img = Image.fromarray((np.clip(rgb, 0, 1) * 255 + 0.5).astype(np.uint8), "RGB")
+        img = img.resize((width, max(2, round(img.height * width / img.width))), Image.Resampling.LANCZOS)
+        label = f"frame {number if number is not None else i}"
+        draw = ImageDraw.Draw(img)
+        size = max(14, img.height // 22)
+        try:
+            font = ImageFont.load_default(size=size)
+        except TypeError:  # Pillow < 10.1
+            font = ImageFont.load_default()
+        box = draw.textbbox((0, 0), label, font=font)
+        draw.rectangle((0, 0, box[2] + size, box[3] + size // 2), fill=(0, 0, 0))
+        draw.text((size // 2, size // 4), label, font=font, fill=(240, 240, 240))
+        tiles.append(img)
+        numbers.append(number if number is not None else i)
+    sheet = Image.new("RGB", (width, sum(t.height for t in tiles) + 6 * (len(tiles) - 1)), (20, 20, 20))
+    y = 0
+    for t in tiles:
+        sheet.paste(t, (0, y))
+        y += t.height + 6
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out, quality=90)
+    return out, numbers
+
+
+def read_reply(text: str) -> tuple[str, list[str]]:
+    """(object lines as a task description, skipped notes) from the agent's reply.
+
+    Keeps lines shaped `name: prompt`; drops code fences, headings and chatter; collects
+    `# skipped: ...` lines. Raises BriefError when no object is left.
+    """
+    objects: list[str] = []
+    skipped: list[str] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or _FENCE.match(line):
+            continue
+        if line.startswith("#"):
+            note = line.lstrip("#").strip()
+            note = re.sub(r"^skipped\s*:\s*", "", note, flags=re.IGNORECASE)
+            if note:
+                skipped.append(note)
+            continue
+        m = _OBJECT_LINE.match(line)
+        if not m:
+            continue
+        name = re.sub(r"[^a-z0-9]+", "_", m[1].strip().lower()).strip("_")
+        prompt = m[2].strip().strip("\"'").rstrip(".").strip()
+        if name and prompt:
+            objects.append(f"{name}: {prompt}")
+    if not objects:
+        why = f" It skipped: {'; '.join(skipped)}." if skipped else ""
+        raise BriefError(f"The agent found nothing to remove in the notes.{why} Reply was: {text.strip()[:300]!r}")
+    return "\n".join(objects), skipped

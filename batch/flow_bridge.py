@@ -607,7 +607,15 @@ def describe(r: dict[str, Any] | None, label: str) -> str:
     if r.get("output"):
         line += f"\noutput: {r['output']}"
     if r.get("files"):
-        line += f"\nfiles: {r['files']}"
+        pub = published_files(r["files"])
+        notes = {k: v for k, v in pub.items() if k.endswith(("_objects", "_skipped"))}
+        rest = "; ".join(f"{k}={v}" for k, v in pub.items() if k not in notes)
+        if rest:
+            line += f"\nfiles: {rest}"
+        for k, v in notes.items():
+            title = "Objects (from the client notes)" if k.endswith("_objects") else "Not removed (from the notes)"
+            items = [s.strip() for s in v.replace("|", "\n").splitlines() if s.strip()]
+            line += f"\n{title}:" + "".join(f"\n  {s}" for s in items)
     if r.get("message") and r["status"] != "ok":
         line += f"\n{r['message']}"
     if r.get("log"):

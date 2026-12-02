@@ -224,6 +224,15 @@ def default_output(plate: str, shot: str = "") -> str:
     return str(p.parent.parent / "cleanup" / f"{stem}_cleanup.####.exr")
 
 
+def output_and_work_dir(plate: str, output_pattern: str = "", shot: str = "") -> tuple[str, Path]:
+    """(cleanup EXR #### pattern, work folder beside it) for a plate and an optional output_file."""
+    output_pattern = (output_pattern or default_output(plate, shot)).strip()
+    if not _FRAME_TOKEN.search(Path(output_pattern).name):
+        raise CleanupError(f"output_file '{output_pattern}' needs a frame token such as ####.")
+    stem = _FRAME_TOKEN.split(Path(output_pattern).name)[0].rstrip("._") or "cleanup"
+    return output_pattern, Path(output_pattern).parent / f"_work_{stem}"
+
+
 def prepare(  # noqa: PLR0913
     *,
     plate: str,
@@ -246,12 +255,7 @@ def prepare(  # noqa: PLR0913
     frames = djob.exr_frames(plate, start_frame, max_frames)
     if frames[0][0] is None:
         raise CleanupError("The plate must be a numbered EXR sequence (e.g. plate.####.exr).")
-    output_pattern = (output_pattern or default_output(plate, shot)).strip()
-    if not _FRAME_TOKEN.search(Path(output_pattern).name):
-        raise CleanupError(f"output_file '{output_pattern}' needs a frame token such as ####.")
-    out_dir = Path(output_pattern).parent
-    stem = _FRAME_TOKEN.split(Path(output_pattern).name)[0].rstrip("._") or "cleanup"
-    work = out_dir / f"_work_{stem}"
+    output_pattern, work = output_and_work_dir(plate, output_pattern, shot)
 
     first_header = OpenEXR.File(str(frames[0][1]), header_only=True).header()
     config_source = config_source or colour.config_source()
@@ -282,7 +286,7 @@ def prepare(  # noqa: PLR0913
         proxy_size=(pw, ph),
         objects=[asdict(o) for o in objects],
         output_pattern=output_pattern,
-        nuke_script=str(out_dir / f"{stem}.nk"),
+        nuke_script=str(work.parent / f"{work.name.removeprefix('_work_')}.nk"),
         shot=shot,
         redistort_stmap=redistort_stmap,
         edit_prompt=edit_prompt or DEFAULT_EDIT_PROMPT,

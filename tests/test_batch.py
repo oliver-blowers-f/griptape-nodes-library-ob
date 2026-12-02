@@ -292,3 +292,21 @@ def test_published_values_that_are_not_files(config: rb.Config, tmp_path: Path) 
     # the main output is still required
     out["End Flow"]["output_path"] = ""
     assert rb.collect_published(task, out, 0)[0] == "failed"
+
+
+def test_failure_without_details_reports_the_node_error() -> None:
+    import logging
+
+    errors = harness._ErrorLog()
+    log = logging.getLogger("griptape_nodes.test_harness")
+    log.addHandler(errors)
+    try:
+        log.error("Cleanup Brief Check: The agent found nothing to remove in the notes.")
+        log.warning("not an error")
+    finally:
+        log.removeHandler(errors)
+    assert harness._details("[FAILED]\nNo details supplied by flow", errors) == (
+        "Cleanup Brief Check: The agent found nothing to remove in the notes."
+    )
+    assert harness._details("[FAILED]\nMerge failed: disk full", errors) == "[FAILED]\nMerge failed: disk full"
+    assert harness._details("", harness._ErrorLog()) == "failed"

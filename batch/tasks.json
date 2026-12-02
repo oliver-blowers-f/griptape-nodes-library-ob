@@ -130,8 +130,8 @@
         "denoise",
         "lens_distortion"
       ],
-      "workflow": "../workflows/cleanup-workflow-v001.py",
-      "_help": "Removes every object listed in task_description (one per line or ';', optional 'name: prompt'). Re-running the same shot keeps objects that already finished.",
+      "workflow": "../workflows/cleanup-workflow-v002.py",
+      "_help": "Client notes go in task_description (the Flow task's Description), e.g. 'Please remove the buoys and their ropes'. A Claude vision agent (Interpret Notes) looks at the first/middle/last frame and turns them into 'name: prompt' objects; each is removed on its own layer. Exact 'name: prompt' lines also work. Re-running the same shot keeps objects that already finished. v001 (prompts typed by hand, no agent): ../workflows/cleanup-workflow-v001.py.",
       "inputs": {
         "Start Flow": {
           "plate": "{plate}",
@@ -141,6 +141,18 @@
         }
       },
       "set": {
+        "Cleanup Brief": {
+          "input_colorspace": "{colourspace}",
+          "start_frame": {
+            "$frame_index": "{plate}",
+            "first": "{first_frame}"
+          },
+          "max_frames": {
+            "$frame_count": "{plate}",
+            "first": "{first_frame}",
+            "last": "{last_frame}"
+          }
+        },
         "Cleanup Prep": {
           "input_colorspace": "{colourspace}",
           "redistort_stmap": "{redistort_stmap}",
@@ -159,7 +171,9 @@
         "cleanup_exr": "End Flow.output_path",
         "cleanup_nuke_script": "End Flow.nuke_script",
         "cleanup_elements": "End Flow.elements",
-        "cleanup_missing": "End Flow.missing"
+        "cleanup_missing": "End Flow.missing",
+        "cleanup_objects": "End Flow.objects",
+        "cleanup_skipped": "End Flow.skipped"
       }
     }
   }

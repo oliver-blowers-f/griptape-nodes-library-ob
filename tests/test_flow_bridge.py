@@ -651,3 +651,14 @@ def test_cost_command_prints_without_flow(cfg: fb.FlowConfig, chain: list, tmp_p
     assert fb.cmd_cost(cfg, [run]) == 0
     out = capsys.readouterr().out
     assert "Cloud cost: $0.06" in out and "6 credits" in out and "result has no cost" in out
+
+
+def test_note_lists_the_agents_objects_and_skipped_notes() -> None:
+    r = {"status": "ok", "seconds": 90, "output": "/x/clean.####.exr", "log": "/x/log.txt",
+         "files": "cleanup_nuke_script=/x/clean.nk; cleanup_objects=buoy_left: left orange buoy\n"
+                  "buoy_right: right orange buoy; cleanup_skipped=make it warmer: a grade, not a removal"}
+    text = fb.describe(r, "Cleanup")
+    assert "files: cleanup_nuke_script=/x/clean.nk\n" in text
+    assert "Objects (from the client notes):\n  buoy_left: left orange buoy\n  buoy_right: right orange buoy" in text
+    assert "Not removed (from the notes):\n  make it warmer: a grade, not a removal" in text
+    assert fb.nuke_script_of(r["files"]) == "/x/clean.nk"
