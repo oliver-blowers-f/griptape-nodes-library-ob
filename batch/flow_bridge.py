@@ -40,6 +40,7 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import cloud_cost  # noqa: E402
 import run_batch as rb  # noqa: E402
 
 DEFAULT_CONFIG = HERE / "flow_config.json"
@@ -81,6 +82,10 @@ class FlowConfig:
     proxy_fps: float = 24.0
     proxy_python: str = ""  # Python with numpy/OpenEXR/PyOpenColorIO/Pillow; blank = the repo's .venv
     version_department: str = "CS Studio"  # Version.sg_department on bridge Versions (kept out of plate lookups)
+    report_cost: bool = True  # price the job's Griptape Cloud generations: note line, Task field, ledger
+    cost_field: str = "sg_cs_cost"  # Task field (Float or Currency) for the job's cloud cost in USD
+    cost_usd_per_credit: float = 0.01  # provider credits -> USD (Black Forest Labs: 1 credit = $0.01)
+    cost_ledger: str = "costs.csv"  # one row per job, in work_dir; blank = none
     work_dir: str = "~/CSStudio/flow_runs"
     tasks_file: str = "tasks.json"
     batch_args: list[str] = field(default_factory=list)
@@ -610,15 +615,74 @@ def describe(r: dict[str, Any] | None, label: str) -> str:
     return line
 
 
+def job_cost(cfg: FlowConfig, r: dict[str, Any] | None) -> cloud_cost.JobCost | None:
+    """The job's Griptape Cloud spend from its log, or None when cost reporting is off or there's no log."""
+    if not cfg.report_cost or not r or not r.get("log"):
+        return None
+    return cloud_cost.job_cost(r["log"], usd_per_credit=cfg.cost_usd_per_credit, ca_certs=cfg.ca_certs)
+
+
+LEDGER_COLUMNS = ["time", "run", "project", "shot", "flow_task_id", "task", "status", "seconds",
+                  "generations", "credits", "usd", "models", "log"]
+
+
+def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: cloud_cost.JobCost, run_dir: Path) -> None:
+    """Append the job to the cost ledger (CSV in work_dir) that a producer can sort and total."""
+    if not cfg.cost_ledger:
+        return
+    path = cfg.work_path / cfg.cost_ledger
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new = not path.is_file()
+    if not new:  # re-sending a report must not count the job twice
+        with path.open(newline="") as f:
+            if any(row.get("run") == run_dir.name and row.get("flow_task_id") == str(job.flow_task_id)
+                   for row in csv.DictReader(f)):
+                return
+    with path.open("a", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=LEDGER_COLUMNS)
+        if new:
+            w.writeheader()
+        w.writerow({
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "run": run_dir.name,
+            "project": job.project.get("name", job.project.get("id", "")),
+            "shot": job.shot,
+            "flow_task_id": job.flow_task_id,
+            "task": job.batch_task,
+            "status": (r or {}).get("status", "not run"),
+            "seconds": (r or {}).get("seconds", ""),
+            "generations": len(cost.generations),
+            "credits": f"{cost.credits:g}",
+            "usd": f"{cost.usd:.2f}",
+            "models": "; ".join(f"{m} x{n}" for m, (n, _) in cost.by_model().items()),
+            "log": (r or {}).get("log", ""),
+        })
+
+
 def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, Any]], run_dir: Path) -> str:
-    """Set the Flow task to done (Pending Review) or failed, with a note. Returns "done" or "failed"."""
+    """Set the Flow task to done (Pending Review) or failed, with a note. Returns "done" or "failed".
+    With report_cost, the job's Griptape Cloud spend goes in the note, the Task's cost field and the
+    ledger, whether the job worked or not (a failed run may still have paid for generations)."""
     cfg = flow.cfg
     r = next((x for x in results if x["task"] == job.batch_task), None)
     label = config.tasks[job.batch_task].label
     body = f"CS Studio run {run_dir.name}\n\n{describe(r, label)}"
+    cost = job_cost(cfg, r)
+    cost_extra: dict[str, Any] = {}
+    if cost is not None:
+        body += f"\n{cost.summary()}"
+        if cfg.cost_field and flow.has("Task", cfg.cost_field):
+            cost_extra[cfg.cost_field] = cost.usd
+        elif cfg.cost_field:
+            flow.warn(f"Task field '{cfg.cost_field}' doesn't exist; the cloud cost is only in the note and ledger")
+        if not flow.dry_run:
+            write_ledger(cfg, job, r, cost, run_dir)
     if r and r["status"] == "ok":
         out = r.get("output") or r.get("output_file", "")
-        extra = {job.flow_task_id: {cfg.output_field: out}} if flow.has("Task", cfg.output_field) else None
+        fields = dict(cost_extra)
+        if flow.has("Task", cfg.output_field):
+            fields[cfg.output_field] = out
+        extra = {job.flow_task_id: fields} if fields else None
         flow.version(job.project, job.shot_entity, job.flow_task_id,
                      version_code(job.shot, job.batch_task, out, run_dir.name), out, body,
                      nuke_script=nuke_script_of(r.get("files", "")), colourspace=job.row.get("colourspace", ""))
@@ -628,7 +692,7 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
         flow.set_status([job.flow_task_id], cfg.statuses["done"], extra)
         return "done"
     flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} failed ({job.shot})", body)
-    flow.set_status([job.flow_task_id], cfg.statuses["failed"])
+    flow.set_status([job.flow_task_id], cfg.statuses["failed"], {job.flow_task_id: cost_extra} if cost_extra else None)
     return "failed"
 
 
@@ -647,7 +711,8 @@ def cmd_check(cfg: FlowConfig, flow: Flow) -> int:
     for key, code in [*cfg.statuses.items(), *(("approved", c) for c in cfg.approved_statuses)]:
         ok &= code in have
         print(f"  task status {key:<8} '{code}': {'ok' if code in have else 'MISSING'}")
-    checks = [("Task", cfg.task_description_field, "task description"), ("Task", cfg.output_field, "output path")]
+    checks = [("Task", cfg.task_description_field, "task description"), ("Task", cfg.output_field, "output path"),
+              ("Task", cfg.cost_field if cfg.report_cost else "", "cloud cost")]
     if cfg.plate.get("source", "shot_field") == "shot_field":
         checks.append(("Shot", cfg.plate.get("field", ""), "plate path"))
     checks += [
@@ -784,6 +849,30 @@ def cmd_version(cfg: FlowConfig, flow: Flow, works: list[Path]) -> int:
     return 1 if bad else 0
 
 
+def cmd_cost(cfg: FlowConfig, works: list[Path]) -> int:
+    """Print what finished task folders spent on Griptape Cloud. Reads Griptape Cloud only; changes nothing."""
+    folders: list[Path] = []
+    for w in works:  # a run folder holds <shot>__<task>__<id> folders; take those
+        subs = sorted(d for d in w.glob("*/") if (d / "flow_task.json").is_file())
+        folders += subs if subs and not (w / "flow_task.json").is_file() else [w]
+    total = 0.0
+    for work in folders:
+        try:
+            job, run_dir, results = latest_results(work)
+        except BridgeError as e:
+            print(f"{work}: {e}")
+            continue
+        r = next((x for x in results if x["task"] == job.batch_task), None)
+        cost = cloud_cost.job_cost((r or {}).get("log", ""), usd_per_credit=cfg.cost_usd_per_credit, ca_certs=cfg.ca_certs)
+        total += cost.usd
+        print(f"{job.shot} / {job.flow_task_name} ({run_dir.name}): {cost.summary()}")
+        for g in cost.generations:
+            print(f"  {g.model} {g.generation_id}: " + (f"{g.credits:g} credits" if g.credits is not None else g.problem))
+    if len(folders) > 1:
+        print(f"Total: ${total:.2f}")
+    return 0
+
+
 class Lock:
     """One bridge pass at a time (a pass can take hours; watch/launchd must not start a second)."""
 
@@ -822,12 +911,16 @@ def main(argv: list[str] | None = None, sg: Any = None) -> int:
     p_ver = sub.add_parser("version", help="make the review Version for finished task folder(s); no status or note")
     p_ver.add_argument("run_dirs", type=Path, nargs="+", help="<shot>__<task>__<id> folder(s) inside runs")
     p_ver.add_argument("--dry-run", action="store_true", help="show the Version names; change nothing in Flow")
+    p_cost = sub.add_parser("cost", help="print what finished run(s) spent on Griptape Cloud; changes nothing")
+    p_cost.add_argument("run_dirs", type=Path, nargs="+", help="run folder(s) or <shot>__<task>__<id> folder(s)")
     args, extra = ap.parse_known_args(argv)
     if extra and args.cmd not in ("run", "watch"):
         ap.error(f"unrecognised arguments: {' '.join(extra)}")
 
     try:
         cfg = load_flow_config(args.config)
+        if args.cmd == "cost":
+            return cmd_cost(cfg, args.run_dirs)
         conn = sg if sg is not None else connect(cfg)
         flow = Flow(conn, cfg, dry_run=getattr(args, "dry_run", False))
         if args.cmd == "check":

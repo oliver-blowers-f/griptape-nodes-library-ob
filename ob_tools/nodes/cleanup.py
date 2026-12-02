@@ -80,6 +80,11 @@ def _video_list(value: Any) -> list[str]:
     return [p for p in (_local_file(v) for v in items) if p]
 
 
+def _float_or(value: object, default: float) -> float:
+    """The value as a float, or `default` when it is unset (0 is kept: it means no limit)."""
+    return default if value is None or value == "" else float(value)
+
+
 class _CleanupNode(SuccessFailureNode):
     """Shared bits: the job input, status handling, plain str outputs."""
 
@@ -425,6 +430,14 @@ class CleanupCrop(_CleanupNode):
                 tooltip="Longest clip the edit model takes (FLUX Video Edit: 15 s). Longer shots are played faster to fit.",
                 allowed_modes=_IN,
             )
+            ParameterFloat(
+                name="max_mask_fraction",
+                default_value=0.25,
+                min_val=0.0,
+                max_val=1.0,
+                tooltip="Refuse an object whose mask covers more than this fraction of the frame on a typical frame: the prompt has probably found the background (e.g. the water). 0 = no limit.",
+                allowed_modes=_IN,
+            )
         self.add_node_element(settings)
         self.add_parameter(
             ParameterVideo(name="video", tooltip="Cropped plate clip for the edit model.", allowed_modes=_OUT)
@@ -464,6 +477,7 @@ class CleanupCrop(_CleanupNode):
                 padding=float(self.get_parameter_value("padding") or 0.5),
                 max_edit_size=int(self.get_parameter_value("max_edit_size") or 1920),
                 max_seconds=float(self.get_parameter_value("max_seconds") or 15.0),
+                max_mask_fraction=_float_or(self.get_parameter_value("max_mask_fraction"), 0.25),
             )
         except (cj.CleanupError, ValueError) as e:
             self._fail(str(e))

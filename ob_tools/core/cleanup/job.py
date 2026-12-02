@@ -367,6 +367,45 @@ def sample_mask(mask: np.ndarray, box: masks.Box, scale_x: float, scale_y: float
     return top * (1 - fy) + bot * fy
 
 
+def outlier_frames(
+    areas: list[float] | np.ndarray, total: float, *, max_jump: float = 3.0, min_fraction: float = 0.05
+) -> list[int]:
+    """Frames whose mask suddenly covers far more than the rest of the shot.
+
+    A frame is an outlier when its area is more than `max_jump` x the median of the non-empty frames
+    AND more than `min_fraction` of `total` (the frame's area), so small masks that wobble (a rope
+    going from 0.5% to 2%) are left alone. Text-prompted segmentation sometimes grabs the background
+    (the water around a rope) for a few frames; those frames are the ones this finds.
+    """
+    a = np.asarray(areas, np.float64)
+    nonzero = a[a > 0]
+    if nonzero.size < 3 or total <= 0:
+        return []
+    bar = max(max_jump * float(np.median(nonzero)), min_fraction * float(total))
+    return [int(i) for i in np.flatnonzero(a > bar)]
+
+
+def nearest_good(count: int, bad: list[int]) -> dict[int, int]:
+    """For each bad frame, the nearest frame that isn't bad (earlier wins a tie). Empty if all are bad."""
+    bad_set = set(bad)
+    good = [i for i in range(count) if i not in bad_set]
+    if not good:
+        return {}
+    g = np.asarray(good)
+    return {i: int(g[np.argmin(np.abs(g - i) * 2 + (g > i))]) for i in bad}
+
+
+def _frame_list(frames: list[int], first: int = 0) -> str:
+    """[3, 4, 5, 9] -> '3-5, 9' (offset by `first`)."""
+    out: list[str] = []
+    for f in sorted(frames):
+        if out and out[-1][1] == f - 1:
+            out[-1][1] = f
+        else:
+            out.append([f, f])
+    return ", ".join(f"{a + first}" if a == b else f"{a + first}-{b + first}" for a, b in out)
+
+
 @dataclass
 class Crop:
     name: str
@@ -388,7 +427,16 @@ def crop_object(  # noqa: PLR0913
     padding: float = 0.5,
     max_edit_size: int = 1920,
     max_seconds: float = 15.0,
+    max_jump: float = 3.0,
+    max_mask_fraction: float = 0.25,
 ) -> Crop:
+    """Join SAM's masks for one object, find its crop for the whole shot and write the clip to edit.
+
+    Frames where the mask suddenly covers far more than the rest of the shot (see outlier_frames)
+    take the mask of the nearest good frame. An object whose mask still covers more than
+    `max_mask_fraction` of the frame on a typical frame is refused: the prompt has found the
+    background, and editing it would regenerate most of the plate (0 = no limit).
+    """
     obj = job.object(name)
     n = len(job.frames)
     pw, ph = job.proxy_size
@@ -397,6 +445,26 @@ def crop_object(  # noqa: PLR0913
     stack = load_sam_masks(ffmpeg, mask_videos, (pw, ph), n)
     if not stack.any():
         raise CleanupError(f"The masks for '{name}' are empty on every frame.")
+    notes = []
+    areas = stack.reshape(n, -1).sum(axis=1)
+    bad = outlier_frames(areas, pw * ph, max_jump=max_jump)
+    swap = nearest_good(n, bad)
+    for i, j in swap.items():
+        stack[i] = stack[j]
+    if swap:
+        first = job.frames[0][0]
+        notes.append(
+            f"mask jumped to cover much more of the frame on frame(s) {_frame_list(list(swap), first)}; "
+            "used the nearest good frame's mask there"
+        )
+    typical = float(np.median(stack.reshape(n, -1).mean(axis=1)))
+    if max_mask_fraction > 0 and typical > max_mask_fraction:
+        raise CleanupError(
+            f"The mask for '{name}' ('{obj.prompt}') covers {100 * typical:.0f}% of the frame, more than the "
+            f"{100 * max_mask_fraction:.0f}% limit, so it has probably found the background rather than the "
+            "object. Describe the object more narrowly (e.g. what it is attached to, its colour), or remove it "
+            "from the task description."
+        )
     d = job.object_dir(name)
     d.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(_masks_path(job, name), masks=np.packbits(stack, axis=-1), shape=np.array(stack.shape))
@@ -410,13 +478,13 @@ def crop_object(  # noqa: PLR0913
     ew, eh = (box.width, box.height) if scale >= 1 else (_even(box.width * scale), _even(box.height * scale))
 
     fps = job.frame_rate
-    note = ""
     if n / float(fps) > max_seconds:
         fps = Fraction(int(np.ceil(n / max_seconds)))
-        note = (
+        notes.append(
             f"{n} frames is longer than {max_seconds:g}s at {float(job.frame_rate):g} fps, so the edit clip plays at "
             f"{fps} fps to fit. Results on long shots may be weaker; split the shot if they are."
         )
+    note = "\n".join(notes)
 
     fwd, _ = view_processors(job)
 
@@ -639,6 +707,8 @@ def make_element(  # noqa: PLR0913, PLR0915
     extend_to_changes: bool = True,
     reach: int = 0,
     change_threshold: float = 0.035,
+    max_jump: float = 3.0,
+    protect_earlier: bool = True,
 ) -> tuple[str, str]:
     """Write the object's cleanup element sequence. Returns (#### pattern, note).
 
@@ -647,6 +717,12 @@ def make_element(  # noqa: PLR0913, PLR0915
     mask missed (reflections, clips, rope ends; see change_extension) within `reach` pixels (0 =
     15% of the crop's diagonal), held for a frame either side so it doesn't flicker; then grown
     and softened, and faded out before the crop's edge.
+
+    Frames where that matte suddenly covers far more than on the rest of the shot (the edit model
+    regenerated the whole crop, so everything counts as changed) take the matte of the nearest good
+    frame. With `protect_earlier`, the matte is kept off what the elements of the objects listed
+    before this one took (their hard mattes, grown by `grow`): those elements sit under this one in
+    the comp, and this edit still shows those objects, so it would paste them back.
     """
     crop, stack = _load_crop(job, name)
     box = masks.Box(*crop.box)
@@ -700,16 +776,34 @@ def make_element(  # noqa: PLR0913, PLR0915
             ext = (np.logical_or.reduce([ext, *near]) & zones[i]) & ~cores[i]
             added.append(int(ext.sum()))
         hards.append(cores[i] | ext)
+    bad = outlier_frames([h_.sum() for h_ in hards], w * h, max_jump=max_jump)
+    swap = nearest_good(n, bad)
+    for i, j in swap.items():
+        hards[i] = hards[j]
+    if swap:
+        notes.append(
+            f"matte jumped on frame(s) {_frame_list(list(swap), job.frames[0][0])} (the edit changed most of the "
+            "crop there); used the nearest good frame's matte"
+        )
+    _save_mattes(job, name, box, hards)
+    earlier = _earlier_mattes(job, name) if protect_earlier else []
 
     # Pass 2: write the element.
     fade = _edge_fade((box.height, box.width), box, (w, h), max(8, softness))
     radius = max(48, 3 * (grow + softness))
     pattern = element_pattern(job, name)
     gains = []
+    protected = 0
     for i, (number, path) in enumerate(job.frames):
         header, plate = read_plate(path)
         plate_box = masks.crop(plate, box)
         matte = soft_matte(hards[i], grow, softness) * fade
+        if earlier:
+            keep_off = np.logical_or.reduce([_overlap(box, b, m[i]) for b, m in earlier if i < len(m)])
+            if keep_off.any():
+                shield = np.clip(masks.feather(masks.dilate_round(keep_off, grow), max(1, softness // 4)), 0, 1)
+                matte = matte * (1.0 - shield)
+                protected += 1
         edit = djob.apply_rgb(inv, edits[index[i]].copy())
         if colour_match:
             g = _local_gain(plate_box, edit, matte < 0.01, radius)
@@ -734,6 +828,8 @@ def make_element(  # noqa: PLR0913, PLR0915
             f"matte extended to nearby changes on {sum(a > 0 for a in added)} frame(s), "
             f"+{100 * np.mean(added) / core:.0f}% of the mask on average (reach {reach} px)"
         )
+    if protected:
+        notes.append(f"kept off the earlier objects' mattes on {protected} frame(s)")
     if gains:
         g = np.mean(gains, axis=0)
         notes.append(f"colour matched to the plate locally (mean gain {g[0]:.2f} {g[1]:.2f} {g[2]:.2f})")
@@ -742,6 +838,52 @@ def make_element(  # noqa: PLR0913, PLR0915
         json.dumps({"pattern": pattern, "edited_video": str(edited_video), "frames": n_edit, "note": note})
     )
     return pattern, note
+
+
+def _matte_path(job: Job, name: str) -> Path:
+    return job.object_dir(name) / "matte.npz"
+
+
+def _save_mattes(job: Job, name: str, box: masks.Box, hards: list[np.ndarray]) -> None:
+    """The element's hard matte per frame (inside its crop box), for later objects to keep off."""
+    stack = np.stack(hards).astype(bool)
+    np.savez_compressed(
+        _matte_path(job, name),
+        mattes=np.packbits(stack, axis=-1),
+        shape=np.array(stack.shape),
+        box=np.array([box.x0, box.y0, box.x1, box.y1]),
+    )
+
+
+def _earlier_mattes(job: Job, name: str) -> list[tuple[masks.Box, np.ndarray]]:
+    """(box, hard mattes) of the objects before `name` in the job that have an element.
+
+    These are what those elements actually took (the parts their edit changed), not SAM's raw masks,
+    which often hold other objects too (G-DINO finds both buoys for "left buoy").
+    """
+    out = []
+    for o in job.objects:
+        if o["name"] == name:
+            break
+        path = _matte_path(job, o["name"])
+        if path.is_file():
+            packed = np.load(path)
+            shape = tuple(int(v) for v in packed["shape"])
+            stack = np.unpackbits(packed["mattes"], axis=-1, count=shape[-1]).astype(bool).reshape(shape)
+            out.append((masks.Box(*(int(v) for v in packed["box"])), stack))
+    return out
+
+
+def _overlap(box: masks.Box, other: masks.Box, matte: np.ndarray) -> np.ndarray:
+    """`matte` (inside `other`) placed in `box`'s pixels."""
+    out = np.zeros((box.height, box.width), bool)
+    x0, y0 = max(box.x0, other.x0), max(box.y0, other.y0)
+    x1, y1 = min(box.x1, other.x1), min(box.y1, other.y1)
+    if x1 > x0 and y1 > y0:
+        out[y0 - box.y0 : y1 - box.y0, x0 - box.x0 : x1 - box.x0] = matte[
+            y0 - other.y0 : y1 - other.y0, x0 - other.x0 : x1 - other.x0
+        ]
+    return out
 
 
 def element_ready(job: Job, name: str) -> bool:

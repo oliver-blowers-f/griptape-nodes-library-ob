@@ -34,7 +34,7 @@ Every Griptape workflow is its own Flow task on the shot, and a task's status is
 | Task statuses | `csq` Run In Griptape, `csr` Running In Griptape, `csf` Griptape Failed, plus `rev` Pending Review and `apr` Approved |
 | Shot fields | **CS Plate Path** `sg_cs_plate_path` (`/path/plate.######.exr`), **CS Colourspace** `sg_cs_colourspace` (blank or `auto` reads the EXR) |
 | Shot frame range | **Head In / Tail Out** (`sg_head_in`, `sg_tail_out`); blank = whole plate |
-| Task fields | **Description** `sg_description` (Cleanup: what to remove, e.g. `boom: boom mic top left; sign`), **CS Output** `sg_cs_output` (written by the bridge) |
+| Task fields | **Description** `sg_description` (Cleanup: what to remove, e.g. `boom: boom mic top left; sign`), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional) |
 | Pipeline steps | Denoise, Lens, Key, Roto, Cleanup |
 | Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup |
 | Script | `csstudio_batch` (API key on the Mac in `~/.config/csstudio/flow_key`, never in the repo) |
@@ -86,6 +86,22 @@ a movie to an existing Version that has none.
 To add the review Version for tasks that finished before Versions were turned on (changes no
 status, posts no note, never duplicates):
 `flow_bridge.py version [--dry-run] ~/CSStudio/flow_runs/<run>/<shot>__<task>__<id> ...`
+
+**Cloud cost** (`report_cost`, default on): after each job the bridge finds the Griptape Cloud
+generations in its log (FLUX Video Edit and any other model called through the Griptape proxy) and
+reads each one's cost from Griptape Cloud. Local work (denoise, lens, SAM) costs nothing there; its
+time is the job's seconds. The total goes:
+
+- in the task's note: `Cloud cost: $0.18 (18 credits; flux-video-edit-v1 x3)`
+- in the Task field **CS Cost** (`cost_field`, `sg_cs_cost`) in USD, if the field exists. Add it as a
+  Float or Currency field on Task; Flow can then total it per shot, sequence or project (column summary)
+- in `~/CSStudio/flow_runs/costs.csv` (`cost_ledger`): one row per job with time, run, project,
+  shot, task, status, seconds, generations, credits, USD and models, to sort or pivot for a producer
+
+Failed jobs are counted too: the generations were still paid for. Providers report credits;
+`cost_usd_per_credit` (0.01, Black Forest Labs' rate) turns them into USD. Check it against the
+Griptape Cloud bill. To price finished runs without touching Flow:
+`flow_bridge.py cost ~/CSStudio/flow_runs/<run> ...`
 
 ## Later: faster triggers
 

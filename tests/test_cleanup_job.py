@@ -210,3 +210,97 @@ def test_mask_with_both_objects_keeps_only_the_removed_one(tmp_path: Path, plate
     # ...so the later element no longer pastes the boom back over its cleanup
     assert abs(float(np.asarray(ch["R"].pixels, np.float32)[by, bx].mean()) - BG) < 0.05
     assert abs(float(np.asarray(ch["B"].pixels, np.float32)[my, mx].mean()) - BG) < 0.05
+
+
+# --- mask / matte guards -------------------------------------------------------------------------
+
+
+def test_outlier_frames_finds_jumps_but_not_wobble():
+    total = 1000.0
+    # a small mask that wobbles 2x is fine; one that jumps to 40% of the frame is not
+    areas = [5, 6, 10, 5, 400, 410, 6, 5]
+    assert cj.outlier_frames(areas, total) == [4, 5]
+    assert cj.outlier_frames([5, 6, 12, 5, 6], total) == []
+    assert cj.outlier_frames([0, 0, 400], total) == []  # too few frames to judge
+
+
+def test_nearest_good_prefers_earlier_on_a_tie():
+    assert cj.nearest_good(6, [2, 3]) == {2: 1, 3: 4}
+    assert cj.nearest_good(3, [0]) == {0: 1}
+    assert cj.nearest_good(2, [0, 1]) == {}
+
+
+def test_frame_list():
+    assert cj._frame_list([0, 1, 2, 6], 1001) == "1001-1003, 1007"
+
+
+def _fake_sam_jumps(job: cj.Job, name: str, out: Path, jump: set[int]) -> str:
+    """The object's mask, but on the `jump` frames most of the frame (the background) as well."""
+    pw, ph = job.proxy_size
+    sx, sy = pw / W, ph / H
+    frames = []
+    for i in range(N):
+        m = np.zeros((H, W), np.uint8)
+        m[_rect(name, i)] = 255
+        if i in jump:
+            m[H // 3 :, :] = 255
+        small = m[(np.arange(ph) / sy).astype(int)][:, (np.arange(pw) / sx).astype(int)]
+        frames.append(np.repeat(small[..., None], 3, axis=-1))
+    return str(media.write_mp4(FFMPEG, out, frames, pw, ph, 24))
+
+
+def test_crop_ignores_frames_where_the_mask_grabs_the_background(tmp_path: Path, plate: str):
+    job = cj.prepare(plate=plate, description="boom", ffmpeg=FFMPEG,
+                     output_pattern=str(tmp_path / "out" / "c.####.exr"), proxy_width=160)  # fmt: skip
+    clean = cj.crop_object(job, "boom", [_fake_sam(job, "boom", tmp_path / "c.mp4")], FFMPEG)
+    crop = cj.crop_object(job, "boom", [_fake_sam_jumps(job, "boom", tmp_path / "m.mp4", {5})], FFMPEG)
+    assert crop.box == clean.box  # the box is around the boom, not the frame
+    assert "1006" in crop.note
+
+
+def test_crop_refuses_a_mask_that_is_mostly_background(tmp_path: Path, plate: str):
+    job = cj.prepare(plate=plate, description="boom", ffmpeg=FFMPEG,
+                     output_pattern=str(tmp_path / "out" / "c.####.exr"), proxy_width=160)  # fmt: skip
+    sam = _fake_sam_jumps(job, "boom", tmp_path / "m.mp4", set(range(N)))
+    with pytest.raises(cj.CleanupError, match="background"):
+        cj.crop_object(job, "boom", [sam], FFMPEG)
+    crop = cj.crop_object(job, "boom", [sam], FFMPEG, max_mask_fraction=0)  # 0 = no limit
+    assert crop.box[2] - crop.box[0] > W * 0.9
+
+
+def _fake_edit_everything(job: cj.Job, crop: cj.Crop, out: Path, changed: set[int]) -> str:
+    """Removes the marker; on the `changed` frames it also regenerates the whole crop (with the boom)."""
+    fwd, _ = cj.view_processors(job)
+    x0, y0, x1, y1 = crop.box
+    frames = []
+    for i in range(N):
+        img = np.full((H, W, 3), BG, np.float32)
+        img[:, :, 0] += np.linspace(0, 0.05, W)[None, :]
+        img[_rect("boom", i)] = (1.5, 0.1, 0.1)
+        if i in changed:
+            img = img * 1.6 + 0.05  # every pixel different
+            img[_rect("boom", i)] = (1.5, 0.1, 0.1)
+        frames.append(media.to_uint8(cj.djob.apply_rgb(fwd, img[y0:y1, x0:x1].copy())))
+    ew, eh = crop.encode_size
+    return str(media.write_mp4(FFMPEG, out, frames, x1 - x0, y1 - y0, 24, out_size=(ew, eh)))
+
+
+def test_later_element_keeps_off_earlier_objects_and_matte_jumps(tmp_path: Path, plate: str):
+    job = cj.prepare(plate=plate, description="boom; marker", ffmpeg=FFMPEG,
+                     output_pattern=str(tmp_path / "out" / "c.####.exr"), proxy_width=160)  # fmt: skip
+    crop = cj.crop_object(job, "boom", [_fake_sam(job, "boom", tmp_path / "b.mp4")], FFMPEG)
+    cj.make_element(job, "boom", _fake_edit(job, crop, tmp_path / "eb.mp4"), FFMPEG, FFPROBE, grow=3, softness=4)
+    # The marker's mask is mostly background on frame 1005, and its edit regenerated the whole frame
+    # (boom included) on that frame.
+    sam = _fake_sam_jumps(job, "marker", tmp_path / "m.mp4", {4})
+    crop = cj.crop_object(job, "marker", [sam], FFMPEG, padding=3.0)
+    edited = _fake_edit_everything(job, crop, tmp_path / "em.mp4", {4})
+    _, note = cj.make_element(job, "marker", edited, FFMPEG, FFPROBE, grow=3, softness=4, extend_to_changes=False)
+    result = cj.merge(job)
+    for frame in (1004, 1005):
+        ch = OpenEXR.File(result.output_pattern.replace("####", str(frame)), separate_channels=True).channels()
+        by, bx = _rect("boom", frame - 1001)
+        a = np.asarray(ch["marker.A"].pixels, np.float32)
+        assert float(a[by, bx].max()) < 0.01  # never over the boom
+        assert float((a > 0.5).mean()) < 0.1  # and not most of the frame on 1005
+        assert abs(float(np.asarray(ch["R"].pixels, np.float32)[by, bx].mean()) - BG) < 0.05  # boom stays gone

@@ -43,6 +43,11 @@
   "proxy_fps": 24,
   "proxy_python": "",
   "version_department": "CS Studio",
+  "_cost_help": "report_cost: after each job, read what its Griptape Cloud generations cost (FLUX Video Edit etc.; local denoise/lens/SAM are free) and add it to the Flow note, the Task field cost_field (Float or Currency, USD; skipped if missing) and the CSV cost_ledger in work_dir. cost_usd_per_credit converts provider credits to USD (Black Forest Labs: 1 credit = $0.01).",
+  "report_cost": true,
+  "cost_field": "sg_cs_cost",
+  "cost_usd_per_credit": 0.01,
+  "cost_ledger": "costs.csv",
   "work_dir": "~/CSStudio/flow_runs",
   "tasks_file": "tasks.json",
   "batch_args": []

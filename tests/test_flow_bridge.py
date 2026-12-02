@@ -115,6 +115,21 @@ def proxies(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     return calls
 
 
+@pytest.fixture(autouse=True)
+def cloud(monkeypatch: pytest.MonkeyPatch) -> dict[str, float | None]:
+    """No Griptape Cloud in unit tests: generation id -> credits (None = the result has no cost)."""
+    costs: dict[str, float | None] = {}
+
+    def fetch(gid: str, key: str, **_: Any) -> float | None:
+        return costs.get(gid)
+
+    monkeypatch.setattr(fb.cloud_cost, "fetch_credits", fetch)
+    monkeypatch.setattr(fb.cloud_cost, "cloud_key", lambda: "test-key")
+    real = fb.cloud_cost.job_cost
+    monkeypatch.setattr(fb.cloud_cost, "job_cost", lambda log, **kw: real(log, **{**kw, "fetch": fetch}))
+    return costs
+
+
 @pytest.fixture()
 def plate(tmp_path: Path) -> str:
     d = tmp_path / "SH010"
@@ -534,3 +549,105 @@ def test_make_proxy_movie_reads_result_line(cfg: fb.FlowConfig, tmp_path: Path, 
         "returncode": 1, "stderr": "", "stdout": 'PROXY_RESULT {"ok": false, "error": "no frames on disk"}'})())
     with pytest.raises(fb.BridgeError, match="no frames on disk"):
         fb.make_proxy_movie(cfg, "/x/a.####.exr")
+
+
+# --- cloud cost -----------------------------------------------------------------------------------
+
+LOG = """\
+2026-12-02 11:42:36,217 INFO httpx: HTTP Request: POST https://cloud.griptape.ai/api/proxy/v2/models/flux-video-edit-v1 "HTTP/1.1 201 Created"
+2026-12-02 11:42:36,218 INFO griptape_nodes: Submitted. generation_id=0404db49-bd7b-42a1-a28b-e6f9509221e4
+2026-12-02 11:42:37,661 INFO httpx: HTTP Request: GET https://cloud.griptape.ai/api/proxy/v2/generations/0404db49-bd7b-42a1-a28b-e6f9509221e4 "HTTP/1.1 200 OK"
+2026-12-02 11:43:56,600 INFO httpx: HTTP Request: POST https://cloud.griptape.ai/api/proxy/v2/models/flux-video-edit-v1 "HTTP/1.1 201 Created"
+2026-12-02 11:43:56,625 INFO griptape_nodes: Submitted. generation_id=34caa253-d3fd-45f7-8af4-e6121c777eff
+"""
+
+
+def test_generations_in_log() -> None:
+    assert fb.cloud_cost.generations_in_log(LOG + LOG) == [
+        ("flux-video-edit-v1", "0404db49-bd7b-42a1-a28b-e6f9509221e4"),
+        ("flux-video-edit-v1", "34caa253-d3fd-45f7-8af4-e6121c777eff"),
+    ]
+    assert fb.cloud_cost.generations_in_log("nothing paid here") == []
+
+
+def test_job_cost_adds_up_and_counts_unknowns(tmp_path: Path, cloud: dict) -> None:
+    log = tmp_path / "job.log"
+    log.write_text(LOG)
+    cloud["0404db49-bd7b-42a1-a28b-e6f9509221e4"] = 6.0
+    cost = fb.cloud_cost.job_cost(log)
+    assert cost.credits == 6 and cost.usd == 0.06 and cost.unknown == 1
+    assert cost.summary().startswith("Cloud cost: $0.06 (6 credits; flux-video-edit-v1 x2)")
+    assert "unknown for 1" in cost.summary()
+    assert fb.cloud_cost.job_cost(tmp_path / "missing.log").summary().startswith("Cloud cost: $0.00")
+
+
+def _batch_with_log(status: str, log: Path):
+    def run(cmd: list[str]) -> Any:
+        d = Path(cmd[cmd.index("--runs-dir") + 1]) / "shots_x"
+        d.mkdir(parents=True)
+        (d / "results.json").write_text(json.dumps([
+            {"shot": "SH010", "task": cmd[cmd.index("--tasks") + 1], "status": status,
+             "output": "/o/dn.####.exr" if status == "ok" else "", "message": "" if status == "ok" else "boom",
+             "log": str(log), "files": ""}
+        ]))
+        return type("P", (), {"returncode": 0 if status == "ok" else 1})()
+    return run
+
+
+@pytest.mark.parametrize("status", ["ok", "failed"])
+def test_cost_goes_to_note_field_and_ledger(cfg: fb.FlowConfig, chain: list, tmp_path: Path, cloud: dict,
+                                            monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+    log = tmp_path / "job.log"
+    log.write_text(LOG)
+    cloud.update({"0404db49-bd7b-42a1-a28b-e6f9509221e4": 6.0, "34caa253-d3fd-45f7-8af4-e6121c777eff": 6.0})
+    chain[0]["sg_status_list"] = "csq"
+    sg = FakeFlow(chain)
+    sg.schema["Task"].add("sg_cs_cost")
+    monkeypatch.setattr(fb.subprocess, "run", _batch_with_log(status, log))
+    fb.cmd_run(cfg, fb.Flow(sg, cfg), [])
+    note = [d for e, d in sg.created if e == "Note"][0]
+    assert "Cloud cost: $0.12 (12 credits; flux-video-edit-v1 x2)" in note["content"]
+    assert sg.tasks[0]["sg_cs_cost"] == 0.12  # failed runs still paid for their generations
+    ledger = Path(cfg.work_dir) / "costs.csv"
+    rows = ledger.read_text().splitlines()
+    assert rows[0].startswith("time,run,project,shot") and len(rows) == 2
+    assert ",12,0.12," in rows[1] and f",{status}," in rows[1]
+    work = next(Path(cfg.work_dir).glob("2*/*__denoise__1"))
+    fb.cmd_report(cfg, fb.Flow(sg, cfg), work)  # re-sending doesn't count it twice
+    assert len(ledger.read_text().splitlines()) == 2
+
+
+def test_cost_without_field_only_warns(cfg: fb.FlowConfig, chain: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = tmp_path / "job.log"
+    log.write_text(LOG)
+    chain[0]["sg_status_list"] = "csq"
+    sg = FakeFlow(chain)
+    monkeypatch.setattr(fb.subprocess, "run", _batch_with_log("ok", log))
+    flow = fb.Flow(sg, cfg)
+    assert fb.cmd_run(cfg, flow, []) == 0
+    assert "sg_cs_cost" not in sg.tasks[0] and any("sg_cs_cost" in w for w in flow.warnings)
+
+
+def test_cost_reporting_off(cfg: fb.FlowConfig, chain: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg.report_cost = False
+    chain[0]["sg_status_list"] = "csq"
+    sg = FakeFlow(chain)
+    monkeypatch.setattr(fb.subprocess, "run", _batch_with_log("ok", tmp_path / "job.log"))
+    fb.cmd_run(cfg, fb.Flow(sg, cfg), [])
+    assert "Cloud cost" not in [d for e, d in sg.created if e == "Note"][0]["content"]
+    assert not (Path(cfg.work_dir) / "costs.csv").exists()
+
+
+def test_cost_command_prints_without_flow(cfg: fb.FlowConfig, chain: list, tmp_path: Path, cloud: dict,
+                                          monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    log = tmp_path / "job.log"
+    log.write_text(LOG)
+    cloud["0404db49-bd7b-42a1-a28b-e6f9509221e4"] = 6.0
+    chain[0]["sg_status_list"] = "csq"
+    monkeypatch.setattr(fb.subprocess, "run", _batch_with_log("ok", log))
+    fb.cmd_run(cfg, fb.Flow(FakeFlow(chain), cfg), [])
+    run = next(Path(cfg.work_dir).glob("2*"))
+    capsys.readouterr()
+    assert fb.cmd_cost(cfg, [run]) == 0
+    out = capsys.readouterr().out
+    assert "Cloud cost: $0.06" in out and "6 credits" in out and "result has no cost" in out
