@@ -212,7 +212,9 @@ def segment_video(  # noqa: PLR0913
     per_frame: list[dict[int, tuple[float, np.ndarray]]] = [{} for _ in range(n)]
     best: dict[int, float] = {}
     with torch.inference_mode():
-        for done, out in enumerate(model.propagate_in_video_iterator(inference_session=session, max_frame_num_to_track=n), 1):
+        for done, out in enumerate(
+            model.propagate_in_video_iterator(inference_session=session, max_frame_num_to_track=n), 1
+        ):
             post = proc.postprocess_outputs(session, out)
             ids = post["object_ids"].cpu().tolist()
             scores = post["scores"].float().cpu().tolist()
@@ -237,7 +239,9 @@ def segment_video(  # noqa: PLR0913
         centres = _mean_centres(per_frame, keep)
         chosen = pick_by_position(centres, word)
         if chosen is not None:
-            picked = f"{len(keep)} instances of '{without_position(text)}'; kept the {word.removesuffix('most')}most one"
+            picked = (
+                f"{len(keep)} instances of '{without_position(text)}'; kept the {word.removesuffix('most')}most one"
+            )
             note = f"{note}; {picked}" if note else picked
             keep = [chosen]
     if max_instances > 0:
@@ -252,12 +256,12 @@ def segment_video(  # noqa: PLR0913
                 out_masks[i] |= m
         counts.append(len(kept))
         frame_scores.append(max((s for s, _ in kept.values()), default=0.0))
-    return Segmentation(
-        masks=out_masks, instances=counts, scores=frame_scores, object_ids=sorted(keep_set), note=note
-    )
+    return Segmentation(masks=out_masks, instances=counts, scores=frame_scores, object_ids=sorted(keep_set), note=note)
 
 
-def _mean_centres(per_frame: list[dict[int, tuple[float, np.ndarray]]], ids: list[int]) -> dict[int, tuple[float, float]]:
+def _mean_centres(
+    per_frame: list[dict[int, tuple[float, np.ndarray]]], ids: list[int]
+) -> dict[int, tuple[float, float]]:
     """Mean mask centre (x, y) of each instance over the frames it appears on."""
     sums: dict[int, list[float]] = {}
     for objs in per_frame:
@@ -269,6 +273,59 @@ def _mean_centres(per_frame: list[dict[int, tuple[float, np.ndarray]]], ids: lis
                 s[1] += float(ys.mean())
                 s[2] += 1
     return {k: (v[0] / v[2], v[1] / v[2]) for k, v in sums.items() if v[2]}
+
+
+def despeckle(
+    masks: np.ndarray, *, min_fraction: float = 0.1, keep_within: int = 12, persist: int = 2, edge: int = 8
+) -> tuple[np.ndarray, int]:
+    """Drop the stray specks SAM 3 sometimes adds away from the object, frame by frame. These come
+    and go between frames, which is what makes the cleanup flicker.
+
+    A blob is removed only if all of these hold:
+    - it is smaller than `min_fraction` of the frame's largest blob (so real instances all stay)
+    - it is more than `keep_within` px from every larger blob (a broken rope or rail stays whole)
+    - no mask lies under it (grown by `keep_within`) in any of the `persist` frames before or after,
+      so something real that SAM 3 tracks steadily stays, e.g. a sleeper coming in at the frame edge.
+      A sliver lying within `edge` px of the frame border only counts as tracked if the mask near it
+      reaches further into the frame within twice as many frames: SAM 3 latched onto a tree trunk at the left
+      edge of PINE_0040 for 5 frames that way.
+
+    Unlike an erode + dilate, nothing thin is eaten away: an open of 3 px removed 73-100% of the
+    rope masks on PINE_0020. Returns (masks, specks removed)."""
+    from ob_tools.core.cleanup import masks as mk  # noqa: PLC0415
+
+    src = np.asarray(masks, dtype=bool)
+    out = src.copy()
+    n = len(src)
+    band = np.zeros(src.shape[1:], bool)
+    if edge > 0:
+        band[:edge] = band[-edge:] = True
+        band[:, :edge] = band[:, -edge:] = True
+    removed = 0
+    for i, frame in enumerate(src):
+        if not frame.any():
+            continue
+        blobs = mk.components(frame)
+        if len(blobs) < 2:  # noqa: PLR2004
+            continue
+        biggest = int(blobs[0].sum())
+        main = [b for b in blobs if b.sum() >= min_fraction * biggest]
+        small = [b for b in blobs if b.sum() < min_fraction * biggest]
+        near = mk.dilate(np.logical_or.reduce(main), keep_within) >= 0.5 if keep_within > 0 else np.zeros_like(frame)
+        others = [k for k in range(max(0, i - persist), min(n, i + persist + 1)) if k != i]
+        for b in small:
+            if (b & near).any():
+                continue
+            reach = mk.dilate(b, keep_within) >= 0.5 if keep_within > 0 else b
+            window = others
+            if edge > 0 and not (b & ~band).any():  # a sliver at the frame edge: look twice as far,
+                reach = (mk.dilate(b, keep_within + edge) >= 0.5) & ~band  # since things entering
+                window = [k for k in range(max(0, i - 2 * persist), min(n, i + 2 * persist + 1)) if k != i]
+            if any((src[k] & reach).any() for k in window):  # or leaving are slivers for a few frames
+                continue
+            out[i] &= ~b
+            removed += 1
+    return out, removed
 
 
 def write_mask_video(ffmpeg: str, path: str | Path, masks: np.ndarray, fps: Fraction | float) -> Path:

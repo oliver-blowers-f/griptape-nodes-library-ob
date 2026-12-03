@@ -331,3 +331,22 @@ def test_edit_items_split_ready_from_failed(tmp_path: Path, plate: str):
     ready, failed = cj.edit_items(job, items)
     assert not ready
     assert failed == [("boom", "no mask or crop (see the log)"), ("marker", "no mask or crop (see the log)")]
+
+
+def test_edit_size_stays_within_what_flux_returns_unchanged():
+    assert cj.edit_size(608, 608) == (608, 608)  # small crops go as they are
+    for w, h in [(2560, 1024), (2560, 1440), (1920, 602), (3000, 400)]:
+        ew, eh = cj.edit_size(w, h)
+        assert ew % 32 == 0 and eh % 32 == 0
+        assert ew * eh <= cj.EDIT_MAX_PIXELS
+        assert abs((ew / eh) / (w / h) - 1) < 0.06
+    assert cj.edit_size(4000, 300, max_side=1920)[0] <= 1920
+
+
+def test_model_crop_puts_a_centre_cropped_result_back_unstretched():
+    # FLUX returned 1472x576 for a 1920x768 clip of a 2560x1024 crop: full width, middle rows only
+    x, y, cw, ch = cj.model_crop(1472, 576, 1920, 768, 2560, 1024)
+    assert (x, cw) == (0, 2560)
+    assert 1000 < ch < 1024 and y == (1024 - ch) // 2
+    assert cj.model_crop(1280, 512, 1920, 768, 2560, 1024) is None  # same aspect: plain scaling
+    assert cj.model_crop(608, 608, 608, 608, 608, 608) is None

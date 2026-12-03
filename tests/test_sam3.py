@@ -138,3 +138,30 @@ def test_low_scores_fall_back_to_the_second_threshold(monkeypatch: pytest.Monkey
     assert "nothing scored 0.50" in seg.summary()
     none = sam3.segment_video(frames, "rope", score_threshold=0.5, fallback_threshold=0.5)
     assert none.object_ids == []
+
+
+def _blob(m: np.ndarray, y: int, x: int, size: int = 2) -> None:
+    m[y : y + size, x : x + size] = True
+
+
+def test_despeckle_drops_flickering_specks_but_keeps_thin_and_tracked_parts() -> None:
+    n, h, w = 9, 60, 80
+    masks = np.zeros((n, h, w), bool)
+    masks[:, 20:40, 30:50] = True  # the object
+    masks[:, 30, 52:70] = True  # a 1 px rope, 2 px from the object: an open would erase it
+    _blob(masks[4], 5, 5)  # a speck on one frame only, far away
+    masks[2:7, 10:14, 70:74] = True  # small but tracked steadily over 5 frames
+    masks[3:5, 40:50, 0:2] = True  # a sliver at the left edge for 2 frames
+    masks[0:4, 56:60, 30:50] = True  # a part leaving at the bottom edge: deep for 2 frames,
+    masks[0:2, 50:56, 30:50] = True  # then a sliver in the edge band on frames 2-3
+
+    out, removed = sam3.despeckle(masks, keep_within=4, persist=1, edge=4)
+    assert not out[4, 5:7, 5:7].any()  # the one-frame speck is gone
+    assert not out[3:5, 40:50, 0:2].any()  # the edge sliver is gone
+    assert removed == 3
+    assert out[:, 30, 52:70].all()  # the rope stays
+    assert out[2:7, 10:14, 70:74].all()  # the tracked part stays
+    assert out[0:4, 56:60, 30:50].all()  # the part leaving the frame stays
+    assert (out[:, 20:40, 30:50]).all()
+    same, none = sam3.despeckle(np.zeros((2, 8, 8), bool))
+    assert none == 0 and not same.any()

@@ -239,7 +239,8 @@
   "workflows": [
     "workflows/denoise-exr-griptape-workflow-v002.py",
     "workflows/lens-undistort-workflow-v001.py",
-    "workflows/cleanup-workflow-v001.py"
+    "workflows/cleanup-workflow-v001.py",
+    "workflows/cleanup-workflow-v003.py"
   ],
   "widgets": [
     {

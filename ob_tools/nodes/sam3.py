@@ -115,6 +115,12 @@ class Sam3VideoMask(SuccessFailureNode):
                 tooltip="When the prompt names a position ('left orange buoy') and several instances match, keep only the one furthest that way.",
                 allowed_modes=_IN,
             )
+            ParameterBool(
+                name="despeckle",
+                default_value=True,
+                tooltip="Remove stray specks SAM 3 adds away from the object for a frame or two (they make the cleanup flicker). Thin objects and parts that are tracked steadily are kept.",
+                allowed_modes=_IN,
+            )
             ParameterInt(
                 name="max_instances",
                 default_value=0,
@@ -138,12 +144,18 @@ class Sam3VideoMask(SuccessFailureNode):
             )
         self.add_node_element(settings)
         self.add_parameter(
-            ParameterVideo(name="masks", tooltip="White-on-black mask video. Connect to Cleanup Crop's masks.", allowed_modes=_OUT)
+            ParameterVideo(
+                name="masks", tooltip="White-on-black mask video. Connect to Cleanup Crop's masks.", allowed_modes=_OUT
+            )
         )
         self.add_parameter(
-            ParameterVideo(name="preview", tooltip="The video with the mask tinted red, to check it.", allowed_modes=_OUT)
+            ParameterVideo(
+                name="preview", tooltip="The video with the mask tinted red, to check it.", allowed_modes=_OUT
+            )
         )
-        self.add_parameter(ParameterInt(name="instances", default_value=0, tooltip="Instances kept.", allowed_modes=_OUT))
+        self.add_parameter(
+            ParameterInt(name="instances", default_value=0, tooltip="Instances kept.", allowed_modes=_OUT)
+        )
         self.add_parameter(
             ParameterString(name="name", default_value="", tooltip="The object's name, passed on.", allowed_modes=_OUT)
         )
@@ -229,6 +241,13 @@ class Sam3VideoMask(SuccessFailureNode):
                 token=_hf_token(),
                 progress=progress,
             )
+            if self.get_parameter_value("despeckle") is not False:
+                cleaned, specks = await to_thread(sam3.despeckle, seg.masks)
+                if specks:
+                    frames_hit = int((seg.masks != cleaned).reshape(seg.frames, -1).any(axis=1).sum())
+                    seg.masks = cleaned
+                    removed = f"removed {specks} stray speck(s) on {frames_hit} frame(s)"
+                    seg.note = f"{seg.note}; {removed}" if seg.note else removed
             seconds = time.time() - started
             folder, stem = self._out_dir(video)
             folder.mkdir(parents=True, exist_ok=True)

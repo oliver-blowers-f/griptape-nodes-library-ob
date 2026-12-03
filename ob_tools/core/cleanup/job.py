@@ -217,6 +217,25 @@ def _even(n: float) -> int:
     return max(2, int(round(n / 2)) * 2)
 
 
+# FLUX Video Edit returns clips up to this size (multiples of 32) unchanged. Bigger ones it shrinks
+# to about 0.85 MP *and centre-crops* to its own multiples of 32: a 1920x768 crop came back as
+# 1472x576, missing ~1% top and bottom, so stretching it back misaligned the whole element.
+EDIT_MAX_PIXELS = 819_200  # 1280 x 640; 1216 x 704 (856k) has come back unchanged
+
+
+def edit_size(width: int, height: int, *, max_side: int = 1920, max_pixels: int = EDIT_MAX_PIXELS) -> tuple[int, int]:
+    """The size to encode a crop at for the edit model: at most `max_side` and `max_pixels`, both
+    sides multiples of 32 (16 for tiny crops), so the model sends back exactly this size. The small
+    change of aspect this needs is undone when the result is scaled back to the crop."""
+    scale = min(1.0, max_side / max(width, height), (max_pixels / float(width * height)) ** 0.5)
+    step = 32 if min(width, height) * scale >= 64 else 16  # noqa: PLR2004
+
+    def _snap(v: float) -> int:
+        return max(step, int(v * scale // step) * step)
+
+    return _snap(width), _snap(height)
+
+
 def default_output(plate: str, shot: str = "") -> str:
     """Next to the plate's folder: ../cleanup/<shot or plate name>_cleanup.####.exr."""
     p = Path(plate)
@@ -479,8 +498,7 @@ def crop_object(  # noqa: PLR0913
     pbox = masks.bounding_box(stack)
     full = masks.Box(int(pbox.x0 * sx), int(pbox.y0 * sy), int(np.ceil(pbox.x1 * sx)), int(np.ceil(pbox.y1 * sy)))
     box = masks.crop_box(full, w, h, padding=padding, multiple=32, minimum=256)
-    scale = min(1.0, max_edit_size / max(box.width, box.height))
-    ew, eh = (box.width, box.height) if scale >= 1 else (_even(box.width * scale), _even(box.height * scale))
+    ew, eh = edit_size(box.width, box.height, max_side=max_edit_size)
 
     fps = job.frame_rate
     if n / float(fps) > max_seconds:
@@ -760,6 +778,20 @@ def auto_reach(box: masks.Box) -> int:
     return int(round(0.15 * float(np.hypot(box.width, box.height))))
 
 
+def model_crop(out_w: int, out_h: int, enc_w: int, enc_h: int, box_w: int, box_h: int) -> tuple[int, int, int, int] | None:
+    """Where an edit result sits in the crop when the model changed the clip's aspect.
+
+    FLUX Video Edit shrinks a clip that is too big and centre-crops it to its own size, so an aspect
+    change means the result covers only the middle of the crop. Returns (x offset, y offset, width,
+    height) of that part in crop pixels, or None when the aspects match (plain scaling is right)."""
+    if min(out_w, out_h, enc_w, enc_h) <= 0 or abs((out_w / out_h) / (enc_w / enc_h) - 1) < 0.004:  # noqa: PLR2004
+        return None
+    s = max(out_w / enc_w, out_h / enc_h)
+    cw = min(box_w, int(round(out_w / s * box_w / enc_w)))
+    ch = min(box_h, int(round(out_h / s * box_h / enc_h)))
+    return (box_w - cw) // 2, (box_h - ch) // 2, cw, ch
+
+
 def make_element(  # noqa: PLR0913, PLR0915
     job: Job,
     name: str,
@@ -793,12 +825,36 @@ def make_element(  # noqa: PLR0913, PLR0915
     """
     crop, stack = _load_crop(job, name)
     box = masks.Box(*crop.box)
-    _, _, n_edit = media.probe_size(ffprobe, edited_video)
-    edits = list(media.read_frames(ffmpeg, edited_video, box.width, box.height))
+    out_w, out_h, n_edit = media.probe_size(ffprobe, edited_video)
+    notes = []
+    # What the edit model saw: the crop clip, with the same video compression as its result.
+    sources: list[np.ndarray] = []
+    if Path(crop.video).is_file():
+        sources = list(media.read_frames(ffmpeg, crop.video, box.width, box.height))
+    fit = model_crop(out_w, out_h, *crop.encode_size, box.width, box.height)
+    if fit is None or not sources:
+        edits = list(media.read_frames(ffmpeg, edited_video, box.width, box.height))
+    else:
+        # The model shrank and centre-cropped the clip: put its result back where it came from,
+        # unstretched, and keep the crop clip in the strips it cut off (those count as unchanged).
+        x_off, y_off, cw, ch = fit
+        raw = list(media.read_frames(ffmpeg, edited_video, cw, ch))
+        base = media.resample_indices(len(sources), len(raw)) if raw else []
+        edits = []
+        for k, frame in enumerate(raw):
+            full = sources[base[k]].copy()
+            full[y_off : y_off + ch, x_off : x_off + cw] = frame
+            edits.append(full)
+        lost = [f"{y_off}px top and bottom"] if y_off else []
+        lost += [f"{x_off}px left and right"] if x_off else []
+        notes.append(
+            f"the edit model returned {out_w}x{out_h} for a {crop.encode_size[0]}x{crop.encode_size[1]} clip "
+            f"(scaled and centre-cropped), so it was placed back without stretching; the outer "
+            f"{' and '.join(lost)} of the crop were not edited"
+        )
     if not edits:
         raise CleanupError(f"No frames could be read from the edited video for '{name}' ({edited_video}).")
     index = media.resample_indices(len(edits), len(job.frames))
-    notes = []
     if len(edits) != len(job.frames):
         notes.append(f"edited video has {len(edits)} frames for {len(job.frames)} plate frames; matched by time")
     fwd, inv = view_processors(job)
@@ -806,12 +862,8 @@ def make_element(  # noqa: PLR0913, PLR0915
     sx, sy = w / job.proxy_size[0], h / job.proxy_size[1]
     n = len(job.frames)
     reach = int(reach) if reach and reach > 0 else auto_reach(box)
-    # What the edit model saw: the crop clip, with the same video compression as its result.
-    sources: list[np.ndarray] = []
-    if extend_to_changes and Path(crop.video).is_file():
-        sources = list(media.read_frames(ffmpeg, crop.video, box.width, box.height))
-        if len(sources) != n:
-            sources = []
+    if not extend_to_changes or len(sources) != n:
+        sources = []
 
     # Pass 1: the matte for every frame (needs neighbours for the temporal hold).
     cores: list[np.ndarray] = []
