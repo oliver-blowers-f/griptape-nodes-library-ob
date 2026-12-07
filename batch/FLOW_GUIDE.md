@@ -31,12 +31,12 @@ Every Griptape workflow is its own Flow task on the shot, and a task's status is
 
 | Item | Value |
 |---|---|
-| Task statuses | `csq` Run In Griptape, `csr` Running In Griptape, `csf` Griptape Failed, plus `rev` Pending Review and `apr` Approved |
+| Task statuses | `csq` Run In Griptape, `csr` Running In Griptape, `csf` Griptape Failed, plus `rev` Pending Review, `apr` Approved and `omt` Omitted (an upstream task set to Omitted is ignored: it doesn't hold up the next task) |
 | Shot fields | **CS Plate Path** `sg_cs_plate_path` (`/path/plate.######.exr`), **CS Colourspace** `sg_cs_colourspace` (blank or `auto` reads the EXR) |
 | Shot frame range | **Head In / Tail Out** (`sg_head_in`, `sg_tail_out`); blank = whole plate |
 | Task fields | **Description** `sg_description` (Cleanup: the client notes as written, e.g. `Please remove the buoys and their ropes`; see Cleanup notes below), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional; the task's total over all its runs, with Nano Banana Pro and LTX Shot Edit at list price because Griptape Cloud reports no cost for them) |
-| Pipeline steps | Denoise, Lens, Key, Roto, Cleanup, Replacement Look, Object Replacement |
-| Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup. **CS Studio - Object Replacement**: Denoise → Lens → Replacement Look → Object Replacement |
+| Pipeline steps | Denoise, Lens, Key, Roto, Cleanup, Replacement Look, Object Replacement, Comp (the Compositing tasks) |
+| Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup. **CS Studio - Object Replacement**: Denoise → Lens → Replacement Look → Object Replacement. Cleanup, Full Prep and Object Replacement end with **Compositing** |
 | Script | `csstudio_batch` (API key on the Mac in `~/.config/csstudio/flow_key`, never in the repo) |
 
 To add CS Studio work to an existing shot, apply one of the templates to it (Shot page → **⋯** →
@@ -178,7 +178,38 @@ black leather instead of brown`.
 
 Limits: shots longer than **241 frames** are refused (LTX's limit; set a shorter Head In / Tail
 Out). One keyframe per object. Only the object, and what changes right next to it, replaces the
-plate; the rest stays the original. A future Compositing task goes after Object Replacement.
+plate; the rest stays the original. Compositing goes after Object Replacement.
+
+## Compositing (the final step)
+
+The **Compositing** task (step Comp, workflow `comp-workflow-v001.py`, node **Comp Regrain**) does
+the recomp a compositor would do in Nuke, with nothing to click:
+
+1. Every upstream **Cleanup** and **Object Replacement** output is read (Cleanup at the bottom,
+   replacements on top). Each element layer is premultiplied and merged, in the EXR's order.
+2. The merged elements go back through the lens with the Lens task's redistort STMap (found from
+   the EXR headers, next to the Lens output) and over the **denoised** plate.
+3. **Regrain**, like DasGrain: the grain is the original plate minus the denoised plate. Its
+   strength against brightness is measured over 10 frames spread through the shot (DasGrain's
+   Analyze). Where the comp changed the plate (a difference of the comp and the denoised plate,
+   x100, clamped, blurred 5: as in a Nuke Difference → Grade → Blur), grain from a sample box is
+   scattered in cells, at the strength the new pixels need. The box is picked automatically: the
+   flattest area the comp doesn't touch. Everywhere else the output is the **original plate**, bit
+   for bit.
+
+To set the box by hand, put DasGrain's box knob values in the task's Description:
+`grain box: 86 918 526 1304 @ 1037` (x y r t in Nuke's y-up pixels, then the frame). The box used is
+in the task's note and the EXR header.
+
+The output EXR: RGB = the final comp, `PLATE`, `GRAIN` (the grain added), `REGRAIN.mask`, and each
+element redistorted (unpremultiplied, as in the prep EXRs). The Nuke script rebuilds the comp from
+the prep EXRs (Shuffle → Premult → Merge → STMap → over the denoised plate) next to a Read of the
+result, for checking or for taking over with DasGrain.
+
+Compositing waits until **all** its upstream tasks are approved. On a shot that only needs
+Cleanup, set its Object Replacement task (and Replacement Look) to **Omitted** and Compositing
+runs on the Cleanup alone (do that before approving the Cleanup; afterwards, set Compositing to
+Run In Griptape yourself). No denoise upstream: no grain is put back (none was taken out).
 
 ## Later: faster triggers
 

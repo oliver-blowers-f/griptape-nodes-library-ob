@@ -66,6 +66,7 @@ class FlowConfig:
         default_factory=lambda: {"queued": "csq", "running": "csr", "done": "rev", "failed": "csf"}
     )
     approved_statuses: list[str] = field(default_factory=lambda: ["apr", "fin"])  # upstream counts as signed off
+    skip_statuses: list[str] = field(default_factory=lambda: ["na", "omt"])  # upstream not needed: ignored
     auto_queue_next: bool = True  # approving a task sets the downstream task(s) to "queued"
     task_map: dict[str, str] = field(default_factory=dict)  # Flow task name or step -> batch task id
     task_description_field: str = "sg_description"
@@ -511,6 +512,20 @@ def absolute_output(template: str, shot_plate: str) -> str:
     return out + os.sep if trailing else out
 
 
+# Batch tasks whose outputs are element EXRs, in the order Compositing merges them (later on top).
+ELEMENT_TASKS = ("cleanup", "replace")
+
+
+def upstream_elements(cfg: FlowConfig, config: rb.Config, outs: list[tuple[dict[str, Any], str]]) -> list[str]:
+    """The upstream outputs that are element EXRs (Cleanup, Object Replacement), in merge order."""
+    found = []
+    for u, out in outs:
+        tid = map_task(u, cfg, config)
+        if tid in ELEMENT_TASKS:
+            found.append((ELEMENT_TASKS.index(tid), out))
+    return [out for _, out in sorted(found, key=lambda x: x[0])]
+
+
 def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Plan:
     cfg = flow.cfg
     jobs: list[Job] = []
@@ -538,13 +553,16 @@ def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Pl
 
         # Input: the upstream task's output, or the shot's plate for the first task in the chain.
         ups = [upstream[u["id"]] for u in (t.get("upstream_tasks") or []) if u["id"] in upstream]
+        ups = [u for u in ups if u.get("sg_status_list") not in cfg.skip_statuses]
+        elements: list[str] = []
         if ups:
             outs = [(u, local_path(u.get(cfg.output_field))) for u in ups]
             missing = [u.get("content") or str(u["id"]) for u, o in outs if not o]
             if missing:
                 rejected.append((t, f"upstream task {', '.join(missing)} has no CS Output yet; run it first"))
                 continue
-            plate = outs[0][1]
+            elements = upstream_elements(cfg, config, outs)
+            plate = elements[0] if elements else outs[0][1]
         else:
             plate = shot_plate
         if not rb.plate_exists(os.path.expanduser(plate)):
@@ -560,6 +578,7 @@ def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Pl
             "tasks": config.tasks[tid].label,
             "task_description": (t.get(cfg.task_description_field) or "").strip(),
             "notes": f"Flow task {t['id']}",
+            "upstream_outputs": ";".join(elements),
             f"{tid}_output": absolute_output(config.output_template(tid), shot_plate),
         }
         jobs.append(Job(t["id"], t.get("content") or "", tid, shot, shot_entity, t["project"], row))
@@ -623,7 +642,7 @@ def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
     for did, d in down.items():
         if d.get("sg_status_list") != "wtg":
             continue
-        if not all(ups.get(u["id"], {}).get("sg_status_list") in cfg.approved_statuses
+        if not all(ups.get(u["id"], {}).get("sg_status_list") in (*cfg.approved_statuses, *cfg.skip_statuses)
                    for u in d.get("upstream_tasks") or []):
             continue
         if _needs_notes(config, d) and not (d.get(cfg.task_description_field) or "").strip():

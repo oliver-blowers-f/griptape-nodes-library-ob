@@ -243,6 +243,29 @@ def test_downstream_without_upstream_output_is_rejected(cfg: fb.FlowConfig, conf
     assert not plan.jobs and "Lens has no CS Output" in plan.rejected[0][1]
 
 
+def test_compositing_gets_every_element_output_in_merge_order(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str, tmp_path: Path
+) -> None:
+    outs = {}
+    for name in ("cleanup", "replace"):
+        d = tmp_path / "prep" / name
+        d.mkdir(parents=True)
+        (d / f"SH010_{name}.1001.exr").write_bytes(b"x")
+        outs[name] = str(d / f"SH010_{name}.####.exr")
+    chain[2].update(sg_status_list="apr", sg_cs_output=outs["cleanup"], downstream_tasks=[{"type": "Task", "id": 6}])
+    chain.append(task(4, "Object Replacement", 10, "SH010", plate, status="apr", output=outs["replace"], down=[6]))
+    chain.append(task(5, "Replacement Look", 10, "SH010", plate, status="omt", down=[6]))  # omitted: not needed here
+    chain.append(task(6, "Compositing", 10, "SH010", plate, status="wtg", up=[4, 3, 5, 2]))
+    chain[1].update(sg_status_list="apr", sg_cs_output=outs["cleanup"])
+    sg = FakeFlow(chain)
+    assert fb.queue_next(fb.Flow(sg, cfg), config) == [6]  # the omitted look task doesn't hold it up
+    flow = fb.Flow(sg, cfg)
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert job.batch_task == "comp"
+    assert job.row["upstream_outputs"] == f"{outs['cleanup']};{outs['replace']}"  # cleanup under, replacement on top
+    assert job.row["plate_path"] == outs["cleanup"]
+
+
 def test_unknown_and_unbuilt_tasks(cfg: fb.FlowConfig, config: rb.Config, plate: str) -> None:
     flow = fb.Flow(FakeFlow([task(1, "Animation", 10, "SH010", plate), task(2, "Key", 10, "SH010", plate)]), cfg)
     plan = fb.build_plan(flow, config, flow.queued_tasks())

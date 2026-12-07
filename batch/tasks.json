@@ -8,7 +8,8 @@
   "default_output": "../prep/{task}/v###/{shot}_{task}.####.exr",
   "defaults": {
     "colourspace": "auto",
-    "redistort_stmap": ""
+    "redistort_stmap": "",
+    "upstream_outputs": ""
   },
   "tasks": {
     "denoise": {
@@ -261,6 +262,41 @@
         "cleanup_missing": "End Flow.missing",
         "cleanup_objects": "End Flow.objects",
         "cleanup_skipped": "End Flow.skipped"
+      }
+    },
+    "comp": {
+      "label": "Compositing",
+      "aliases": [
+        "comp",
+        "compositing",
+        "recomp",
+        "final comp",
+        "regrain"
+      ],
+      "after": [
+        "denoise",
+        "lens_distortion",
+        "cleanup",
+        "replace"
+      ],
+      "workflow": "../workflows/comp-workflow-v001.py",
+      "_help": "The final step. Merges every upstream element EXR (Cleanup first, Object Replacement on top) over the denoised plate, redistorts them through the Lens task's STMap and regrains like DasGrain: the grain is analysed over 10 frames and the sample box is picked automatically (the flattest area the comp doesn't touch). 'grain box: x y r t @ frame' in the Description sets the box by hand (DasGrain's box knob values). Untouched pixels are the original plate, bit for bit. From Flow, {upstream_outputs} is every upstream task's CS Output joined with ';'; in a CSV, list the element EXRs in an upstream_outputs column.",
+      "inputs": {
+        "Start Flow": {
+          "elements": "{upstream_outputs}",
+          "output_file": "{output}",
+          "shot": "{shot}"
+        }
+      },
+      "set": {
+        "Comp Regrain": {
+          "task_description": "{task_description}"
+        }
+      },
+      "publish": {
+        "comp_exr": "End Flow.output_path",
+        "comp_nuke_script": "End Flow.nuke_script",
+        "comp_grain_box": "End Flow.grain_box"
       }
     }
   }

@@ -267,6 +267,17 @@
         "icon": "clapperboard",
         "group": "cleanup"
       }
+    },
+    {
+      "class_name": "CompRegrain",
+      "file_path": "ob_tools/nodes/comp.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Merge the prep elements over the denoised plate, redistort them through the Lens STMap and put the plate's grain back (automatic DasGrain: analyse and sample box)",
+        "display_name": "Comp Regrain",
+        "icon": "layers",
+        "group": "cleanup"
+      }
     }
   ],
   "workflows": [
@@ -275,7 +286,8 @@
     "workflows/cleanup-workflow-v001.py",
     "workflows/cleanup-workflow-v003.py",
     "workflows/replace-look-workflow-v001.py",
-    "workflows/replace-workflow-v001.py"
+    "workflows/replace-workflow-v001.py",
+    "workflows/comp-workflow-v001.py"
   ],
   "widgets": [
     {
