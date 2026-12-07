@@ -35,8 +35,8 @@ Every Griptape workflow is its own Flow task on the shot, and a task's status is
 | Shot fields | **CS Plate Path** `sg_cs_plate_path` (`/path/plate.######.exr`), **CS Colourspace** `sg_cs_colourspace` (blank or `auto` reads the EXR) |
 | Shot frame range | **Head In / Tail Out** (`sg_head_in`, `sg_tail_out`); blank = whole plate |
 | Task fields | **Description** `sg_description` (Cleanup: the client notes as written, e.g. `Please remove the buoys and their ropes`; see Cleanup notes below), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional) |
-| Pipeline steps | Denoise, Lens, Key, Roto, Cleanup |
-| Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup |
+| Pipeline steps | Denoise, Lens, Key, Roto, Cleanup, Replacement Look, Object Replacement |
+| Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup. **CS Studio - Object Replacement**: Denoise → Lens → Replacement Look → Object Replacement |
 | Script | `csstudio_batch` (API key on the Mac in `~/.config/csstudio/flow_key`, never in the repo) |
 
 To add CS Studio work to an existing shot, apply one of the templates to it (Shot page → **⋯** →
@@ -156,6 +156,29 @@ agent writes these itself when it sees attached parts.
 SAM 3 weights (`facebook/sam3`, gated on Hugging Face, ~3.4 GB) are cached in
 `~/.cache/huggingface`; the node only asks for Griptape's `HF_TOKEN` if they're missing. To go
 back, point `cleanup` in `tasks.json` at `cleanup-workflow-v002.py`.
+
+## Object replacement (two tasks: approve the look, then the shot)
+
+For a change to an object rather than a removal: a colour, a material, a logo, a prop swapped.
+Put the client's note in the **Replacement Look** task's Description, e.g. `Change the boot to
+black leather instead of brown`.
+
+1. **Replacement Look** (workflow `replace-look-workflow-v001.py`). The notes agent writes one
+   `name: prompt | change` line per object (`boot: brown leather boot | change the boot to black
+   leather instead of brown`); exact lines like that also work. SAM 3 masks each object, a crop is
+   cut around it in one of Nano Banana's aspect ratios (so nothing is stretched), and **Nano Banana
+   Pro** (`gemini-3-pro-image`, 2K) edits one still of the crop: the frame where the object is
+   biggest. The output is a few EXR frames (one per still) with each look comped over the plate,
+   same layers as cleanup, plus `look.json` beside them. Review that Version; approve it or run
+   the task again (a new still each time).
+2. **Object Replacement** (workflow `replace-workflow-v001.py`), downstream of the look. Its input
+   is the approved look output. **LTX Shot Edit** gets each object's crop clip (at most 1920x1080,
+   20-30 fps) with the approved still as its one keyframe, at that frame's time, and carries the
+   change through the shot. Elements, the layered EXR and the Nuke script are made as for cleanup.
+
+Limits: shots longer than **241 frames** are refused (LTX's limit; set a shorter Head In / Tail
+Out). One keyframe per object. Only the object, and what changes right next to it, replaces the
+plate; the rest stays the original. A future Compositing task goes after Object Replacement.
 
 ## Later: faster triggers
 

@@ -104,21 +104,27 @@ def _ssl_context(ca_certs: str = "") -> ssl.SSLContext:
     return ssl.create_default_context(cafile=ca or None)
 
 
-def fetch_credits(generation_id: str, key: str, *, base: str = CLOUD_BASE, ca_certs: str = "",
-                  timeout: float = 30.0) -> float | None:
+def fetch_credits(
+    generation_id: str, key: str, *, base: str = CLOUD_BASE, ca_certs: str = "", timeout: float = 30.0
+) -> float | None:
     """The provider's cost for one generation, in credits, or None if the result has none."""
     req = urllib.request.Request(
         f"{base.rstrip('/')}/api/proxy/v2/generations/{generation_id}/result",
         headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(ca_certs)) as r:  # noqa: S310 - fixed https host
-        data = json.loads(r.read().decode())
+        body = r.read()
+    try:
+        data = json.loads(body.decode())
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None  # some models (LTX, Nano Banana) return the file itself here, with no cost
     cost = data.get("cost") if isinstance(data, dict) else None
     return float(cost) if isinstance(cost, (int, float)) else None
 
 
-def job_cost(log: str | Path, *, key: str = "", usd_per_credit: float = 0.01, ca_certs: str = "",
-             fetch=fetch_credits) -> JobCost:  # noqa: ANN001 - injectable for tests
+def job_cost(
+    log: str | Path, *, key: str = "", usd_per_credit: float = 0.01, ca_certs: str = "", fetch=fetch_credits
+) -> JobCost:  # noqa: ANN001 - injectable for tests
     """Find the job's paid generations in its log and price them. Never raises: a generation whose
     cost can't be read is listed with credits=None and the reason."""
     out = JobCost(usd_per_credit=usd_per_credit)

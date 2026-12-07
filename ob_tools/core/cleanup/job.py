@@ -1090,6 +1090,8 @@ def make_element(  # noqa: PLR0913, PLR0915
     before this one took (their hard mattes, grown by `grow`): those elements sit under this one in
     the comp, and this edit still shows those objects, so it would paste them back.
     """
+    if job.mode == "replace":
+        min_change = 0.0  # replacement changes every part of the mask (both boots), so keep them all
     crop, stack = _load_crop(job, name)
     box = masks.Box(*crop.box)
     out_w, out_h, n_edit = media.probe_size(ffprobe, edited_video)

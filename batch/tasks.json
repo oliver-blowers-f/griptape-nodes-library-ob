@@ -93,6 +93,93 @@
         "lens_json": "End Flow.lens_json"
       }
     },
+    "replace_look": {
+      "label": "Replacement Look",
+      "aliases": [
+        "replacement look",
+        "replace look",
+        "look",
+        "object replacement look",
+        "look dev"
+      ],
+      "after": [
+        "denoise",
+        "lens_distortion"
+      ],
+      "workflow": "../workflows/replace-look-workflow-v001.py",
+      "_help": "Object replacement, step 1. Client notes go in task_description, e.g. 'Change the boot to black leather instead of brown'. A Claude vision agent turns them into 'name: prompt | change' lines (exact lines also work); SAM 3 masks each object, Nano Banana Pro edits one still of a crop around it, and the output is a few EXR frames (one per still) with each look comped over the plate, plus look.json. Approve this Version, then run Object Replacement on the shot. Shots longer than 241 frames are refused (LTX's limit).",
+      "inputs": {
+        "Start Flow": {
+          "plate": "{plate}",
+          "task_description": "{task_description}",
+          "shot": "{shot}",
+          "output_file": "{output}"
+        }
+      },
+      "set": {
+        "Cleanup Brief": {
+          "input_colorspace": "{colourspace}",
+          "start_frame": {
+            "$frame_index": "{plate}",
+            "first": "{first_frame}"
+          },
+          "max_frames": {
+            "$frame_count": "{plate}",
+            "first": "{first_frame}",
+            "last": "{last_frame}"
+          }
+        },
+        "Cleanup Prep": {
+          "input_colorspace": "{colourspace}",
+          "redistort_stmap": "{redistort_stmap}",
+          "start_frame": {
+            "$frame_index": "{plate}",
+            "first": "{first_frame}"
+          },
+          "max_frames": {
+            "$frame_count": "{plate}",
+            "first": "{first_frame}",
+            "last": "{last_frame}"
+          }
+        }
+      },
+      "publish": {
+        "replace_look_exr": "End Flow.output_path",
+        "replace_look_elements": "End Flow.elements",
+        "replace_look_missing": "End Flow.missing",
+        "replace_look_objects": "End Flow.objects",
+        "replace_look_skipped": "End Flow.skipped"
+      }
+    },
+    "replace": {
+      "label": "Object Replacement",
+      "aliases": [
+        "object replacement",
+        "replacement",
+        "replace",
+        "object replace"
+      ],
+      "after": [
+        "denoise",
+        "lens_distortion",
+        "replace_look"
+      ],
+      "workflow": "../workflows/replace-workflow-v001.py",
+      "_help": "Object replacement, step 2. Its input must be an approved Replacement Look output (look.json sits beside it); the Flow task must depend on the Replacement Look task. LTX Shot Edit carries each object's look still through its crop clip; elements, layered EXR and Nuke script as for cleanup.",
+      "inputs": {
+        "Start Flow": {
+          "plate": "{plate}",
+          "shot": "{shot}",
+          "output_file": "{output}"
+        }
+      },
+      "publish": {
+        "replace_exr": "End Flow.output_path",
+        "replace_nuke_script": "End Flow.nuke_script",
+        "replace_elements": "End Flow.elements",
+        "replace_missing": "End Flow.missing"
+      }
+    },
     "key": {
       "label": "Key",
       "aliases": [

@@ -119,7 +119,7 @@ async def build_workflow() -> None:
             await GriptapeNodes.ahandle_request(CreateConnectionRequest(source_node_name=node9_name, source_parameter_name='exec_out', target_node_name=node10_name, target_parameter_name='exec_in', initial_setup=True))
             await GriptapeNodes.ahandle_request(CreateConnectionRequest(source_node_name=node9_name, source_parameter_name='video_url', target_node_name=node10_name, target_parameter_name='edited_video', initial_setup=True))
             await GriptapeNodes.ahandle_request(CreateConnectionRequest(source_node_name=node17_name, source_parameter_name='job_path', target_node_name=node10_name, target_parameter_name='job', initial_setup=True))
-            await GriptapeNodes.ahandle_request(CreateConnectionRequest(source_node_name=node17_name, source_parameter_name='name', target_node_name=node10_name, target_parameter_name='item', initial_setup=True))
+            await GriptapeNodes.ahandle_request(CreateConnectionRequest(source_node_name=node17_name, source_parameter_name='item_out', target_node_name=node10_name, target_parameter_name='item', initial_setup=True))
             with GriptapeNodes.ContextManager().node(node9_name):
                 await GriptapeNodes.ahandle_request(SetParameterValueRequest(parameter_name='api_key_provider', node_name=node9_name, value=decode_value(top_level_unique_values_dict['fcbcf165908dd18a9e49f7ff27810176']), initial_setup=True, is_output=False))
                 await GriptapeNodes.ahandle_request(SetParameterValueRequest(parameter_name='timeout', node_name=node9_name, value=decode_value(top_level_unique_values_dict['284b7e6d788f363f910f7beb1910473e']), initial_setup=True, is_output=False))

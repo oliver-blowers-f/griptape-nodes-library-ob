@@ -836,34 +836,21 @@ class CleanupEditItem(_CleanupNode):
                 tooltip="Object replacement: the still to edit (the crop at the frame where the object is biggest).",
                 allowed_modes=_OUT,
             )
-            Parameter(
-                name="still_images",
-                type="list",
-                output_type="list",
-                default_value=[],
-                tooltip="The still as a list, for an image model's input images.",
-                allowed_modes=_OUT,
-            )
             ParameterString(
                 name="aspect_ratio",
                 default_value="",
                 tooltip="The crop's aspect ratio, for the image model (e.g. 16:9).",
                 allowed_modes=_OUT,
             )
-            Parameter(
-                name="keyframe_images",
-                type="list",
-                output_type="list",
-                default_value=[],
-                tooltip="The approved look still, for LTX Shot Edit's keyframe images.",
+            ParameterImage(
+                name="look_image",
+                tooltip="The approved look still, for LTX Shot Edit's keyframe image.",
                 allowed_modes=_OUT,
             )
-            Parameter(
-                name="keyframe_times",
-                type="list",
-                output_type="list",
-                default_value=[],
-                tooltip="When the still is in the clip (seconds), for LTX Shot Edit's keyframe times.",
+            ParameterFloat(
+                name="keyframe_time",
+                default_value=0.0,
+                tooltip="When the still is in the clip (seconds), for LTX Shot Edit's keyframe time.",
                 allowed_modes=_OUT,
             )
         self.add_node_element(group)
@@ -886,14 +873,12 @@ class CleanupEditItem(_CleanupNode):
         self._out("item_out", item)
         still = str(item.get("still") or "")
         if still:
-            art = ImageUrlArtifact(value=still, name=Path(still).name)
-            self._out("still", art)
-            self._out("still_images", [art])
+            self._out("still", ImageUrlArtifact(value=still, name=Path(still).name))
             self._out("aspect_ratio", str(item.get("aspect") or ""))
-        looks = [str(p) for p in item.get("keyframe_images") or []]
-        if looks:
-            self._out("keyframe_images", [ImageUrlArtifact(value=p, name=Path(p).name) for p in looks])
-            self._out("keyframe_times", [float(t) for t in item.get("keyframe_times") or [0.0]])
+            self._out("keyframe_time", float(item.get("keyframe_time") or 0.0))
+        look = str(item.get("look_still") or "")
+        if look:
+            self._out("look_image", ImageUrlArtifact(value=look, name=Path(look).name))
         tile = f" (tile {int(item['tile']) + 1} of {item.get('tiles')})" if item.get("tile") is not None else ""
         self._ok(f"{item['name']}{tile}: {item.get('edit_prompt')}")
 

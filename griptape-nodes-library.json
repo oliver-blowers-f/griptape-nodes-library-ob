@@ -234,13 +234,48 @@
         "icon": "merge",
         "group": "cleanup"
       }
+    },
+    {
+      "class_name": "ReplaceLook",
+      "file_path": "ob_tools/nodes/replace.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Keep an object's edited still (its new look), sized exactly for LTX Shot Edit",
+        "display_name": "Replace Look",
+        "icon": "image",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "ReplaceLookMerge",
+      "file_path": "ob_tools/nodes/replace.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Comp each object's new look over its plate frame for approval, and write look.json for the video pass",
+        "display_name": "Replace Look Merge",
+        "icon": "layers",
+        "group": "cleanup"
+      }
+    },
+    {
+      "class_name": "ReplaceVideoPrep",
+      "file_path": "ob_tools/nodes/replace.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Start object replacement from an approved look: one item per object for LTX Shot Edit",
+        "display_name": "Replace Video Prep",
+        "icon": "clapperboard",
+        "group": "cleanup"
+      }
     }
   ],
   "workflows": [
     "workflows/denoise-exr-griptape-workflow-v002.py",
     "workflows/lens-undistort-workflow-v001.py",
     "workflows/cleanup-workflow-v001.py",
-    "workflows/cleanup-workflow-v003.py"
+    "workflows/cleanup-workflow-v003.py",
+    "workflows/replace-look-workflow-v001.py",
+    "workflows/replace-workflow-v001.py"
   ],
   "widgets": [
     {

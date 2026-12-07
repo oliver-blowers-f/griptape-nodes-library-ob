@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from fractions import Fraction
 from pathlib import Path
 
@@ -140,6 +141,31 @@ def read_look(look_output: str) -> dict:
     )
 
 
+_KEEP = {".json", ".npz", ".png"}
+_FRESH = {"element.json", cj.TILE_EDITS}
+
+
+def _move_job(job: cj.Job, work: Path) -> None:
+    """Give the video pass its own work folder beside its output, so it never writes into the
+    approved look's folder. Each object's crop record, masks and stills are copied; the crop clips
+    stay where they are (crop.json points at them)."""
+    old = Path(job.work_dir)
+    if old.resolve() == work.resolve():
+        return
+    for o in job.objects:
+        src, dst = old / o["name"], work / o["name"]
+        if not src.is_dir():
+            continue
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in src.iterdir():
+            if f.is_file() and f.suffix in _KEEP and f.name not in _FRESH:
+                shutil.copy2(f, dst / f.name)
+        for f in _FRESH:  # not an older run's element
+            (dst / f).unlink(missing_ok=True)
+    job.work_dir = str(work)
+    job.job_path = str(work / cj.JOB_FILE)
+
+
 def video_items(
     look_output: str, output_pattern: str, shot: str = ""
 ) -> tuple[cj.Job, list[dict], list[tuple[str, str]]]:
@@ -151,6 +177,7 @@ def video_items(
         stem = shot or job.shot or "shot"
         output_pattern = str(Path(job.plate).parent.parent / "replace" / f"{stem}_replace.####.exr")
     pattern, work = cj.output_and_work_dir(job.plate, output_pattern, shot or job.shot)
+    _move_job(job, work)
     job.output_pattern = pattern
     job.nuke_script = str(work.parent / f"{work.name.removeprefix('_work_')}.nk")
     job.save()
@@ -162,15 +189,7 @@ def video_items(
         if not entry or not Path(entry["still"]).is_file():
             failed.append((item["name"], "no approved look still"))
             continue
-        (job.object_dir(item["name"]) / "element.json").unlink(missing_ok=True)  # not an older run's element
-        ready.append(
-            item
-            | {
-                "look_still": entry["still"],
-                "keyframe_images": [entry["still"]],
-                "keyframe_times": [float(entry["keyframe_time"])],
-            }
-        )
+        ready.append(item | {"look_still": entry["still"], "keyframe_time": float(entry["keyframe_time"])})
     for name in look.get("missing") or []:
         if all(n != name for n, _ in failed):
             failed.append((name, "no look in the approved Replacement Look"))
