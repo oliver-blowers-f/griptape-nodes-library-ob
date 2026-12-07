@@ -80,16 +80,12 @@ def solve_2dweighted_lstsq_qr(
     else:
         WAs = As if mask is None else As * mask[..., None, None]
         Wbs = bs if mask is None else bs * mask[..., None]
-    results = torch.linalg.lstsq(
-        WAs.flatten(-3, -2), Wbs.flatten(-2, -1), driver="gels"
-    )
+    results = torch.linalg.lstsq(WAs.flatten(-3, -2), Wbs.flatten(-2, -1), driver="gels")
     info = torch.where(results.solution.isfinite().all(dim=-1), 0, 1)
     return results.solution, info
 
 
-def cxcy_and_pix_ar_from_rays(
-    im_coords: Tensor, rays: Tensor
-) -> tuple[Tensor, Tensor, Tensor]:
+def cxcy_and_pix_ar_from_rays(im_coords: Tensor, rays: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """Estimate the principal point and pixel aspect ratio (f_y/f_x) from a set of rays.
 
     This function works for (radial) camera models whose projection function has the form:
@@ -149,9 +145,7 @@ def cxcy_from_rays(im_coords: Tensor, rays: Tensor) -> tuple[Tensor, Tensor]:
     return cxcy_sol, info
 
 
-def pixel_aspect_ratio_from_rays(
-    im_coords: Tensor, rays: Tensor, cxcy: Tensor
-) -> Tensor:
+def pixel_aspect_ratio_from_rays(im_coords: Tensor, rays: Tensor, cxcy: Tensor) -> Tensor:
     """Compute the pixel aspect ratio f_x/f_y from a set of rays.
 
     This method estimates the pixel aspect ratio (f_x/f_y) for radial camera models

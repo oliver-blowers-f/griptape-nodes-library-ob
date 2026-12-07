@@ -54,11 +54,7 @@ class DINOv2(nn.Module):
                 f"Number of trainable blocks: {num_trainable_blocks}, exceeds the total"
                 f" number of blocks: {len(self.model.blocks)}, or is less than -1."
             )
-        num_trainable_blocks = (
-            len(self.model.blocks)
-            if num_trainable_blocks == -1
-            else num_trainable_blocks
-        )
+        num_trainable_blocks = len(self.model.blocks) if num_trainable_blocks == -1 else num_trainable_blocks
 
         # freeze mask token, only used in DINOv2's training
         self.model.mask_token.requires_grad_(False)
@@ -77,9 +73,7 @@ class DINOv2(nn.Module):
         elif isinstance(intermediate_layers, int):
             # extract the output of the last n blocks
             total_blocks = len(self.model.blocks)
-            self.out_index = list(
-                range(total_blocks - intermediate_layers, total_blocks)
-            )
+            self.out_index = list(range(total_blocks - intermediate_layers, total_blocks))
         else:
             self.out_index = intermediate_layers
         assert len(self.out_index) == 4, "Only 4 intermediate layers are supported."
@@ -123,10 +117,6 @@ class DINOv2(nn.Module):
 
         p = self.patch_size
         outputs = [
-            out[:, 1:]
-            .reshape(b, h // p, w // p, self.embed_dim)
-            .permute(0, 3, 1, 2)
-            .contiguous()
-            for out in outputs
+            out[:, 1:].reshape(b, h // p, w // p, self.embed_dim).permute(0, 3, 1, 2).contiguous() for out in outputs
         ]
         return {"outputs": outputs, "class_tokens": class_tokens}

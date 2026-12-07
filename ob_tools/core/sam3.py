@@ -328,6 +328,174 @@ def despeckle(
     return out, removed
 
 
+def prompt_parts(prompt: str) -> list[str]:
+    """'metal camera dolly track + wooden block' -> ['metal camera dolly track', 'wooden block']: the
+    object's main prompt first, then parts of it that look different (SAM 3 finds simple single-thing
+    nouns best: the track prompt missed the pale wooden blocks under the rails on PINE_0040)."""
+    return [t for t in (text_prompt(x) for x in str(prompt or "").split("+")) if t]
+
+
+def attached(main: np.ndarray, part: np.ndarray, near: int) -> tuple[np.ndarray, int]:
+    """The blobs of `part` that touch `main` (grown by `near` px), frame by frame: a part of a
+    structure is attached to it, so a match elsewhere (firewood for 'wooden block') is dropped.
+    Returns (kept part masks, blobs dropped)."""
+    from ob_tools.core.cleanup import masks as mk  # noqa: PLC0415
+
+    out = np.zeros_like(part, dtype=bool)
+    dropped = 0
+    for i, frame in enumerate(part):
+        if not frame.any():
+            continue
+        if not main[i].any():
+            dropped += 1
+            continue
+        zone = mk.dilate(main[i], near) >= 0.5 if near > 0 else main[i]
+        for blob in mk.components(frame):
+            if (blob & zone).any():
+                out[i] |= blob
+            else:
+                dropped += 1
+    return out, dropped
+
+
+def segment_parts(frames: np.ndarray, prompt: str, *, near: int = 12, **kwargs: object) -> Segmentation:
+    """segment_video for a prompt that may list parts ('main + part + part'). With one prompt this
+    is exactly segment_video. Each part is segmented on its own and only its blobs touching the main
+    prompt's mask (within `near` px) are added to it. An object whose main prompt finds nothing has
+    no mask, whatever its parts find."""
+    parts = prompt_parts(prompt)
+    if len(parts) <= 1:
+        return segment_video(frames, prompt, **kwargs)  # type: ignore[arg-type]
+    main = segment_video(frames, parts[0], **kwargs)  # type: ignore[arg-type]
+    if not main.object_ids:
+        main.note = f"{main.note}; parts not searched" if main.note else "parts not searched"
+        return main
+    masks = main.masks.copy()
+    notes = [main.note] if main.note else []
+    for part in parts[1:]:
+        seg = segment_video(frames, part, **kwargs)  # type: ignore[arg-type]
+        if not seg.object_ids:
+            notes.append(f"'{part}': found nothing")
+            continue
+        kept, dropped = attached(main.masks, seg.masks, near)
+        on = int(kept.reshape(len(kept), -1).any(axis=1).sum())
+        text = f"'{part}': added on {on}/{len(kept)} frames"
+        if dropped:
+            text += f", left out {dropped} match(es) away from the '{parts[0]}'"
+        notes.append(text)
+        masks |= kept
+    return Segmentation(
+        masks=masks,
+        instances=main.instances,
+        scores=main.scores,
+        object_ids=main.object_ids,
+        note="; ".join(notes),
+    )
+
+
+SAM_INPUT_SIZE = 1008  # SAM 3 resizes every frame to 1008 x 1008 before it looks at it
+
+
+def refine_box(
+    masks: np.ndarray, *, pad: float = 0.25, min_side: int = 128, min_gain: float = 1.3
+) -> tuple[int, int, int, int] | None:
+    """(x0, y0, x1, y1) of the area to look at again for `refine`: the object's box over the whole
+    shot, padded by `pad` of its size. None when that box isn't at least `min_gain` times smaller
+    than the frame on its longer side (SAM 3 would see it at about the same resolution)."""
+    n, h, w = masks.shape
+    if not masks.any():
+        return None
+    ys = np.flatnonzero(masks.any(axis=(0, 2)))
+    xs = np.flatnonzero(masks.any(axis=(0, 1)))
+    bw, bh = xs[-1] + 1 - xs[0], ys[-1] + 1 - ys[0]
+    cw = min(w, max(min_side, int(np.ceil(bw * (1 + 2 * pad)))))
+    ch = min(h, max(min_side, int(np.ceil(bh * (1 + 2 * pad)))))
+    if max(w, h) / max(cw, ch) < min_gain:
+        return None
+    cx, cy = (xs[0] + xs[-1] + 1) / 2, (ys[0] + ys[-1] + 1) / 2
+    x0 = min(max(0, int(round(cx - cw / 2))), w - cw)
+    y0 = min(max(0, int(round(cy - ch / 2))), h - ch)
+    return x0, y0, x0 + cw, y0 + ch
+
+
+def merge_refined(
+    coarse: np.ndarray, fine: np.ndarray, box: tuple[int, int, int, int], *, near: int = 4, max_ratio: float = 2.0
+) -> tuple[np.ndarray, int]:
+    """Add the close-up pass to the full-frame masks. Per frame, the fine mask's blobs that touch the
+    coarse mask (within `near` px) are added to it; nothing is taken away, since a close-up can miss
+    parts the first pass had (it dropped the dark end cap of a buoy on PINE_0020). A frame is left
+    as it was when the close-up's area is more than `max_ratio` times the coarse one (it found
+    something else). Returns (masks, frames that gained pixels)."""
+    x0, y0, x1, y1 = box
+    out = coarse.copy()
+    inner = coarse[:, y0:y1, x0:x1]
+    kept, _ = attached(inner, fine, near)
+    grown = 0
+    for i in range(len(coarse)):
+        a, b = int(inner[i].sum()), int(kept[i].sum())
+        if a == 0 or b == 0 or b > max_ratio * a:
+            continue
+        added = kept[i] & ~inner[i]
+        if added.any():
+            out[i, y0:y1, x0:x1] |= added
+            grown += 1
+    return out, grown
+
+
+def refine(frames: np.ndarray, seg: Segmentation, prompt: str, **kwargs: object) -> tuple[np.ndarray, str]:
+    """Look again at the object close up: crop every frame to the object's box (see refine_box) and
+    run SAM 3 on that, so the object fills more of SAM 3's 1008 px input, and add what it finds
+    touching the first mask (thin parts it missed). It never takes mask away. Runs on the same proxy frames, so it costs a second SAM 3
+    pass and nothing else. The position word is not used again: only blobs touching the first
+    mask are kept, so the instance stays the same. Returns (masks, note)."""
+    _, h, w, _ = frames.shape
+    box = refine_box(seg.masks)
+    if box is None:
+        return (
+            seg.masks,
+            "refine skipped: the object fills most of the frame, so a close-up wouldn't see it any sharper",
+        )
+    x0, y0, x1, y1 = box
+    crop = np.ascontiguousarray(frames[:, y0:y1, x0:x1])
+    kwargs = {**kwargs, "by_position": False, "max_instances": 0}
+    fine = segment_parts(crop, prompt, **kwargs)
+    if not fine.object_ids:
+        return seg.masks, "refine found nothing close up; kept the first mask"
+    out, refined = merge_refined(seg.masks, fine.masks, box)
+    gain = max(w, h) / max(x1 - x0, y1 - y0)
+    return (
+        out,
+        f"refined close up on {refined}/{len(out)} frames ({x1 - x0}x{y1 - y0} crop, {gain:.1f}x sharper for SAM 3)",
+    )
+
+
+def smooth(masks: np.ndarray, radius: int = 1, *, max_loss: float = 0.3) -> tuple[np.ndarray, int]:
+    """Steady the mask over time: each pixel takes the majority over the `radius` frames either side,
+    so a hole or an extra bit that lasts a frame or so goes. A frame keeps its own mask where the vote
+    would leave it more than `max_loss` smaller than the frames around it (the object moved further
+    than half its size in a frame, so its neighbours don't overlap it).
+    Returns (masks, frames changed)."""
+    src = np.asarray(masks, dtype=bool)
+    n = len(src)
+    if radius <= 0 or n < 3:  # noqa: PLR2004
+        return src.copy(), 0
+    counts = np.concatenate([np.zeros((1, *src.shape[1:]), np.int32), np.cumsum(src, axis=0, dtype=np.int32)])
+    out = src.copy()
+    changed = 0
+    for i in range(n):
+        lo, hi = max(0, i - radius), min(n, i + radius + 1)
+        votes = counts[hi] - counts[lo]
+        voted = (votes * 2 > (hi - lo)) | ((votes * 2 == (hi - lo)) & src[i])  # a tie (at the ends) keeps it
+        around = [int(src[k].sum()) for k in range(lo, hi) if k != i]
+        typical = min(int(src[i].sum()), int(np.median(around)))
+        if int(voted.sum()) < (1 - max_loss) * typical:
+            continue
+        if not np.array_equal(voted, src[i]):
+            out[i] = voted
+            changed += 1
+    return out, changed
+
+
 def write_mask_video(ffmpeg: str, path: str | Path, masks: np.ndarray, fps: Fraction | float) -> Path:
     """White-on-black MP4 of the masks (what Cleanup Crop reads; >= 50% grey counts as mask)."""
     n, h, w = masks.shape

@@ -22,9 +22,7 @@ class SimplePinhole(Pinhole):
     PARAMS_IDX = {"f": 0, "cx": 1, "cy": 2}
     num_k = 0  # no distortion
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Since the focal length is overconstrained by 2 observations, we compute it by
@@ -45,11 +43,9 @@ class SimplePinhole(Pinhole):
             (..., 3) fitted intrinsic parameters: f, cx, cy.
         """
         eps = torch.finfo(bearings.dtype).eps
-        assert (
-            self.get_min_sample_size(cxcy is not None)
-            == im_coords.shape[-2]
-            == bearings.shape[-2]
-        ), "Input shapes do not match the minimal sample size."
+        assert self.get_min_sample_size(cxcy is not None) == im_coords.shape[-2] == bearings.shape[-2], (
+            "Input shapes do not match the minimal sample size."
+        )
 
         if cxcy is None:
             # estimate focal via the Schur complement of the corresponding linear system

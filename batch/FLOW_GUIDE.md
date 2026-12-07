@@ -139,6 +139,20 @@ An object SAM 3 can't find is left out of the comp (and listed as missing) inste
 shot. Position words pick one instance: "left orange buoy" keeps the leftmost buoy when SAM 3
 finds several. If nothing scores 0.5, instances scoring 0.3 or more are used and the node says so.
 
+**Parts of one structure** that look different go after `+` on the same line:
+`track: metal camera dolly track + wooden block`. Each part is searched on its own and kept only
+where it touches the main mask, so firewood elsewhere isn't taken for a "wooden block". The notes
+agent writes these itself when it sees attached parts.
+
+**Optional settings, all off by default** (set them on the node in the graph, or per run with
+`set` in a job file, e.g. `{"Cleanup Crop": {"max_tiles": 2}}`):
+
+| Node | Setting | What it does | Cost |
+|---|---|---|---|
+| Video Mask (SAM 3) | `refine` | Crops to the object, runs SAM 3 again close up and adds what it finds touching the mask (thin bits the first pass missed). Never removes mask. Skipped when the object fills most of the frame. Small gain on PINE_0020 (+3% on a rope). | about 2x SAM time, free |
+| Video Mask (SAM 3) | `smooth_frames` (0-3) | Each pixel takes the majority over that many frames either side: one-frame holes and extra bits go. Frames where the object moves fast keep their own mask. | free |
+| Cleanup Crop | `max_tiles` (1-4) | A crop the edit model would shrink (e.g. the PINE_0040 track, 1920x768 sent at 1408x544) is cut into overlapping tiles sent at full resolution, edited one by one, and joined in Cleanup Element. Tiles with no mask aren't sent. | one paid edit per tile |
+
 SAM 3 weights (`facebook/sam3`, gated on Hugging Face, ~3.4 GB) are cached in
 `~/.cache/huggingface`; the node only asks for Griptape's `HF_TOKEN` if they're missing. To go
 back, point `cleanup` in `tasks.json` at `cleanup-workflow-v002.py`.

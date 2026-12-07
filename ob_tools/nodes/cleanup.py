@@ -178,8 +178,15 @@ class CleanupBrief(_CleanupNode):
                 name="instructions",
                 default_value=brief.INSTRUCTIONS,
                 multiline=True,
-                tooltip="The agent's prompt. {notes}, {shot} and {frames} are filled in.",
+                tooltip="The agent's prompt. {notes}, {shot} and {frames} are filled in. Left as it is, mode 'replace' uses the object replacement prompt instead.",
                 allowed_modes=_IN,
+            )
+            ParameterString(
+                name="mode",
+                default_value="cleanup",
+                tooltip="cleanup: remove objects. replace: object replacement (change an object's look; lines are 'name: prompt | change').",
+                allowed_modes=_IN,
+                traits={Options(choices=["cleanup", "replace"])},
             )
         self.add_node_element(settings)
         self.add_parameter(
@@ -217,6 +224,8 @@ class CleanupBrief(_CleanupNode):
                 max_frames=int(self.get_parameter_value("max_frames") or 0),
             )
             template = self._str("instructions") or brief.INSTRUCTIONS
+            if template.strip() == brief.INSTRUCTIONS.strip():
+                template = brief.MODES.get(self._str("mode") or "cleanup", brief.INSTRUCTIONS)
             prompt = template.replace("{notes}", notes).replace("{shot}", self._str("shot") or "this shot")
             prompt = prompt.replace("{frames}", ", ".join(str(f) for f in frames))
         except (brief.BriefError, cj.CleanupError, ValueError, OSError) as e:
@@ -247,6 +256,15 @@ class CleanupBriefCheck(_CleanupNode):
         )
         self.add_parameter(
             ParameterString(
+                name="mode",
+                default_value="cleanup",
+                tooltip="cleanup: remove objects. replace: object replacement (change an object's look; lines are 'name: prompt | change').",
+                allowed_modes=_IN,
+                traits={Options(choices=["cleanup", "replace"])},
+            )
+        )
+        self.add_parameter(
+            ParameterString(
                 name="task_description",
                 default_value="",
                 multiline=True,
@@ -271,6 +289,8 @@ class CleanupBriefCheck(_CleanupNode):
         try:
             description, skipped = brief.read_reply(str(reply or ""))
             cj.parse_objects(description)  # the same check Cleanup Prep makes
+            if self._str("mode") == "replace":
+                brief.check_changes(description)
         except (brief.BriefError, ValueError) as e:
             self._fail(str(e))
             return
@@ -367,6 +387,13 @@ class CleanupPrep(_CleanupNode):
                 allowed_modes=_IN,
                 traits={Options(choices=list(cj.combine.COMPRESSION))},
             )
+            ParameterString(
+                name="mode",
+                default_value="cleanup",
+                tooltip="cleanup: remove objects. replace: object replacement (change an object's look; lines are 'name: prompt | change').",
+                allowed_modes=_IN,
+                traits={Options(choices=["cleanup", "replace"])},
+            )
             ParameterBool(
                 name="redo_all",
                 default_value=False,
@@ -442,7 +469,12 @@ class CleanupPrep(_CleanupNode):
                 proxy_width=int(self.get_parameter_value("proxy_width") or 1280),
                 shot=self._str("shot"),
                 redistort_stmap=coerce_path(self.get_parameter_value("redistort_stmap")),
-                edit_prompt=self._str("edit_prompt"),
+                edit_prompt=(
+                    ""
+                    if self._str("mode") == "replace" and self._str("edit_prompt") == cj.DEFAULT_EDIT_PROMPT.strip()
+                    else self._str("edit_prompt")
+                ),
+                mode=self._str("mode") or "cleanup",
                 pixel_type=self._str("pixel_type") or "HALF",
                 compression=self._str("compression") or "ZIP",
             )
@@ -496,7 +528,10 @@ class CleanupObject(_CleanupNode):
         )
         self.add_parameter(
             ParameterString(
-                name="prompt", default_value="", tooltip="What to segment, for the mask node: lower case and ending in '.', as Grounding DINO expects.", allowed_modes=_OUT
+                name="prompt",
+                default_value="",
+                tooltip="What to segment, for the mask node: lower case and ending in '.', as Grounding DINO expects.",
+                allowed_modes=_OUT,
             )
         )
         self.add_parameter(
@@ -591,6 +626,14 @@ class CleanupCrop(_CleanupNode):
                 tooltip="Refuse an object whose mask covers more than this fraction of the frame on a typical frame: the prompt has probably found the background (e.g. the water). 0 = no limit.",
                 allowed_modes=_IN,
             )
+            ParameterInt(
+                name="max_tiles",
+                default_value=1,
+                min_val=1,
+                max_val=4,
+                tooltip="Split a big crop (one the edit model would shrink, e.g. a long track) into up to this many overlapping tiles, each edited at full resolution and joined again in Cleanup Element. Sharper fill on wide crops. Each tile is its own paid edit. 1 = off.",
+                allowed_modes=_IN,
+            )
         self.add_node_element(settings)
         self.add_parameter(
             ParameterVideo(name="video", tooltip="Cropped plate clip for the edit model.", allowed_modes=_OUT)
@@ -647,6 +690,7 @@ class CleanupCrop(_CleanupNode):
                 max_edit_size=int(self.get_parameter_value("max_edit_size") or 1920),
                 max_seconds=float(self.get_parameter_value("max_seconds") or 15.0),
                 max_mask_fraction=_float_or(self.get_parameter_value("max_mask_fraction"), 0.25),
+                max_tiles=int(self.get_parameter_value("max_tiles") or 1),
             )
         except (cj.CleanupError, ValueError) as e:
             self._fail(str(e))
@@ -770,10 +814,59 @@ class CleanupEditItem(_CleanupNode):
             ParameterVideo(name="mask_video", tooltip="The object's mask over the crop.", allowed_modes=_OUT)
         )
         self.add_parameter(
-            ParameterString(name="edit_prompt", default_value="", tooltip="Instruction for the edit model.", allowed_modes=_OUT)
+            ParameterString(
+                name="edit_prompt", default_value="", tooltip="Instruction for the edit model.", allowed_modes=_OUT
+            )
         )
         self.add_parameter(ParameterString(name="name", default_value="", allowed_modes=_OUT))
         self.add_parameter(ParameterString(name="job_path", default_value="", allowed_modes=_OUT))
+        self.add_parameter(
+            Parameter(
+                name="item_out",
+                type="any",
+                output_type="any",
+                default_value=None,
+                tooltip="The whole item, for Cleanup Element's 'item' (it says which tile an edit is).",
+                allowed_modes=_OUT,
+            )
+        )
+        with ParameterGroup(name="Object replacement", ui_options={"collapsed": True}) as group:
+            ParameterImage(
+                name="still",
+                tooltip="Object replacement: the still to edit (the crop at the frame where the object is biggest).",
+                allowed_modes=_OUT,
+            )
+            Parameter(
+                name="still_images",
+                type="list",
+                output_type="list",
+                default_value=[],
+                tooltip="The still as a list, for an image model's input images.",
+                allowed_modes=_OUT,
+            )
+            ParameterString(
+                name="aspect_ratio",
+                default_value="",
+                tooltip="The crop's aspect ratio, for the image model (e.g. 16:9).",
+                allowed_modes=_OUT,
+            )
+            Parameter(
+                name="keyframe_images",
+                type="list",
+                output_type="list",
+                default_value=[],
+                tooltip="The approved look still, for LTX Shot Edit's keyframe images.",
+                allowed_modes=_OUT,
+            )
+            Parameter(
+                name="keyframe_times",
+                type="list",
+                output_type="list",
+                default_value=[],
+                tooltip="When the still is in the clip (seconds), for LTX Shot Edit's keyframe times.",
+                allowed_modes=_OUT,
+            )
+        self.add_node_element(group)
         self._add_status("edit item")
 
     async def aprocess(self) -> None:
@@ -790,7 +883,19 @@ class CleanupEditItem(_CleanupNode):
         self._out("edit_prompt", str(item.get("edit_prompt") or ""))
         self._out("name", str(item["name"]))
         self._out("job_path", str(item.get("job") or ""))
-        self._ok(f"{item['name']}: {item.get('edit_prompt')}")
+        self._out("item_out", item)
+        still = str(item.get("still") or "")
+        if still:
+            art = ImageUrlArtifact(value=still, name=Path(still).name)
+            self._out("still", art)
+            self._out("still_images", [art])
+            self._out("aspect_ratio", str(item.get("aspect") or ""))
+        looks = [str(p) for p in item.get("keyframe_images") or []]
+        if looks:
+            self._out("keyframe_images", [ImageUrlArtifact(value=p, name=Path(p).name) for p in looks])
+            self._out("keyframe_times", [float(t) for t in item.get("keyframe_times") or [0.0]])
+        tile = f" (tile {int(item['tile']) + 1} of {item.get('tiles')})" if item.get("tile") is not None else ""
+        self._ok(f"{item['name']}{tile}: {item.get('edit_prompt')}")
 
 
 # --------------------------------------------------------------------------------- Element
@@ -861,7 +966,7 @@ class CleanupElement(_CleanupNode):
                 default_value=0,
                 min_val=0,
                 max_val=2000,
-                tooltip="How far (pixels) from the object the matte may extend to changes. 0 = 15% of the crop's diagonal.",
+                tooltip="How far (pixels) from the object the matte may extend to changes. 0 = 15% of the crop's diagonal, at most 96.",
                 allowed_modes=_IN,
             )
             ParameterFloat(
@@ -894,6 +999,19 @@ class CleanupElement(_CleanupNode):
             if not edited:
                 raise cj.CleanupError(f"No edited video for '{name}'. Connect the edit model's video output.")
             ffmpeg, ffprobe = await to_thread(_ffmpeg)
+            item = cj.item_dict(self.get_parameter_value("item"))
+            tile_note = ""
+            if item.get("tile") is not None:
+                tile = int(item["tile"])
+                ready, missing = await to_thread(cj.add_tile_edit, job, name, tile, edited)
+                if not ready:
+                    self._out("name", name)
+                    self._ok(
+                        f"{name}: tile {tile + 1} of {item.get('tiles')} saved; the element is made after "
+                        f"the last tile (still to come: {', '.join(str(k + 1) for k in missing)})."
+                    )
+                    return
+                edited, tile_note = await to_thread(cj.stitch_tiles, job, name, ffmpeg, ffprobe)
             pattern, note = await to_thread(
                 cj.make_element,
                 job,
@@ -916,6 +1034,7 @@ class CleanupElement(_CleanupNode):
             logger.exception("Cleanup Element failed")
             self._fail(f"Cleanup Element failed: {e}")
             return
+        note = "; ".join(x for x in (tile_note, note) if x)
         self._out("output_path", pattern)
         self._out("name", name)
         self._ok(f"{name}: element written to {pattern}" + (f" ({note})" if note else ""))

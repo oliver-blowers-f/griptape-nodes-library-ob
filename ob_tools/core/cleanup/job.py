@@ -29,6 +29,7 @@ from ob_tools.core import colour
 from ob_tools.core import denoise_job as djob
 from ob_tools.core.cleanup import combine, masks, media
 from ob_tools.core.cleanup import nuke as nk
+from ob_tools.core.cleanup import replace as rp
 from ob_tools.core.cleanup.objects import CleanupObject, parse_objects
 from ob_tools.core.paths import frame_path
 from ob_tools.core.reference import _rational
@@ -39,6 +40,7 @@ DEFAULT_EDIT_PROMPT = (
     "Remove the {prompt} from the video. Fill where it was with the background behind it, matching the "
     "surrounding texture, lighting, grain and camera motion. Keep everything else exactly the same."
 )
+REPLACE_EDIT_PROMPT = "{change}"  # object replacement: the change itself is the instruction
 _FRAME_TOKEN = re.compile(r"(#+|%0\d+d|@+)")
 
 
@@ -71,6 +73,7 @@ class Job:
     pixel_type: str = "HALF"
     compression: str = "ZIP"
     notes: list[str] = field(default_factory=list)
+    mode: str = "cleanup"  # or "replace": object replacement (Nano Banana still + LTX Shot Edit)
 
     # --- helpers ---------------------------------------------------------------------------
     @property
@@ -104,7 +107,7 @@ class Job:
         return [
             {
                 **o,
-                "edit_prompt": self.edit_prompt.format(prompt=o["prompt"], name=o["name"]),
+                "edit_prompt": self.prompt_for(o),
                 "job": self.job_path,
                 "proxy_video": self.proxy_video,
             }
@@ -112,11 +115,23 @@ class Job:
             if not (pending_only and element_ready(self, o["name"]))
         ]
 
+    def prompt_for(self, obj: dict | CleanupObject) -> str:
+        """The edit model's instruction for an object: the job's edit prompt, filled in."""
+        o = obj if isinstance(obj, dict) else asdict(obj)
+        return self.edit_prompt.format(prompt=spoken_prompt(o["prompt"]), name=o["name"], change=o.get("change") or "")
+
     def save(self) -> Path:
         path = Path(self.job_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(asdict(self), indent=2))
         return path
+
+
+def spoken_prompt(prompt: str) -> str:
+    """The object's prompt as the edit model reads it: SAM 3 parts joined with 'and'
+    ('metal camera dolly track + wooden block' -> 'metal camera dolly track and wooden block')."""
+    parts = [" ".join(x.split()).rstrip(" .") for x in str(prompt or "").split("+")]
+    return " and ".join(x for x in parts if x)
 
 
 def load_job(path: str | Path) -> Job:
@@ -236,6 +251,65 @@ def edit_size(width: int, height: int, *, max_side: int = 1920, max_pixels: int 
     return _snap(width), _snap(height)
 
 
+TILE_OVERLAP = 128  # px of the crop two neighbouring tiles share, blended across
+
+
+def tile_spans(  # noqa: PLR0913
+    width: int,
+    height: int,
+    *,
+    max_tiles: int,
+    overlap: int = TILE_OVERLAP,
+    max_side: int = 1920,
+    max_pixels: int = EDIT_MAX_PIXELS,
+    min_gain: float = 1.15,
+) -> list[tuple[int, int, int, int]]:
+    """Split a crop the edit model would shrink into overlapping strips along its long side, each
+    small enough to be edited at (or nearer) full resolution. Returns the tiles as (x0, y0, x1, y1)
+    in crop pixels, or [] when one clip is fine: `max_tiles` < 2, the crop already goes at full size,
+    or tiles wouldn't be at least `min_gain` times sharper. Uses the fewest tiles that reach full
+    resolution, else `max_tiles`."""
+    if max_tiles < 2:  # noqa: PLR2004
+        return []
+    whole = edit_size(width, height, max_side=max_side, max_pixels=max_pixels)[0] / width
+    if whole >= 0.999:  # noqa: PLR2004
+        return []
+    wide = width >= height
+    long, short = (width, height) if wide else (height, width)
+    plan = None
+    for n in range(2, max_tiles + 1):
+        t = min(long, int(np.ceil((long + (n - 1) * overlap) / n / 32)) * 32)
+        tw, th = (t, short) if wide else (short, t)
+        scale = edit_size(tw, th, max_side=max_side, max_pixels=max_pixels)[0] / tw
+        plan = (n, t, scale)
+        if scale >= 0.999:  # noqa: PLR2004
+            break
+    n, t, scale = plan  # type: ignore[misc]
+    if t >= long or scale / whole < min_gain:
+        return []
+    starts = [int(round(k * (long - t) / (n - 1) / 2)) * 2 for k in range(n)]
+    return [(a, 0, a + t, short) if wide else (0, a, short, a + t) for a in starts]
+
+
+def tile_weights(spans: list[tuple[int, int]], length: int) -> list[np.ndarray]:
+    """Blend weights along the long side for tiles covering [a, b) each: 1 inside, ramping linearly
+    across each overlap with a neighbour, so the weights add up to 1 everywhere."""
+    x = np.arange(length, dtype=np.float32) + 0.5
+    out = []
+    for k, (a, b) in enumerate(spans):
+        w = np.zeros(length, np.float32)
+        w[a:b] = 1.0
+        if k > 0 and spans[k - 1][1] > a:
+            end = spans[k - 1][1]
+            w[a:end] = (x[a:end] - a) / (end - a)
+        if k + 1 < len(spans) and spans[k + 1][0] < b:
+            start = spans[k + 1][0]
+            w[start:b] = np.minimum(w[start:b], (b - x[start:b]) / (b - start))
+        out.append(w)
+    total = np.maximum(np.sum(out, axis=0), 1e-6)
+    return [w / total for w in out]
+
+
 def default_output(plate: str, shot: str = "") -> str:
     """Next to the plate's folder: ../cleanup/<shot or plate name>_cleanup.####.exr."""
     p = Path(plate)
@@ -269,8 +343,15 @@ def prepare(  # noqa: PLR0913
     edit_prompt: str = "",
     pixel_type: str = "HALF",
     compression: str = "ZIP",
+    mode: str = "cleanup",
 ) -> Job:
     objects = parse_objects(description)
+    if mode == "replace":
+        missing = [o.name for o in objects if not o.change]
+        if missing:
+            raise CleanupError(
+                f"No change given for {', '.join(missing)}. Object replacement needs 'name: prompt | change'."
+            )
     frames = djob.exr_frames(plate, start_frame, max_frames)
     if frames[0][0] is None:
         raise CleanupError("The plate must be a numbered EXR sequence (e.g. plate.####.exr).")
@@ -282,6 +363,11 @@ def prepare(  # noqa: PLR0913
     src, note = _input_colourspace(config, first_header, input_colorspace)
     display, view = _view(config)
     fps = _rational(first_header.get("framesPerSecond")) or DEFAULT_FPS
+    if mode == "replace":
+        try:
+            rp.check_shot(len(frames), float(fps))
+        except rp.ReplaceError as e:
+            raise CleanupError(str(e)) from e
 
     data_window = _window(first_header, "dataWindow")
     w, h = data_window[2] - data_window[0] + 1, data_window[3] - data_window[1] + 1
@@ -308,10 +394,11 @@ def prepare(  # noqa: PLR0913
         nuke_script=str(work.parent / f"{work.name.removeprefix('_work_')}.nk"),
         shot=shot,
         redistort_stmap=redistort_stmap,
-        edit_prompt=edit_prompt or DEFAULT_EDIT_PROMPT,
+        edit_prompt=edit_prompt or (REPLACE_EDIT_PROMPT if mode == "replace" else DEFAULT_EDIT_PROMPT),
         pixel_type=pixel_type,
         compression=compression,
         notes=[f"plate colourspace {src}" + (f" ({note})" if note else "")],
+        mode=mode,
     )
     kept = _carry_over(job)
     if kept:
@@ -440,6 +527,10 @@ class Crop:
     fps: str
     note: str = ""
     mask_video: str = ""  # the object's mask over the same crop (white on black), for checking and inpainting
+    tiles: list[dict] = field(default_factory=list)  # see tile_spans: index, box, encode_size, video, mask_video, empty
+    aspect: str = ""  # object replacement: the Nano Banana aspect ratio of the box
+    hero: int = -1  # object replacement: the frame (index) of the still to edit
+    still: str = ""  # object replacement: that frame of the crop clip, at the clip's size (PNG)
 
 
 def crop_object(  # noqa: PLR0913
@@ -453,6 +544,7 @@ def crop_object(  # noqa: PLR0913
     max_seconds: float = 15.0,
     max_jump: float = 3.0,
     max_mask_fraction: float = 0.25,
+    max_tiles: int = 1,
 ) -> Crop:
     """Join SAM's masks for one object, find its crop for the whole shot and write the clip to edit.
 
@@ -460,6 +552,11 @@ def crop_object(  # noqa: PLR0913
     take the mask of the nearest good frame. An object whose mask still covers more than
     `max_mask_fraction` of the frame on a typical frame is refused: the prompt has found the
     background, and editing it would regenerate most of the plate (0 = no limit).
+
+    With `max_tiles` > 1, a crop the edit model would shrink is also cut into overlapping tiles
+    (see tile_spans), each written as its own clip and mask; the edit loop then edits each tile and
+    Cleanup Element joins them. Tiles with no mask on any frame are not edited. Each tile is a
+    separate paid edit.
     """
     obj = job.object(name)
     n = len(job.frames)
@@ -499,9 +596,20 @@ def crop_object(  # noqa: PLR0913
     full = masks.Box(int(pbox.x0 * sx), int(pbox.y0 * sy), int(np.ceil(pbox.x1 * sx)), int(np.ceil(pbox.y1 * sy)))
     box = masks.crop_box(full, w, h, padding=padding, multiple=32, minimum=256)
     ew, eh = edit_size(box.width, box.height, max_side=max_edit_size)
+    replacing = job.mode == "replace"
+    aspect = ""
+    if replacing:
+        (bx0, by0, bx1, by1), aspect = rp.snap_box(box.x0, box.y0, box.x1, box.y1, w, h)
+        box = masks.Box(bx0, by0, bx1, by1)
+        ew, eh = rp.ltx_size(box.width, box.height)
+        max_tiles = 1
 
-    fps = job.frame_rate
-    if n / float(fps) > max_seconds:
+    fps = rp.clip_fps(job.frame_rate) if replacing else job.frame_rate
+    if replacing and fps != job.frame_rate:
+        notes.append(
+            f"the edit clip plays at {float(fps):g} fps (LTX takes {rp.MIN_FPS}-{rp.MAX_FPS}); frames map one to one"
+        )
+    if not replacing and n / float(fps) > max_seconds:
         fps = Fraction(int(np.ceil(n / max_seconds)))
         notes.append(
             f"{n} frames is longer than {max_seconds:g}s at {float(job.frame_rate):g} fps, so the edit clip plays at "
@@ -526,16 +634,80 @@ def crop_object(  # noqa: PLR0913
 
     mask_video = d / f"{name}_crop_mask.mp4"
     media.write_mp4(ffmpeg, mask_video, _mask_frames(), box.width, box.height, fps, out_size=(ew, eh), crf=1)
+    (d / TILE_EDITS).unlink(missing_ok=True)
+    tiles = []
+    for k, (tx0, ty0, tx1, ty1) in enumerate(
+        tile_spans(box.width, box.height, max_tiles=max_tiles, max_side=max_edit_size)
+    ):
+        tbox = masks.Box(box.x0 + tx0, box.y0 + ty0, box.x0 + tx1, box.y0 + ty1)
+        empty = not (sample_mask(stack.any(axis=0), tbox, sx, sy) >= 0.5).any()  # noqa: PLR2004
+        tw, th = edit_size(tbox.width, tbox.height, max_side=max_edit_size)
+        tile = {
+            "index": k,
+            "box": [tx0, ty0, tx1, ty1],
+            "encode_size": [tw, th],
+            "video": "",
+            "mask_video": "",
+            "empty": empty,
+        }
+        if not empty:
+
+            def _tile_frames(tb: masks.Box = tbox):  # noqa: ANN202
+                for _, path in job.frames:
+                    _, rgb = read_plate(path)
+                    yield media.to_uint8(djob.apply_rgb(fwd, masks.crop(rgb, tb)))
+
+            def _tile_masks(tb: masks.Box = tbox):  # noqa: ANN202
+                for m in stack:
+                    g = media.to_uint8(sample_mask(m, tb, sx, sy))
+                    yield np.repeat(g[..., None], 3, axis=2)
+
+            tile["video"] = str(d / f"{name}_tile{k}_crop.mp4")
+            tile["mask_video"] = str(d / f"{name}_tile{k}_crop_mask.mp4")
+            media.write_mp4(
+                ffmpeg, Path(tile["video"]), _tile_frames(), tbox.width, tbox.height, fps, out_size=(tw, th)
+            )
+            media.write_mp4(
+                ffmpeg, Path(tile["mask_video"]), _tile_masks(), tbox.width, tbox.height, fps, out_size=(tw, th), crf=1
+            )
+        tiles.append(tile)
+    if tiles:
+        used = [t for t in tiles if not t["empty"]]
+        tw, th = used[0]["encode_size"] if used else tiles[0]["encode_size"]
+        notes.append(
+            f"split into {len(tiles)} overlapping tiles sent at {tw}x{th} each, instead of the whole crop at {ew}x{eh}"
+            + (f"; {len(tiles) - len(used)} tile(s) have no mask and aren't edited" if len(used) < len(tiles) else "")
+            + f": {len(used)} paid edit(s) for this object"
+        )
+        note = "\n".join(notes)
+    hero, still = -1, ""
+    if replacing:
+        from PIL import Image  # noqa: PLC0415
+
+        hero = masks.hero_frame(stack)
+        _, rgb = read_plate(job.frames[hero][1])
+        img = Image.fromarray(media.to_uint8(djob.apply_rgb(fwd, masks.crop(rgb, box))))
+        still = str(d / f"{name}_still.png")
+        img.resize((ew, eh), Image.Resampling.LANCZOS).save(still)
+        notes.append(
+            f"replacement crop {box.width}x{box.height} ({aspect}), clip {ew}x{eh}; still to edit: frame "
+            f"{job.frames[hero][0]} (where the object is biggest)"
+        )
+        note = "\n".join(notes)
     crop = Crop(
         name=name,
         video=str(video),
-        edit_prompt=job.edit_prompt.format(prompt=obj.prompt, name=name),
+        edit_prompt=job.prompt_for(obj),
         box=(box.x0, box.y0, box.x1, box.y1),
         encode_size=(ew, eh),
         frames=n,
         fps=str(fps),
         note=note,
         mask_video=str(mask_video),
+        tiles=tiles,
+        aspect=aspect,
+        hero=hero,
+        still=still,
     )
     (d / "crop.json").write_text(json.dumps(asdict(crop), indent=2))
     return crop
@@ -556,6 +728,7 @@ def _load_crop(job: Job, name: str) -> tuple[Crop, np.ndarray]:
 # --- per-object state between the mask/crop loop and the edit loop ------------------------------
 
 FAILED_FILE = "failed.txt"
+TILE_EDITS = "tile_edits.json"
 
 
 def mark_failed(job: Job, name: str, reason: str, *, overwrite: bool = False) -> None:
@@ -576,7 +749,7 @@ def failure_reason(job: Job, name: str) -> str:
 def reset_object(job: Job, name: str) -> None:
     """Forget an object's crop and failure from an earlier attempt, before masking it again."""
     d = job.object_dir(name)
-    for stale in (d / "crop.json", d / FAILED_FILE):
+    for stale in (d / "crop.json", d / FAILED_FILE, d / TILE_EDITS):
         stale.unlink(missing_ok=True)
 
 
@@ -591,22 +764,109 @@ def edit_items(job: Job, items: list[dict]) -> tuple[list[dict], list[tuple[str,
             continue
         if (job.object_dir(name) / "crop.json").is_file() and not failure_reason(job, name):
             crop, _ = _load_crop(job, name)
-            ready.append(
-                {
-                    **item_dict(item),
-                    "name": name,
-                    "job": job.job_path,
-                    "crop_video": crop.video,
-                    "crop_mask_video": crop.mask_video,
-                    "edit_prompt": crop.edit_prompt,
-                }
-            )
+            base = {**item_dict(item), "name": name, "job": job.job_path, "edit_prompt": crop.edit_prompt}
+            used = [t for t in crop.tiles if not t.get("empty")]
+            if crop.tiles and used:
+                ready.extend(
+                    {
+                        **base,
+                        "crop_video": t["video"],
+                        "crop_mask_video": t["mask_video"],
+                        "tile": int(t["index"]),
+                        "tiles": len(crop.tiles),
+                    }
+                    for t in used
+                )
+            else:
+                one = {**base, "crop_video": crop.video, "crop_mask_video": crop.mask_video}
+                if crop.still:
+                    one |= {
+                        "still": crop.still,
+                        "aspect": crop.aspect,
+                        "encode_size": list(crop.encode_size),
+                        "keyframe_time": round(crop.hero / float(Fraction(crop.fps)), 4),
+                    }
+                ready.append(one)
         else:
             failed.append((name, failure_reason(job, name) or "no mask or crop (see the log)"))
     return ready, failed
 
 
 # --- elements ----------------------------------------------------------------------------------
+
+
+def add_tile_edit(job: Job, name: str, tile: int, edited_video: str) -> tuple[bool, list[int]]:
+    """Remember one tile's edited clip. Returns (whether the element can be made now, tiles still
+    without an edit). It can be made once every tile with a mask has an edit, or when this is the
+    last such tile (the edit loop runs in order, so a tile still missing then has failed)."""
+    crop, _ = _load_crop(job, name)
+    path = job.object_dir(name) / TILE_EDITS
+    done = json.loads(path.read_text()) if path.is_file() else {}
+    done[str(int(tile))] = str(edited_video)
+    path.write_text(json.dumps(done, indent=2))
+    used = [int(t["index"]) for t in crop.tiles if not t.get("empty")]
+    missing = [k for k in used if str(k) not in done]
+    return (not missing or int(tile) == max(used, default=-1)), missing
+
+
+def stitch_tiles(job: Job, name: str, ffmpeg: str, ffprobe: str) -> tuple[str, str]:
+    """Join the tiles' edited clips into one clip of the whole crop at full crop size, blended across
+    their overlaps (see tile_weights). Tiles with no edit (no mask, or a failed edit) show the crop
+    clip. Returns (clip path, note)."""
+    crop, _ = _load_crop(job, name)
+    box = masks.Box(*crop.box)
+    done = json.loads((job.object_dir(name) / TILE_EDITS).read_text())
+    sources = [media.to_uint8(f) for f in media.read_frames(ffmpeg, crop.video, box.width, box.height)]
+    if not sources:
+        raise CleanupError(f"No frames in the crop clip for '{name}' ({crop.video}).")
+    count = len(sources)
+    wide = box.width >= box.height
+    spans = [(t["box"][0], t["box"][2]) if wide else (t["box"][1], t["box"][3]) for t in crop.tiles]
+    weights = tile_weights(spans, box.width if wide else box.height)
+    layers = []  # (tile box, frames or None, weight)
+    missing = []
+    for t, wt in zip(crop.tiles, weights, strict=True):
+        x0, y0, x1, y1 = t["box"]
+        tw, th = x1 - x0, y1 - y0
+        edited = done.get(str(t["index"]))
+        frames = None
+        if edited and Path(edited).is_file():
+            out_w, out_h, _ = media.probe_size(ffprobe, edited)
+            fit = model_crop(out_w, out_h, *t["encode_size"], tw, th)
+            if fit is None:
+                frames = [media.to_uint8(f) for f in media.read_frames(ffmpeg, edited, tw, th)]
+            else:
+                fx, fy, cw, ch = fit
+                raw = [media.to_uint8(f) for f in media.read_frames(ffmpeg, edited, cw, ch)]
+                base = media.resample_indices(count, len(raw)) if raw else []
+                frames = []
+                for k, f in enumerate(raw):
+                    full = sources[base[k]][y0:y1, x0:x1].copy()
+                    full[fy : fy + ch, fx : fx + cw] = f
+                    frames.append(full)
+            if frames:
+                idx = media.resample_indices(len(frames), count)
+                frames = [frames[i] for i in idx]
+        elif not t.get("empty"):
+            missing.append(int(t["index"]))
+        w2 = wt[x0:x1][None, :, None] if wide else wt[y0:y1][:, None, None]
+        layers.append(((x0, y0, x1, y1), frames or None, w2))
+
+    def _frames():  # noqa: ANN202
+        for i, src in enumerate(sources):
+            out = np.zeros(src.shape, np.float32)
+            for (x0, y0, x1, y1), frames, w2 in layers:
+                part = frames[i] if frames is not None else src[y0:y1, x0:x1]
+                out[y0:y1, x0:x1] += part.astype(np.float32) * w2
+            yield np.clip(out + 0.5, 0, 255).astype(np.uint8)
+
+    path = job.object_dir(name) / f"{name}_tiles_edit.mp4"
+    media.write_mp4(ffmpeg, path, _frames(), box.width, box.height, Fraction(crop.fps), crf=6)
+    edited = len([t for t in crop.tiles if str(t["index"]) in done])
+    note = f"edited in {edited} tile(s) of {len(crop.tiles)}, joined at {box.width}x{box.height}"
+    if missing:
+        note += f"; tile(s) {', '.join(map(str, missing))} had no edit, so the plate shows there"
+    return str(path), note
 
 
 def element_pattern(job: Job, name: str) -> str:
@@ -773,12 +1033,19 @@ def soft_matte(mask: np.ndarray, grow: int, softness: int) -> np.ndarray:
     return np.maximum(masks.feather(masks.dilate_round(mask, grow + softness), softness), hard)
 
 
+MAX_AUTO_REACH = 96
+
+
 def auto_reach(box: masks.Box) -> int:
-    """Default `reach`: 15% of the crop's diagonal."""
-    return int(round(0.15 * float(np.hypot(box.width, box.height))))
+    """Default `reach`: 15% of the crop's diagonal, at most MAX_AUTO_REACH px. On a big crop (the
+    PINE_0040 track, 2560x1024) 15% was 414 px, and since the edit model regenerates all the ground
+    around a big object, the matte spread over most of it and replaced the plate with softer texture."""
+    return min(MAX_AUTO_REACH, int(round(0.15 * float(np.hypot(box.width, box.height)))))
 
 
-def model_crop(out_w: int, out_h: int, enc_w: int, enc_h: int, box_w: int, box_h: int) -> tuple[int, int, int, int] | None:
+def model_crop(
+    out_w: int, out_h: int, enc_w: int, enc_h: int, box_w: int, box_h: int
+) -> tuple[int, int, int, int] | None:
     """Where an edit result sits in the crop when the model changed the clip's aspect.
 
     FLUX Video Edit shrinks a clip that is too big and centre-crops it to its own size, so an aspect
@@ -831,7 +1098,8 @@ def make_element(  # noqa: PLR0913, PLR0915
     sources: list[np.ndarray] = []
     if Path(crop.video).is_file():
         sources = list(media.read_frames(ffmpeg, crop.video, box.width, box.height))
-    fit = model_crop(out_w, out_h, *crop.encode_size, box.width, box.height)
+    full_size = (out_w, out_h) == (box.width, box.height)  # e.g. tiles joined by stitch_tiles
+    fit = None if full_size else model_crop(out_w, out_h, *crop.encode_size, box.width, box.height)
     if fit is None or not sources:
         edits = list(media.read_frames(ffmpeg, edited_video, box.width, box.height))
     else:

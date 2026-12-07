@@ -6,9 +6,7 @@ from ob_tools.vendor.anycalib import utils as ut
 from ob_tools.vendor.anycalib.cameras.base import BaseCamera
 
 
-def radii_via_companion(
-    R: Tensor, Z: Tensor, k: Tensor, cplex_tol: float = 1e-4
-) -> tuple[Tensor, Tensor]:
+def radii_via_companion(R: Tensor, Z: Tensor, k: Tensor, cplex_tol: float = 1e-4) -> tuple[Tensor, Tensor]:
     """Get radii in retinal plane using the companion matrix of the polynomial.
 
     TODO: Implement backward pass via implicit function theorem.
@@ -184,11 +182,7 @@ class Division(BaseCamera):
 
         R = torch.linalg.norm(points_3d[..., :2], dim=-1)  # (..., N)
         r, valid = radii_via_companion(R, points_3d[..., 2], k, self.cplex_tol)
-        im_coords = (
-            r.unsqueeze(-1)
-            * points_3d[..., :2]
-            / torch.where(R < eps, 1, R).unsqueeze(-1)
-        )
+        im_coords = r.unsqueeze(-1) * points_3d[..., :2] / torch.where(R < eps, 1, R).unsqueeze(-1)
         im_coords = f.unsqueeze(-2) * im_coords + c.unsqueeze(-2)
         return im_coords, valid
 
@@ -211,9 +205,7 @@ class Division(BaseCamera):
         unit_bearings = F.normalize(torch.cat((xy, z.unsqueeze(-1)), dim=-1), dim=-1)
         return unit_bearings, None
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -250,10 +242,7 @@ class Division(BaseCamera):
             (
                 Ra,
                 Ra * rca2,
-                Ra
-                * rca2.pow(
-                    torch.arange(2, num_k + 1, device=Ra.device, dtype=Ra.dtype)
-                ),
+                Ra * rca2.pow(torch.arange(2, num_k + 1, device=Ra.device, dtype=Ra.dtype)),
             ),
             dim=-1,
         )
@@ -266,10 +255,7 @@ class Division(BaseCamera):
         coeffs = torch.cat(
             (
                 sol[..., 1:2] * fx,
-                sol[..., 2:]
-                * fx.pow(
-                    torch.arange(3, 2 * num_k + 1, 2, device=fx.device, dtype=fx.dtype)
-                ),
+                sol[..., 2:] * fx.pow(torch.arange(3, 2 * num_k + 1, 2, device=fx.device, dtype=fx.dtype)),
             ),
             dim=-1,
         )
@@ -330,28 +316,20 @@ class Division(BaseCamera):
             (
                 Ra,
                 Ra * rca2,
-                Ra
-                * rca2.pow(
-                    torch.arange(2, num_k + 1, device=Ra.device, dtype=Ra.dtype)
-                ),
+                Ra * rca2.pow(torch.arange(2, num_k + 1, device=Ra.device, dtype=Ra.dtype)),
             ),
             dim=-1,
         )
         b = bearings[..., 2] * rc  # (..., N)
         # solve
-        sol, info2 = torch.linalg.solve_ex(
-            A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1)
-        )
+        sol, info2 = torch.linalg.solve_ex(A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1))
         info = torch.where((info1 == 0) & (info2 == 0), 0, -1)
         # undo the reparametrization
         fx = sol[..., :1]
         coeffs = torch.cat(
             (
                 sol[..., 1:2] * fx,
-                sol[..., 2:]
-                * fx.pow(
-                    torch.arange(3, 2 * num_k + 1, 2, device=fx.device, dtype=fx.dtype)
-                ),
+                sol[..., 2:] * fx.pow(torch.arange(3, 2 * num_k + 1, 2, device=fx.device, dtype=fx.dtype)),
             ),
             dim=-1,
         )
@@ -361,9 +339,7 @@ class Division(BaseCamera):
         params = torch.cat((fx, pix_ar * fx, cxcy_.expand(*c_sh), coeffs), dim=-1)
         return params, info
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -421,9 +397,7 @@ class Division(BaseCamera):
         ).unsqueeze(-2)  # (..., N, 1, {3, 4}) # fmt: skip
         db_dfc = db_dfc_mxy + db_dm[..., 2:] * dmz_dr2[..., None] * dr2_dfc
         # chain rule for Jacobian w.r.t. distortion coefficients
-        dmz_dk = torch.cat(
-            (r2, r2.pow(torch.arange(2, num_k + 1, device=r2.device))), dim=-1
-        )
+        dmz_dk = torch.cat((r2, r2.pow(torch.arange(2, num_k + 1, device=r2.device))), dim=-1)
 
         db_dparams = torch.cat(
             (db_dfc, db_dm[..., 2:] * dmz_dk.unsqueeze(-2)),
@@ -431,9 +405,7 @@ class Division(BaseCamera):
         )
         return db_dparams
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the image coordinates.
 
         NOTE: This method assumes that all input bearings have unit norm.
@@ -477,9 +449,7 @@ class Division(BaseCamera):
         db_dim = db_dim_mxy + db_dm[..., 2:] * dmz_dr2[..., None] * dr2_dim
         return db_dim
 
-    def fit_dist_from_radii(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, Tensor | None]:
+    def fit_dist_from_radii(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, Tensor | None]:
         """Fit distortion parameters from sensor and ray radii.
 
         Args:
@@ -521,7 +491,5 @@ class Division(BaseCamera):
         )
         b = Z * r - R  # (..., N)
         # solve
-        sol, info = torch.linalg.solve_ex(
-            A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1)
-        )
+        sol, info = torch.linalg.solve_ex(A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1))
         return sol, info

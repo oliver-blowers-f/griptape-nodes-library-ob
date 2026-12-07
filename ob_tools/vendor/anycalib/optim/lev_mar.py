@@ -36,10 +36,7 @@ class LevMarCalib(GaussNewtonCalib):
         elif res_tangent == "z1":
             self.res_jac_fun = self.res_and_jac_in_z1_tangent
         else:
-            raise ValueError(
-                "`res_tangent` must be 'observed', 'fitted' or 'z1'. However, got: "
-                f"'{res_tangent=}'."
-            )
+            raise ValueError(f"`res_tangent` must be 'observed', 'fitted' or 'z1'. However, got: '{res_tangent=}'.")
         self.res_tangent = res_tangent
         self.max_iters = max_iters
 
@@ -83,18 +80,12 @@ class LevMarCalib(GaussNewtonCalib):
 
         # obtain indexes of parameters to be optimized
         if fix_cxcy:
-            fix_params = (
-                ["cx", "cy"] if fix_params is None else list(fix_params) + ["cx", "cy"]
-            )
+            fix_params = ["cx", "cy"] if fix_params is None else list(fix_params) + ["cx", "cy"]
         dim = params0.shape[-1]
         optim_idx = (
             None
             if fix_params is None
-            else [
-                idx
-                for (n, idx), _ in zip(cam.PARAMS_IDX.items(), range(dim))
-                if n not in fix_params
-            ]
+            else [idx for (n, idx), _ in zip(cam.PARAMS_IDX.items(), range(dim)) if n not in fix_params]
         )
 
         # current estimates
@@ -108,9 +99,7 @@ class LevMarCalib(GaussNewtonCalib):
             # solve normal equations J^T W J delta = -J^T W r and update state
             delta = self.compute_update(jac, -residuals, damping, weights_, valid)  # (..., D) # fmt: skip
             params = cam.get_optim_update(params, expand_updates(delta, optim_idx, dim))
-            residuals, jac, valid = self.res_jac_fun(
-                cam, observations, params, im_coords
-            )
+            residuals, jac, valid = self.res_jac_fun(cam, observations, params, im_coords)
             jac = cam.get_optim_jac(jac, params)
             jac = jac if optim_idx is None else jac[..., optim_idx]
             # update damping term

@@ -31,14 +31,31 @@ class FakeFlow:
         self.schema = {
             "Task": {"content", "sg_status_list", "sg_description", "sg_cs_output", "entity", "step", "project"},
             "Shot": {"code", "sg_cs_plate_path", "sg_cs_colourspace", "sg_head_in", "sg_tail_out"},
-            "Version": {"code", "sg_path_to_frames", "sg_first_frame", "sg_last_frame", "frame_range", "frame_count",
-                        "sg_department", "sg_cs_nuke_script", "description", "sg_task", "entity", "project",
-                        "sg_path_to_movie", "sg_uploaded_movie"},
+            "Version": {
+                "code",
+                "sg_path_to_frames",
+                "sg_first_frame",
+                "sg_last_frame",
+                "frame_range",
+                "frame_count",
+                "sg_department",
+                "sg_cs_nuke_script",
+                "description",
+                "sg_task",
+                "entity",
+                "project",
+                "sg_path_to_movie",
+                "sg_uploaded_movie",
+            },
         }
 
     def schema_field_read(self, entity: str, field: str | None = None) -> dict[str, Any]:
         if field == "sg_status_list":
-            return {"sg_status_list": {"properties": {"valid_values": {"value": ["wtg", "ip", "rev", "apr", "fin", "csq", "csr", "csf"]}}}}
+            return {
+                "sg_status_list": {
+                    "properties": {"valid_values": {"value": ["wtg", "ip", "rev", "apr", "fin", "csq", "csr", "csf"]}}
+                }
+            }
         return {f: {} for f in self.schema[entity]}
 
     def find(self, entity: str, filters: list, fields: list, order: Any = None) -> list[dict[str, Any]]:
@@ -78,8 +95,18 @@ class FakeFlow:
         return len(self.uploads)
 
 
-def task(tid: int, name: str, shot_id: int, code: str, plate: str, desc: str = "", status: str = "csq",
-         up: list[int] = (), down: list[int] = (), output: str = "") -> dict[str, Any]:
+def task(
+    tid: int,
+    name: str,
+    shot_id: int,
+    code: str,
+    plate: str,
+    desc: str = "",
+    status: str = "csq",
+    up: list[int] = (),
+    down: list[int] = (),
+    output: str = "",
+) -> dict[str, Any]:
     return {
         "upstream_tasks": [{"type": "Task", "id": i} for i in up],
         "downstream_tasks": [{"type": "Task", "id": i} for i in down],
@@ -164,7 +191,6 @@ def test_example_config_loads_and_placeholder_site_is_rejected(tmp_path: Path) -
         fb.load_flow_config(p)
 
 
-
 @pytest.fixture()
 def chain(plate: str, tmp_path: Path) -> list[dict[str, Any]]:
     """PINE_0010: Denoise(1) -> Lens(2) -> Cleanup(3)."""
@@ -175,7 +201,9 @@ def chain(plate: str, tmp_path: Path) -> list[dict[str, Any]]:
     ]
 
 
-def test_first_task_uses_shot_plate_and_writes_beside_it(cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str) -> None:
+def test_first_task_uses_shot_plate_and_writes_beside_it(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str
+) -> None:
     chain[0]["sg_status_list"] = "csq"
     flow = fb.Flow(FakeFlow(chain), cfg)
     plan = fb.build_plan(flow, config, flow.queued_tasks())
@@ -187,7 +215,9 @@ def test_first_task_uses_shot_plate_and_writes_beside_it(cfg: fb.FlowConfig, con
     assert out == str(Path(plate).parent.parent / "prep" / "{task}" / "v###" / "{shot}_{task}.####.exr")
 
 
-def test_downstream_task_takes_upstream_output(cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str, tmp_path: Path) -> None:
+def test_downstream_task_takes_upstream_output(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str, tmp_path: Path
+) -> None:
     lens_out = tmp_path / "prep" / "lens" / "SH010_lens.####.exr"
     lens_out.parent.mkdir(parents=True)
     (lens_out.parent / "SH010_lens.1001.exr").write_bytes(b"x")
@@ -199,7 +229,9 @@ def test_downstream_task_takes_upstream_output(cfg: fb.FlowConfig, config: rb.Co
     assert job.row["task_description"] == "boom mic top left"
     # still versioned beside the ORIGINAL plate, not beside the lens output
     assert job.row["cleanup_output"].startswith(str(Path(plate).parent.parent / "prep") + "/")
-    resolved = rb.resolve_output(job.row["cleanup_output"], {"shot": "SH010", "source_plate": job.row["plate_path"]}, "cleanup")
+    resolved = rb.resolve_output(
+        job.row["cleanup_output"], {"shot": "SH010", "source_plate": job.row["plate_path"]}, "cleanup"
+    )
     assert resolved.startswith(str(Path(plate).parent.parent / "prep" / "cleanup" / "v001"))
 
 
@@ -218,13 +250,17 @@ def test_unknown_and_unbuilt_tasks(cfg: fb.FlowConfig, config: rb.Config, plate:
 
 
 def test_missing_plate_is_rejected(cfg: fb.FlowConfig, config: rb.Config, tmp_path: Path) -> None:
-    sg = FakeFlow([task(1, "Denoise", 10, "SH010", str(tmp_path / "nope.####.exr")), task(2, "Denoise", 11, "SH020", "")])
+    sg = FakeFlow(
+        [task(1, "Denoise", 10, "SH010", str(tmp_path / "nope.####.exr")), task(2, "Denoise", 11, "SH020", "")]
+    )
     flow = fb.Flow(sg, cfg)
     whys = {t["id"]: why for t, why in fb.build_plan(flow, config, flow.queued_tasks()).rejected}
     assert "not found on disk" in whys[1] and "no plate path" in whys[2]
 
 
-def test_csv_round_trips_through_batch_reader(cfg: fb.FlowConfig, config: rb.Config, chain: list, tmp_path: Path) -> None:
+def test_csv_round_trips_through_batch_reader(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, tmp_path: Path
+) -> None:
     chain[0]["sg_status_list"] = "csq"
     flow = fb.Flow(FakeFlow(chain), cfg)
     (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
@@ -250,7 +286,10 @@ def test_version_plate_source(cfg: fb.FlowConfig, config: rb.Config, plate: str)
     cfg.plate = {"source": "version"}
     t = task(1, "Denoise", 10, "SH010", "")
     t["entity.Shot.sg_head_in"] = t["entity.Shot.sg_tail_out"] = None
-    sg = FakeFlow([t], versions=[{"entity": {"id": 10}, "sg_path_to_frames": plate, "sg_first_frame": 1002, "sg_last_frame": 1004}])
+    sg = FakeFlow(
+        [t],
+        versions=[{"entity": {"id": 10}, "sg_path_to_frames": plate, "sg_first_frame": 1002, "sg_last_frame": 1004}],
+    )
     flow = fb.Flow(sg, cfg)
     row = fb.build_plan(flow, config, flow.queued_tasks()).jobs[0].row
     assert (row["plate_path"], row["first_frame"], row["last_frame"]) == (plate, "1002", "1004")
@@ -262,7 +301,9 @@ def test_file_field_paths() -> None:
     assert fb.local_path("  /p.exr ") == "/p.exr" and fb.local_path(None) == ""
 
 
-def test_dry_run_changes_nothing(cfg: fb.FlowConfig, chain: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dry_run_changes_nothing(
+    cfg: fb.FlowConfig, chain: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
     calls = []
@@ -277,15 +318,29 @@ def _fake_batch(status: str, output: str = "/o/x.####.exr", files: str = ""):
         d = Path(cmd[cmd.index("--runs-dir") + 1]) / "shots_x"
         d.mkdir(parents=True)
         task_id = cmd[cmd.index("--tasks") + 1]
-        (d / "results.json").write_text(json.dumps([
-            {"shot": "SH010", "task": task_id, "status": status, "output": output if status == "ok" else "",
-             "message": "" if status == "ok" else "boom", "log": "/l.log", "files": files}
-        ]))
+        (d / "results.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "shot": "SH010",
+                        "task": task_id,
+                        "status": status,
+                        "output": output if status == "ok" else "",
+                        "message": "" if status == "ok" else "boom",
+                        "log": "/l.log",
+                        "files": files,
+                    }
+                ]
+            )
+        )
         return type("P", (), {"returncode": 0 if status == "ok" else 1})()
+
     return run
 
 
-def test_success_goes_to_pending_review_with_output(cfg: fb.FlowConfig, chain: list, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_success_goes_to_pending_review_with_output(
+    cfg: fb.FlowConfig, chain: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
     monkeypatch.setattr(fb.subprocess, "run", _fake_batch("ok", "/o/dn.####.exr"))
@@ -342,12 +397,19 @@ def test_nuke_script_and_version_name() -> None:
     assert fb.nuke_script_of("cleanup_elements=boat; cleanup_nuke_script=/c/c.nk") == "/c/c.nk"
     assert fb.nuke_script_of("other=/x/comp.nk") == "/x/comp.nk"
     assert fb.nuke_script_of("") == ""
-    assert fb.version_code("PINE_0010", "denoise", "/p/prep/denoise/v002/PINE_0010_denoise.####.exr", "x") == "PINE_0010_denoise_v002"
-    assert fb.version_code("SH010", "denoise", "/o/x.####.exr", "shots_20261202_092657") == "SH010_denoise_csstudio_20261202_092657"
+    assert (
+        fb.version_code("PINE_0010", "denoise", "/p/prep/denoise/v002/PINE_0010_denoise.####.exr", "x")
+        == "PINE_0010_denoise_v002"
+    )
+    assert (
+        fb.version_code("SH010", "denoise", "/o/x.####.exr", "shots_20261202_092657")
+        == "SH010_denoise_csstudio_20261202_092657"
+    )
 
 
-def test_success_makes_review_version(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], plate: str,
-                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_success_makes_review_version(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], plate: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     chain[1]["sg_status_list"] = "csq"
     chain[0]["sg_cs_output"] = plate  # Denoise's output, on disk
@@ -365,8 +427,9 @@ def test_success_makes_review_version(cfg: fb.FlowConfig, chain: list, lens_out:
     assert len([1 for e, _ in sg.created if e == "Version"]) == 1  # re-sending doesn't duplicate it
 
 
-def test_missing_nuke_field_still_makes_version(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                                monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_nuke_field_still_makes_version(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
@@ -388,8 +451,9 @@ def test_no_version_when_turned_off(cfg: fb.FlowConfig, chain: list, monkeypatch
     assert not [d for e, d in sg.created if e == "Version"]
 
 
-def test_version_command_backfills_without_touching_status(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+def test_version_command_backfills_without_touching_status(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = False
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
@@ -421,8 +485,9 @@ def test_plate_lookup_skips_review_versions(cfg: fb.FlowConfig) -> None:
     assert ["sg_department", "is_not", "CS Studio"] in seen[0]
 
 
-def test_task_without_nuke_script_gets_a_read_script(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+def test_task_without_nuke_script_gets_a_read_script(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
@@ -438,8 +503,9 @@ def test_task_without_nuke_script_gets_a_read_script(cfg: fb.FlowConfig, chain: 
     assert text.count("Read {") == 1
 
 
-def test_read_script_can_be_turned_off(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                       monkeypatch: pytest.MonkeyPatch) -> None:
+def test_read_script_can_be_turned_off(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     cfg.write_nuke_script = False
     chain[0]["sg_status_list"] = "csq"
@@ -462,8 +528,9 @@ def test_read_script_uses_shot_colourspace_and_keeps_existing(tmp_path: Path) ->
 # --------------------------------------------------------------------------- proxy movies
 
 
-def test_version_gets_proxy_movie_uploaded(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                           proxies: list, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_version_gets_proxy_movie_uploaded(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], proxies: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     chain[0]["sg_status_list"] = "csq"
     chain[0]["entity.Shot.sg_cs_colourspace"] = "ARRI LogC4"
@@ -477,8 +544,9 @@ def test_version_gets_proxy_movie_uploaded(cfg: fb.FlowConfig, chain: list, lens
     assert sg.uploads == [("Version", v["id"], movie, "sg_uploaded_movie")]
 
 
-def test_proxy_failure_only_warns(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                  monkeypatch: pytest.MonkeyPatch) -> None:
+def test_proxy_failure_only_warns(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
@@ -497,8 +565,9 @@ def test_proxy_failure_only_warns(cfg: fb.FlowConfig, chain: list, lens_out: tup
     assert any("proxy movie" in w for w in flow.warnings)
 
 
-def test_upload_movie_off(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], proxies: list,
-                          monkeypatch: pytest.MonkeyPatch) -> None:
+def test_upload_movie_off(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], proxies: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = True
     cfg.upload_movie = False
     chain[0]["sg_status_list"] = "csq"
@@ -508,8 +577,9 @@ def test_upload_movie_off(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, 
     assert not proxies and not sg.uploads
 
 
-def test_backfill_adds_movie_only_where_missing(cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str],
-                                                proxies: list, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_backfill_adds_movie_only_where_missing(
+    cfg: fb.FlowConfig, chain: list, lens_out: tuple[str, str], proxies: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cfg.create_versions = False
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
@@ -527,7 +597,9 @@ def test_backfill_adds_movie_only_where_missing(cfg: fb.FlowConfig, chain: list,
     assert len(sg.uploads) == 1  # already has a movie: left alone
 
 
-def test_make_proxy_movie_reads_result_line(cfg: fb.FlowConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_make_proxy_movie_reads_result_line(
+    cfg: fb.FlowConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.undo()  # the real make_proxy_movie, with a fake subprocess
     py = tmp_path / "python"
     py.write_text("")
@@ -545,8 +617,15 @@ def test_make_proxy_movie_reads_result_line(cfg: fb.FlowConfig, tmp_path: Path, 
     assert fb.make_proxy_movie(cfg, "/x/a.####.exr", "ARRI LogC4") == str(movie)
     assert seen[0][:3] == [str(py), str(BATCH / "make_proxy.py"), "/x/a.####.exr"]
     assert seen[0][-2:] == ["--colourspace", "ARRI LogC4"] and "--fps" in seen[0]
-    monkeypatch.setattr(fb.subprocess, "run", lambda cmd, **kw: type("P", (), {
-        "returncode": 1, "stderr": "", "stdout": 'PROXY_RESULT {"ok": false, "error": "no frames on disk"}'})())
+    monkeypatch.setattr(
+        fb.subprocess,
+        "run",
+        lambda cmd, **kw: type(
+            "P",
+            (),
+            {"returncode": 1, "stderr": "", "stdout": 'PROXY_RESULT {"ok": false, "error": "no frames on disk"}'},
+        )(),
+    )
     with pytest.raises(fb.BridgeError, match="no frames on disk"):
         fb.make_proxy_movie(cfg, "/x/a.####.exr")
 
@@ -585,18 +664,30 @@ def _batch_with_log(status: str, log: Path):
     def run(cmd: list[str]) -> Any:
         d = Path(cmd[cmd.index("--runs-dir") + 1]) / "shots_x"
         d.mkdir(parents=True)
-        (d / "results.json").write_text(json.dumps([
-            {"shot": "SH010", "task": cmd[cmd.index("--tasks") + 1], "status": status,
-             "output": "/o/dn.####.exr" if status == "ok" else "", "message": "" if status == "ok" else "boom",
-             "log": str(log), "files": ""}
-        ]))
+        (d / "results.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "shot": "SH010",
+                        "task": cmd[cmd.index("--tasks") + 1],
+                        "status": status,
+                        "output": "/o/dn.####.exr" if status == "ok" else "",
+                        "message": "" if status == "ok" else "boom",
+                        "log": str(log),
+                        "files": "",
+                    }
+                ]
+            )
+        )
         return type("P", (), {"returncode": 0 if status == "ok" else 1})()
+
     return run
 
 
 @pytest.mark.parametrize("status", ["ok", "failed"])
-def test_cost_goes_to_note_field_and_ledger(cfg: fb.FlowConfig, chain: list, tmp_path: Path, cloud: dict,
-                                            monkeypatch: pytest.MonkeyPatch, status: str) -> None:
+def test_cost_goes_to_note_field_and_ledger(
+    cfg: fb.FlowConfig, chain: list, tmp_path: Path, cloud: dict, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
     log = tmp_path / "job.log"
     log.write_text(LOG)
     cloud.update({"0404db49-bd7b-42a1-a28b-e6f9509221e4": 6.0, "34caa253-d3fd-45f7-8af4-e6121c777eff": 6.0})
@@ -617,7 +708,9 @@ def test_cost_goes_to_note_field_and_ledger(cfg: fb.FlowConfig, chain: list, tmp
     assert len(ledger.read_text().splitlines()) == 2
 
 
-def test_cost_without_field_only_warns(cfg: fb.FlowConfig, chain: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cost_without_field_only_warns(
+    cfg: fb.FlowConfig, chain: list, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     log = tmp_path / "job.log"
     log.write_text(LOG)
     chain[0]["sg_status_list"] = "csq"
@@ -638,8 +731,14 @@ def test_cost_reporting_off(cfg: fb.FlowConfig, chain: list, tmp_path: Path, mon
     assert not (Path(cfg.work_dir) / "costs.csv").exists()
 
 
-def test_cost_command_prints_without_flow(cfg: fb.FlowConfig, chain: list, tmp_path: Path, cloud: dict,
-                                          monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+def test_cost_command_prints_without_flow(
+    cfg: fb.FlowConfig,
+    chain: list,
+    tmp_path: Path,
+    cloud: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
     log = tmp_path / "job.log"
     log.write_text(LOG)
     cloud["0404db49-bd7b-42a1-a28b-e6f9509221e4"] = 6.0
@@ -654,9 +753,14 @@ def test_cost_command_prints_without_flow(cfg: fb.FlowConfig, chain: list, tmp_p
 
 
 def test_note_lists_the_agents_objects_and_skipped_notes() -> None:
-    r = {"status": "ok", "seconds": 90, "output": "/x/clean.####.exr", "log": "/x/log.txt",
-         "files": "cleanup_nuke_script=/x/clean.nk; cleanup_objects=buoy_left: left orange buoy\n"
-                  "buoy_right: right orange buoy; cleanup_skipped=make it warmer: a grade, not a removal"}
+    r = {
+        "status": "ok",
+        "seconds": 90,
+        "output": "/x/clean.####.exr",
+        "log": "/x/log.txt",
+        "files": "cleanup_nuke_script=/x/clean.nk; cleanup_objects=buoy_left: left orange buoy\n"
+        "buoy_right: right orange buoy; cleanup_skipped=make it warmer: a grade, not a removal",
+    }
     text = fb.describe(r, "Cleanup")
     assert "files: cleanup_nuke_script=/x/clean.nk\n" in text
     assert "Objects (from the client notes):\n  buoy_left: left orange buoy\n  buoy_right: right orange buoy" in text

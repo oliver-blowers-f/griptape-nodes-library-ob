@@ -61,9 +61,7 @@ def propagate_tangent_covs(bearings: Tensor, proj: Tensor, covs: Tensor) -> Tens
     # derr_dp[..., [0, 1], [2, 2]] = derr_dz
     # Jacobian of the error w.r.t. the coordinates in the tangent plane
     derr_dbasis = derr_dp @ Unit3.get_tangent_basis(bearings)
-    error_covs = ut.fast_small_matmul(
-        derr_dbasis * covs[..., None, :], derr_dbasis.transpose(-1, -2)
-    )
+    error_covs = ut.fast_small_matmul(derr_dbasis * covs[..., None, :], derr_dbasis.transpose(-1, -2))
     return error_covs
 
 
@@ -155,9 +153,7 @@ class Pinhole(BaseCamera):
         bearings = torch.cat((unproj, unproj.new_ones((*unproj.shape[:-1], 1))), dim=-1)
         return F.normalize(bearings, dim=-1), None
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         The pinhole projection in the x-image direction is:
@@ -182,11 +178,9 @@ class Pinhole(BaseCamera):
             (..., 4) fitted intrinsic parameters: fx, fy, cx, cy.
         """
         eps = torch.finfo(bearings.dtype).eps
-        assert (
-            self.get_min_sample_size(cxcy is not None)
-            == im_coords.shape[-2]
-            == bearings.shape[-2]
-        ), "Input sizes do not match the minimal sample size."
+        assert self.get_min_sample_size(cxcy is not None) == im_coords.shape[-2] == bearings.shape[-2], (
+            "Input sizes do not match the minimal sample size."
+        )
 
         if cxcy is None:
             proj = bearings[..., :2] / bearings[..., 2:].clamp(eps)
@@ -230,9 +224,7 @@ class Pinhole(BaseCamera):
 
         # propagate covariances if present (..., N, 2, 2)
         if covs is not None:
-            e_covs = propagate_tangent_covs(
-                bearings, proj, covs.clamp(torch.finfo(covs.dtype).eps)
-            )
+            e_covs = propagate_tangent_covs(bearings, proj, covs.clamp(torch.finfo(covs.dtype).eps))
             Ws, info = torch.linalg.inv_ex(e_covs)
             valid = valid & (info == 0)
         else:
@@ -255,9 +247,7 @@ class Pinhole(BaseCamera):
         invf, info = ut.solve_2dweighted_lstsq(As, bs, Ws, valid)  # (..., 2)
         return torch.cat((invf.reciprocal(), cxcy), dim=-1), info
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Jacobian of the bearings w.r.t. the intrinsic parameters.
 
         Args:
@@ -274,8 +264,7 @@ class Pinhole(BaseCamera):
         proj = x[..., :2]  # (..., N, 2)
         x_inorm = 1 / torch.linalg.norm(x, dim=-1, keepdim=True)[..., None]
         db_dmxy = x_inorm * (
-            x.new_zeros((3, 2)).fill_diagonal_(1)
-            - x_inorm**2 * x[..., None] * proj[..., None, :]
+            x.new_zeros((3, 2)).fill_diagonal_(1) - x_inorm**2 * x[..., None] * proj[..., None, :]
         )  # (..., N, 3, 2)
 
         num_f = self.NUM_F
@@ -289,9 +278,7 @@ class Pinhole(BaseCamera):
         )  # (..., N, 2, 4)
         return ut.fast_small_matmul(db_dmxy, dmxy_dfc)
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Jacobian of the bearings w.r.t. the intrinsic image coordinates.
 
         Args:
@@ -308,8 +295,7 @@ class Pinhole(BaseCamera):
         proj = x[..., :2]  # (..., N, 2)
         x_inorm = 1 / torch.linalg.norm(x, dim=-1, keepdim=True)[..., None]
         db_dmxy = x_inorm * (
-            x.new_zeros((3, 2)).fill_diagonal_(1)
-            - x_inorm**2 * x[..., None] * proj[..., None, :]
+            x.new_zeros((3, 2)).fill_diagonal_(1) - x_inorm**2 * x[..., None] * proj[..., None, :]
         )  # (..., N, 3, 2)
         db_dim = db_dmxy / params[..., None, None, : self.NUM_F]
         return db_dim

@@ -6,6 +6,10 @@ name becomes its EXR layer. Unnamed objects get a name made from their prompt
 
 Leading verbs like "remove" or "paint out" are dropped from the prompt, because the segmenter wants
 the thing to find, not the instruction.
+
+For object replacement, a line also says what to change after a '|':
+`boot: brown leather boot | change the boot to black leather`. The prompt finds the object; the
+change is the instruction for the image and video models.
 """
 
 from __future__ import annotations
@@ -37,9 +41,10 @@ class CleanupObject:
     name: str  # EXR layer name: letters, digits, underscore; starts with a letter
     prompt: str  # what the segmenter looks for, e.g. "boom microphone"
     text: str  # the original line, for logs and the Nuke script
+    change: str = ""  # object replacement: what to change, e.g. "change the boot to black leather"
 
     def describe(self) -> str:
-        return f"{self.name}: {self.prompt}"
+        return f"{self.name}: {self.prompt}" + (f" | {self.change}" if self.change else "")
 
 
 def layer_name(text: str) -> str:
@@ -73,6 +78,8 @@ def parse_objects(description: str) -> list[CleanupObject]:
             m = None  # 'remove the sign: ...' is an instruction, not a name
         explicit = bool(m)
         name_text, body = (m[1], m[2]) if m else ("", line)
+        body, _, change = body.partition("|")
+        change = " ".join(change.split()).strip(" .")
         prompt = clean_prompt(body)
         if not prompt:
             continue
@@ -89,7 +96,7 @@ def parse_objects(description: str) -> list[CleanupObject]:
                 n += 1
             name = f"{name}_{n}"
         used.add(name)
-        objects.append(CleanupObject(name=name, prompt=prompt, text=line))
+        objects.append(CleanupObject(name=name, prompt=prompt, text=line, change=change))
     if not objects:
         raise ObjectListError(
             "The task description lists nothing to remove. Write one object per line or separate them "

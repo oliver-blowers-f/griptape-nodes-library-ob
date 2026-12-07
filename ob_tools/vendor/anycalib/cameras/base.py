@@ -36,9 +36,7 @@ class BaseCamera(ABC):
         """Minimal number of 2D-3D samples needed to fit the intrinsics."""
 
     @abstractmethod
-    def project(
-        self, params: Tensor, points_3d: Tensor
-    ) -> tuple[Tensor, Tensor | None]:
+    def project(self, params: Tensor, points_3d: Tensor) -> tuple[Tensor, Tensor | None]:
         """Project 3D points in the reference of the camera to image coordinates.
 
         Args:
@@ -50,9 +48,7 @@ class BaseCamera(ABC):
         """
 
     @abstractmethod
-    def unproject(
-        self, params: Tensor, points_2d: Tensor
-    ) -> tuple[Tensor, Tensor | None]:
+    def unproject(self, params: Tensor, points_2d: Tensor) -> tuple[Tensor, Tensor | None]:
         """Unproject image coordinates to unit bearing vectors in the camera frame.
 
         Args:
@@ -66,9 +62,7 @@ class BaseCamera(ABC):
         """
 
     @abstractmethod
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -107,9 +101,7 @@ class BaseCamera(ABC):
         """
 
     @abstractmethod
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -122,9 +114,7 @@ class BaseCamera(ABC):
         """
 
     @abstractmethod
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -152,9 +142,7 @@ class BaseCamera(ABC):
             "k": params[..., num_f + 2 :],  # empty tensor for models without distortion
         }
 
-    def scale_and_shift(
-        self, params: Tensor, scale: Tensor, shift: Tensor, copy: bool = True
-    ):
+    def scale_and_shift(self, params: Tensor, scale: Tensor, shift: Tensor, copy: bool = True):
         """Scale the focal length(s) and scale and shift the principal point.
 
         This method assumes that the origin (0, 0) of image coordinates is located at
@@ -174,14 +162,8 @@ class BaseCamera(ABC):
         """
         self.validate_params(params)
         num_f = self.NUM_F
-        if (
-            num_f == 1
-            and scale.shape[-1] == 2
-            and ((scale[..., 0] - scale[..., 1]).abs() > 1e-2).any()
-        ):
-            raise ValueError(
-                f"Different scales in x and y, but just one focal length: {scale}"
-            )
+        if num_f == 1 and scale.shape[-1] == 2 and ((scale[..., 0] - scale[..., 1]).abs() > 1e-2).any():
+            raise ValueError(f"Different scales in x and y, but just one focal length: {scale}")
         elif num_f == 1 and scale.shape[-1] == 2:
             scale = scale.mean(dim=-1, keepdim=True)
         scale = scale[..., 0, None] if num_f == 1 else scale
@@ -191,9 +173,7 @@ class BaseCamera(ABC):
         params[..., num_f : num_f + 2] = params[..., num_f : num_f + 2] * scale + shift
         return params
 
-    def reverse_scale_and_shift(
-        self, params: Tensor, scale: Tensor, shift: Tensor, copy: bool = True
-    ):
+    def reverse_scale_and_shift(self, params: Tensor, scale: Tensor, shift: Tensor, copy: bool = True):
         """Reverse focal length(s) scaling and scale-shift of the principal point.
 
         This method assumes that the origin (0, 0) of image coordinates is located at
@@ -213,29 +193,19 @@ class BaseCamera(ABC):
         """
         self.validate_params(params)
         num_f = self.NUM_F
-        if (
-            num_f == 1
-            and scale.shape[-1] == 2
-            and ((scale[..., 0] - scale[..., 1]).abs() > 1e-2).any()
-        ):
-            raise ValueError(
-                f"Different scales in x and y, but just one focal length: {scale}"
-            )
+        if num_f == 1 and scale.shape[-1] == 2 and ((scale[..., 0] - scale[..., 1]).abs() > 1e-2).any():
+            raise ValueError(f"Different scales in x and y, but just one focal length: {scale}")
         elif num_f == 1 and scale.shape[-1] == 2:
             scale = scale.mean(dim=-1, keepdim=True)
         scale = scale[..., 0, None] if num_f == 1 else scale
 
         params = params.clone() if copy else params
         params[..., :num_f] = params[..., :num_f] / scale
-        params[..., num_f : num_f + 2] = (
-            params[..., num_f : num_f + 2] - shift
-        ) / scale
+        params[..., num_f : num_f + 2] = (params[..., num_f : num_f + 2] - shift) / scale
         return params
 
     @staticmethod
-    def pixel_grid_coords(
-        h: int, w: int, ref_tensor: Tensor, offset: float = 0.5
-    ) -> Tensor:
+    def pixel_grid_coords(h: int, w: int, ref_tensor: Tensor, offset: float = 0.5) -> Tensor:
         """Generate image coordinates for a given image size.
 
         The `offset` argument is useful for defining what does the grid represent:
@@ -258,9 +228,7 @@ class BaseCamera(ABC):
         im_coords = torch.stack(torch.meshgrid(x, y, indexing="xy"), dim=-1)
         return im_coords + offset
 
-    def ray_grid(
-        self, h: int, w: int, params: Tensor, offset: float = 0.5
-    ) -> tuple[Tensor, Tensor | None]:
+    def ray_grid(self, h: int, w: int, params: Tensor, offset: float = 0.5) -> tuple[Tensor, Tensor | None]:
         """Generate a uniform grid of unit bearing vectors for a given image size.
 
         Args:
@@ -303,11 +271,7 @@ class BaseCamera(ABC):
         im_coords[..., 1, 1] = h
         # unproject
         bearings, valid = self.unproject(params, im_coords)  # (..., 2, 3)
-        valid = (
-            h.new_ones(h.shape, dtype=torch.bool)
-            if valid is None
-            else valid.all(dim=-1)
-        )
+        valid = h.new_ones(h.shape, dtype=torch.bool) if valid is None else valid.all(dim=-1)
         # vfov = sum of angles between each ray and the optical axis ([0, 0, 1])
         angles = torch.acos(bearings[..., 2].clamp(-1, 1))  # (..., 2)
         vfov = angles.sum(dim=-1)
@@ -340,11 +304,7 @@ class BaseCamera(ABC):
         im_coords[..., 1, 0] = w
         # unproject
         bearings, valid = self.unproject(params, im_coords)  # (..., 2, 3)
-        valid = (
-            w.new_ones(w.shape, dtype=torch.bool)
-            if valid is None
-            else valid.all(dim=-1)
-        )
+        valid = w.new_ones(w.shape, dtype=torch.bool) if valid is None else valid.all(dim=-1)
         # hfov = sum of angles between each ray and the optical axis ([0, 0, 1])
         angles = torch.acos(bearings[..., 2].clamp(-1, 1))  # (..., 2)
         hfov = angles.sum(dim=-1)
@@ -362,9 +322,7 @@ class BaseCamera(ABC):
         Returns:
             (...,) vertical field of view in radians.
         """
-        assert "f" in self.PARAMS_IDX or "fy" in self.PARAMS_IDX, (
-            f"focal length not found in camera model {self.NAME}"
-        )
+        assert "f" in self.PARAMS_IDX or "fy" in self.PARAMS_IDX, f"focal length not found in camera model {self.NAME}"
         self.validate_params(params)
 
         if isinstance(h, int):
@@ -404,9 +362,7 @@ class BaseCamera(ABC):
         """
         return jac
 
-    def fit_dist_from_radii(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, Tensor | None]:
+    def fit_dist_from_radii(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, Tensor | None]:
         """Fit distortion parameters from sensor and ray radii.
 
         Args:
@@ -479,9 +435,7 @@ class BaseCamera(ABC):
         theta = self.ideal_unprojection(r, target_proj)
         phi = torch.atan2(im_n[..., 1], im_n[..., 0])
         R = torch.sin(theta)
-        rays = torch.stack(
-            (R * torch.cos(phi), R * torch.sin(phi), torch.cos(theta)), dim=-1
-        )  # (B, H*W, 3)
+        rays = torch.stack((R * torch.cos(phi), R * torch.sin(phi), torch.cos(theta)), dim=-1)  # (B, H*W, 3)
         if num_f == 2:
             params = params.clone()
             params[..., :2] = f.amax(dim=-1, keepdim=True)

@@ -59,9 +59,7 @@ def test_read_shots_aliases_and_tasks(tmp_path: Path, config: rb.Config, plate: 
 def test_read_shots_problems(tmp_path: Path, config: rb.Config) -> None:
     csv_path = write_csv(
         tmp_path,
-        "shot,plate_path,first_frame,last_frame,tasks\n"
-        "SH010,/x/a.####.exr,1010,1001,teleport\n"
-        "SH010,,,,\n",
+        "shot,plate_path,first_frame,last_frame,tasks\nSH010,/x/a.####.exr,1010,1001,teleport\nSH010,,,,\n",
     )
     _, problems = rb.read_shots(csv_path, config)
     text = "\n".join(problems)
@@ -282,7 +280,9 @@ def test_published_values_that_are_not_files(config: rb.Config, tmp_path: Path) 
     (exr.parent / "SH_cleanup.1001.exr").write_bytes(b"x")
     nk = exr.parent / "SH_cleanup.nk"
     nk.write_text("Root {}")
-    out = {"End Flow": {"output_path": str(exr), "nuke_script": str(nk), "elements": "buoy_left,buoy_right", "missing": ""}}
+    out = {
+        "End Flow": {"output_path": str(exr), "nuke_script": str(nk), "elements": "buoy_left,buoy_right", "missing": ""}
+    }
     status, message, pub = rb.collect_published(task, out, 0)
     assert (status, message) == ("ok", "")
     assert pub == {"cleanup_exr": str(exr), "cleanup_nuke_script": str(nk), "cleanup_elements": "buoy_left,buoy_right"}

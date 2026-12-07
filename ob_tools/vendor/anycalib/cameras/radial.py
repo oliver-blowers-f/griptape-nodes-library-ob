@@ -16,11 +16,8 @@ def cbrt(x: Tensor) -> Tensor:
 
 
 class NewtonUndistortRadii(torch.autograd.Function):
-
     @staticmethod
-    def forward(
-        ctx, k: Tensor, radii_d: Tensor, n_iters: int = 25, undist_tol: float = 1e-5
-    ) -> tuple[Tensor, Tensor]:
+    def forward(ctx, k: Tensor, radii_d: Tensor, n_iters: int = 25, undist_tol: float = 1e-5) -> tuple[Tensor, Tensor]:
         """Newton method for undistorting radii.
 
         Solve for the undistorted radius, r_u, in:
@@ -137,9 +134,7 @@ def compute_distortion(radii_u2: Tensor, k: Tensor) -> Tensor:
     return dist
 
 
-def propagate_tangent_covs(
-    bearings: Tensor, proj: Tensor, covs: Tensor, k: Tensor
-) -> Tensor:
+def propagate_tangent_covs(bearings: Tensor, proj: Tensor, covs: Tensor, k: Tensor) -> Tensor:
     """Propagate covariances expressed in the tangent space of the bearings to the
     space where errors are linear w.r.t. the intrinsic parameters.
 
@@ -167,9 +162,7 @@ def propagate_tangent_covs(
     derr_dp[..., 2] = -proj * derr_dxy[..., None]
     # Jacobian of the error w.r.t. the coordinates in the tangent plane
     derr_dbasis = derr_dp @ Unit3.get_tangent_basis(bearings)
-    error_covs = ut.fast_small_matmul(
-        derr_dbasis * covs[..., None, :], derr_dbasis.transpose(-1, -2)
-    )
+    error_covs = ut.fast_small_matmul(derr_dbasis * covs[..., None, :], derr_dbasis.transpose(-1, -2))
     return error_covs
 
 
@@ -293,9 +286,7 @@ class Radial(BaseCamera):
         im_coords = f[..., None, :] * proj_d + c[..., None, :]
         return im_coords, points_3d[..., 2] > 0
 
-    def unproject(
-        self, params: Tensor, points_2d: Tensor
-    ) -> tuple[Tensor, Tensor | None]:
+    def unproject(self, params: Tensor, points_2d: Tensor) -> tuple[Tensor, Tensor | None]:
         """Unproject image coordinates to unit bearing vectors in the camera frame.
 
         Args:
@@ -330,9 +321,7 @@ class Radial(BaseCamera):
             ru = torch.where(disc >= 0, sol_p, sol_n)
             valid = None
         else:
-            ru, valid = newton_undistort_radii(
-                k, rd, self.undist_iters, self.undist_tol
-            )
+            ru, valid = newton_undistort_radii(k, rd, self.undist_iters, self.undist_tol)
         # undistort image coordinates: p_u = p_d * r_u / r_d = p_d / dist
         eps = torch.finfo(rd.dtype).eps
         unproj = unproj_d * (ru / rd.clamp(eps))[..., None]
@@ -340,9 +329,7 @@ class Radial(BaseCamera):
         bearings = torch.cat((unproj, unproj.new_ones((*unproj.shape[:-1], 1))), dim=-1)
         return F.normalize(bearings, dim=-1), valid
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -353,11 +340,9 @@ class Radial(BaseCamera):
         Returns:
             (..., D) fitted intrinsic parameters: fx, fy, cx, cy, k1, ...
         """
-        assert (
-            self.get_min_sample_size(cxcy is not None)
-            == im_coords.shape[-2]
-            == bearings.shape[-2]
-        ), "Input sizes do not match the minimal sample size"
+        assert self.get_min_sample_size(cxcy is not None) == im_coords.shape[-2] == bearings.shape[-2], (
+            "Input sizes do not match the minimal sample size"
+        )
 
         As, bs = self._form_batched_system(im_coords, bearings, cxcy)
         A = As.flatten(-3, -2)[..., : As.shape[-1], :]  # (..., D, D)
@@ -405,14 +390,10 @@ class Radial(BaseCamera):
         nf = self.NUM_F  # number of focal lengths
         fac = im_coords.amax(-2 if nf == 2 else (-2, -1), keepdim=True)  # (..,1, {2,1})
 
-        As, bs = self._form_batched_system(
-            im_coords / fac, bearings, None if cxcy is None else cxcy / fac.squeeze(-2)
-        )
+        As, bs = self._form_batched_system(im_coords / fac, bearings, None if cxcy is None else cxcy / fac.squeeze(-2))
 
         if covs is not None:
-            assert (
-                params0 is not None
-            ), "Approximate parameters are required when covs are provided."
+            assert params0 is not None, "Approximate parameters are required when covs are provided."
             # NOTE: bs = proj
             k0 = params0[..., self.NUM_F + 2 :]
             eps = torch.finfo(covs.dtype).eps
@@ -468,9 +449,7 @@ class Radial(BaseCamera):
             As[..., offset + i] = proj_radii
         return As, proj
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -517,9 +496,7 @@ class Radial(BaseCamera):
         in_f = -1 / f.clamp(torch.finfo(f.dtype).eps)[..., None, :]
         proj_d = (c[..., None, :] - im_coords) * in_f
         dprojd_df = (
-            (proj_d * in_f)[..., None]
-            if self.NUM_F == 1
-            else (proj_d * in_f).diag_embed()
+            (proj_d * in_f)[..., None] if self.NUM_F == 1 else (proj_d * in_f).diag_embed()
         )  # (..., N, 2, {1, 2})
         dprojd_dc = in_f.expand_as(proj_d).diag_embed()  # (..., N, 2, 2)
 
@@ -527,9 +504,7 @@ class Radial(BaseCamera):
         dprojd_dparams = torch.cat((dprojd_df, dprojd_dc, -dprojd_dk), dim=-1)
         return ut.fast_small_matmul(dbearing_dprojd, dprojd_dparams)
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Jacobian of the bearings wrt image coordinates.
 
         Args:

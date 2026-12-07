@@ -82,9 +82,7 @@ class Unit3:
         theta = torch.linalg.norm(tangent_coords, dim=-1, keepdim=True)  # (..., 1)
         small = theta <= torch.finfo(theta.dtype).eps  # (..., 1)
         theta_guard = torch.where(small, 1, theta)  # guard for 0 div in θ/sin(θ)
-        exp = torch.cos(theta) * unit_vecs + torch.where(
-            small, v, torch.sin(theta_guard) * v / theta_guard
-        )
+        exp = torch.cos(theta) * unit_vecs + torch.where(small, v, torch.sin(theta_guard) * v / theta_guard)
         return exp
 
     @staticmethod
@@ -172,9 +170,7 @@ class Unit3:
         # guard for 0 div in theta/sin(theta)
         theta = torch.where(not_parallel, Unit3.distance(z1, vecs)[..., None], 1)
         # logmap
-        local_coords = torch.where(
-            not_parallel, theta / torch.sin(theta) * vecs[..., :2], vecs[..., :2]
-        )
+        local_coords = torch.where(not_parallel, theta / torch.sin(theta) * vecs[..., :2], vecs[..., :2])
         return local_coords
 
     @staticmethod
@@ -347,15 +343,9 @@ class Unit3:
         # fill
         dlog_dx_term2[:, 0, 0] = -x2 * xy0_xy2 * inorm_x0x2_cub
         dlog_dx_term2[:, 0, 2] = x0 * xy0_xy2 * inorm_x0x2_cub
-        dlog_dx_term2[:, 1, 0] = (
-            x0**3 * y1 + x012 * y2 + x0 * x2**2 * y1 - x1 * x2**2 * y0
-        ) * inorm_x0x2_cub
+        dlog_dx_term2[:, 1, 0] = (x0**3 * y1 + x012 * y2 + x0 * x2**2 * y1 - x1 * x2**2 * y0) * inorm_x0x2_cub
         dlog_dx_term2[:, 1, 1] = -xy0_xy2 * basis[:, 1, 1].clamp(eps).reciprocal()
-        dlog_dx_term2[:, 1, 2] = (
-            -(x0**2) * x1 * y2 + x0**2 * x2 * y1 + x012 * y0 + x2**3 * y1
-        ) * inorm_x0x2_cub
+        dlog_dx_term2[:, 1, 2] = (-(x0**2) * x1 * y2 + x0**2 * x2 * y1 + x012 * y0 + x2**3 * y1) * inorm_x0x2_cub
         # correct Jacobian for non-(near-)parallel vectors
-        dlog_dx_term2 = torch.where(
-            not_parallel, theta_cosec * dlog_dx_term2, dlog_dx_term2
-        )
+        dlog_dx_term2 = torch.where(not_parallel, theta_cosec * dlog_dx_term2, dlog_dx_term2)
         return (dlog_dx_term1 + dlog_dx_term2).view(*ref_vecs.shape[:-1], 2, 3), valid

@@ -39,9 +39,7 @@ def subsample(total: int, h: int, w: int, *tensors):
     y = torch.arange(0.5 * step, h, step, device=dev).long()
     x, y = torch.meshgrid(x, y, indexing="xy")
     idx = y.flatten() * w + x.flatten()  # flattened indexes
-    subsampled = [
-        t[..., idx, :].contiguous() if isinstance(t, Tensor) else t for t in tensors
-    ]
+    subsampled = [t[..., idx, :].contiguous() if isinstance(t, Tensor) else t for t in tensors]
     return subsampled
 
 
@@ -64,9 +62,7 @@ def remove_borders(h: int, w: int, border: int, *tensors):
     y = torch.arange(border, h - border, device=dev)
     x, y = torch.meshgrid(x, y, indexing="xy")
     idx = y.flatten() * w + x.flatten()  # flattened indexes
-    subsampled = [
-        t[..., idx, :].contiguous() if isinstance(t, Tensor) else t for t in tensors
-    ]
+    subsampled = [t[..., idx, :].contiguous() if isinstance(t, Tensor) else t for t in tensors]
     return subsampled
 
 
@@ -98,8 +94,7 @@ class Calibrator:
             self.optimizer = LevMarCalib(nonlin_opt_conf)
         else:
             raise ValueError(
-                "The nonlinear optimizer must be either 'gauss_newton' or 'lev_mar'. "
-                f"However, got: {nonlin_opt_method}"
+                f"The nonlinear optimizer must be either 'gauss_newton' or 'lev_mar'. However, got: {nonlin_opt_method}"
             )
 
     def __call__(self, pred: dict, data: dict) -> dict:
@@ -117,16 +112,12 @@ class Calibrator:
             rays: Tensor
             obs: Tensor | list[None]
             im_coords: Tensor
-            rays, obs, im_coords = remove_borders(
-                h, w, self.rm_borders, rays, obs, im_coords
-            )
+            rays, obs, im_coords = remove_borders(h, w, self.rm_borders, rays, obs, im_coords)
         if self.sample_size > 0:
             rays: Tensor
             obs: Tensor | list[None]
             im_coords: Tensor
-            rays, obs, im_coords = subsample(
-                self.sample_size, h, w, rays, obs, im_coords
-            )
+            rays, obs, im_coords = subsample(self.sample_size, h, w, rays, obs, im_coords)
 
         # control optimization of principal point
         cxcy = data.get("cxcy", None)
@@ -153,15 +144,11 @@ class Calibrator:
                         continue
 
             # nonlinear refinement
-            intrinsics_opt, cost0, cost, intrins_icovs_ = optimizer(
-                cam_, intrinsics_, im_coords, obs_, None, fix_cxcy
-            )
+            intrinsics_opt, cost0, cost, intrins_icovs_ = optimizer(cam_, intrinsics_, im_coords, obs_, None, fix_cxcy)
             success_ = success_ and cost < cost0
             intrinsics_icovs.append(intrins_icovs_)
             if cost > cost0:
-                print(
-                    f"WARNING: Worse cost after optimization: {cost:.2e} > {cost0:.2e}"
-                )
+                print(f"WARNING: Worse cost after optimization: {cost:.2e} > {cost0:.2e}")
             else:
                 intrinsics_ = intrinsics_opt
 
@@ -169,9 +156,7 @@ class Calibrator:
             success.append(success_)
 
         out = {"intrinsics": intrinsics, "success": torch.stack(success)}
-        return (
-            out if optimizer is None else out | {"intrinsics_icovs": intrinsics_icovs}
-        )
+        return out if optimizer is None else out | {"intrinsics_icovs": intrinsics_icovs}
 
 
 class AnyCalib(torch.nn.Module):
@@ -246,11 +231,7 @@ class AnyCalib(torch.nn.Module):
         if model_id is not None:
             # load pretrained weights
             if model_id not in self.AVAILABLE_MODELS:
-                raise ValueError(
-                    f"Invalid model id: {model_id=}. Available models:\n\n".join(
-                        self.AVAILABLE_MODELS
-                    )
-                )
+                raise ValueError(f"Invalid model id: {model_id=}. Available models:\n\n".join(self.AVAILABLE_MODELS))
 
             url = f"https://github.com/javrtg/AnyCalib/releases/download/v1.0.0/{model_id}.pt"
             model_dir = f"{torch.hub.get_dir()}/anycalib"
@@ -267,9 +248,7 @@ class AnyCalib(torch.nn.Module):
         # reshape to (B, H*W, {3, 2})
         b, _, h, w = data["image"].shape
         out["rays"] = out["rays"].permute(0, 2, 3, 1).view(b, h * w, 3)
-        out["tangent_coords"] = out["fov_field"] = (
-            out["tangent_coords"].permute(0, 2, 3, 1).view(b, h * w, 2)
-        )
+        out["tangent_coords"] = out["fov_field"] = out["tangent_coords"].permute(0, 2, 3, 1).view(b, h * w, 2)
         out |= self.calibrator(out, data)
         return out
 
@@ -299,17 +278,13 @@ class AnyCalib(torch.nn.Module):
         # based on the initial resize, correct focal length and principal point
         for i, (intrins, cam_id_) in enumerate(zip(pred["intrinsics"], cam_id)):
             cam = CameraFactory.create_from_id(cam_id_)
-            pred["intrinsics"][i] = cam.reverse_scale_and_shift(
-                intrins, scale_xy, shift_xy
-            )
+            pred["intrinsics"][i] = cam.reverse_scale_and_shift(intrins, scale_xy, shift_xy)
         if non_batched:
             pred = {k: v[0] for k, v in pred.items()}
         pred |= {"pred_size": target_size}
         return pred
 
-    def compute_target_size(
-        self, target_res: float, target_ar: float
-    ) -> tuple[int, int]:
+    def compute_target_size(self, target_res: float, target_ar: float) -> tuple[int, int]:
         """Compute the target image size given the target resolution and aspect ratio."""
         w = sqrt(target_res / target_ar)
         h = target_ar * w
@@ -319,9 +294,7 @@ class AnyCalib(torch.nn.Module):
         return target_size
 
     @staticmethod
-    def set_im_size(
-        im: Tensor, target_size: tuple[int, int]
-    ) -> tuple[Tensor, Tensor, Tensor]:
+    def set_im_size(im: Tensor, target_size: tuple[int, int]) -> tuple[Tensor, Tensor, Tensor]:
         """Transform an image to the target size by center cropping and downscaling.
 
         This function also returns the scales and offsets needed to update the intrinsics
@@ -376,9 +349,7 @@ class AnyCalib(torch.nn.Module):
             # crop (negative pad) width, otherwise we would need to pad the height
             crop_w = round(w - h * ar_t)
             im = im[..., crop_w // 2 : w - crop_w + crop_w // 2]
-            shift_xy[0] = -(
-                crop_w // 2
-            )  # NOTE: careful: -(crop_w // 2) != -crop_w // 2
+            shift_xy[0] = -(crop_w // 2)  # NOTE: careful: -(crop_w // 2) != -crop_w // 2
         else:
             # crop height
             crop_h = round(h - w / ar_t)
@@ -387,9 +358,7 @@ class AnyCalib(torch.nn.Module):
         h, w = im.shape[-2:]
 
         # downsample to the target resolution
-        im = F.interpolate(
-            im, target_size, mode="bicubic", align_corners=False, antialias=True
-        ).clamp(0, 1)
+        im = F.interpolate(im, target_size, mode="bicubic", align_corners=False, antialias=True).clamp(0, 1)
         scale_2_xy = torch.tensor((wt / w, ht / h), device=im.device)
         # for updating the intrinsics
         scale_xy = scale_1_xy * scale_2_xy
@@ -416,11 +385,7 @@ class AnyCalib(torch.nn.Module):
         from huggingface_hub import hf_hub_download
 
         if model_id not in self.AVAILABLE_MODELS:
-            raise ValueError(
-                f"Invalid model id: {model_id=}. Available models:\n\n".join(
-                    self.AVAILABLE_MODELS
-                )
-            )
+            raise ValueError(f"Invalid model id: {model_id=}. Available models:\n\n".join(self.AVAILABLE_MODELS))
 
         # load pretrained weights
         ckpt_path = hf_hub_download(

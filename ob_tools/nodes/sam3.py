@@ -77,7 +77,7 @@ class Sam3VideoMask(SuccessFailureNode):
             ParameterString(
                 name="prompt",
                 default_value="",
-                tooltip="What to find: a short noun phrase, e.g. 'left orange buoy', 'metal camera dolly track'.",
+                tooltip="What to find: a short noun phrase, e.g. 'left orange buoy'. Add parts of the same structure that look different with '+': 'metal camera dolly track + wooden block' (parts are kept only where they touch the main mask).",
                 placeholder_text="left orange buoy",
                 allowed_modes=_IN,
             )
@@ -119,6 +119,20 @@ class Sam3VideoMask(SuccessFailureNode):
                 name="despeckle",
                 default_value=True,
                 tooltip="Remove stray specks SAM 3 adds away from the object for a frame or two (they make the cleanup flicker). Thin objects and parts that are tracked steadily are kept.",
+                allowed_modes=_IN,
+            )
+            ParameterBool(
+                name="refine",
+                default_value=False,
+                tooltip="Look again close up: crop to the object, run SAM 3 a second time and add what it finds touching the mask (thin parts the first pass missed). Never removes mask. About doubles the SAM 3 time; no cost. Skipped when the object fills most of the frame.",
+                allowed_modes=_IN,
+            )
+            ParameterInt(
+                name="smooth_frames",
+                default_value=0,
+                min_val=0,
+                max_val=3,
+                tooltip="Steady the mask over time: each pixel takes the majority over this many frames either side, so holes or extra bits lasting a frame or so go. 0 = off. Frames where the object moves fast keep their own mask.",
                 allowed_modes=_IN,
             )
             ParameterInt(
@@ -228,19 +242,20 @@ class Sam3VideoMask(SuccessFailureNode):
                     last[0] = time.time()
                     logger.info("%s: SAM 3 '%s' frame %d/%d", self.name, prompt, done, total)
 
-            seg = await to_thread(
-                sam3.segment_video,
-                frames,
-                prompt,
-                score_threshold=float(self.get_parameter_value("score_threshold") or 0.0),
-                fallback_threshold=_float(self.get_parameter_value("fallback_threshold"), 0.3),
-                by_position=bool(self.get_parameter_value("by_position")),
-                max_instances=int(self.get_parameter_value("max_instances") or 0),
-                device=str(self.get_parameter_value("device") or "auto"),
-                precision=str(self.get_parameter_value("precision") or "bf16"),
-                token=_hf_token(),
-                progress=progress,
-            )
+            sam_args = {
+                "score_threshold": float(self.get_parameter_value("score_threshold") or 0.0),
+                "fallback_threshold": _float(self.get_parameter_value("fallback_threshold"), 0.3),
+                "by_position": bool(self.get_parameter_value("by_position")),
+                "max_instances": int(self.get_parameter_value("max_instances") or 0),
+                "device": str(self.get_parameter_value("device") or "auto"),
+                "precision": str(self.get_parameter_value("precision") or "bf16"),
+                "token": _hf_token(),
+                "progress": progress,
+            }
+            seg = await to_thread(sam3.segment_parts, frames, prompt, **sam_args)
+            if self.get_parameter_value("refine") and seg.object_ids:
+                seg.masks, refined = await to_thread(sam3.refine, frames, seg, prompt, **sam_args)
+                seg.note = f"{seg.note}; {refined}" if seg.note else refined
             if self.get_parameter_value("despeckle") is not False:
                 cleaned, specks = await to_thread(sam3.despeckle, seg.masks)
                 if specks:
@@ -248,6 +263,11 @@ class Sam3VideoMask(SuccessFailureNode):
                     seg.masks = cleaned
                     removed = f"removed {specks} stray speck(s) on {frames_hit} frame(s)"
                     seg.note = f"{seg.note}; {removed}" if seg.note else removed
+            radius = int(self.get_parameter_value("smooth_frames") or 0)
+            if radius > 0 and seg.object_ids:
+                seg.masks, steadied = await to_thread(sam3.smooth, seg.masks, radius)
+                text = f"smoothed over \u00b1{radius} frame(s): {steadied} frame(s) changed"
+                seg.note = f"{seg.note}; {text}" if seg.note else text
             seconds = time.time() - started
             folder, stem = self._out_dir(video)
             folder.mkdir(parents=True, exist_ok=True)

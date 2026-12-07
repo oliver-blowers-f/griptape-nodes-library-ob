@@ -37,10 +37,7 @@ class GaussNewtonCalib:
         elif res_tangent == "z1":
             self.res_jac_fun = self.res_and_jac_in_z1_tangent
         else:
-            raise ValueError(
-                "`res_tangent` must be 'observed', 'fitted', or 'z1'. However, got: "
-                f"'{res_tangent=}'."
-            )
+            raise ValueError(f"`res_tangent` must be 'observed', 'fitted', or 'z1'. However, got: '{res_tangent=}'.")
         self.res_tangent = res_tangent
         self.max_iters = max_iters
 
@@ -55,9 +52,7 @@ class GaussNewtonCalib:
             # use pseudo-inverse. Useful for ill-conditioned problems in CUDA
             self.compute_update = self.solve_pinv
         else:
-            raise ValueError(
-                "`solver` must be 'normal' or 'qr'. However, got: " f"'{self.solver=}'."
-            )
+            raise ValueError(f"`solver` must be 'normal' or 'qr'. However, got: '{self.solver=}'.")
 
     def __call__(
         self,
@@ -96,18 +91,12 @@ class GaussNewtonCalib:
 
         # obtain indexes of parameters to be optimized
         if fix_cxcy:
-            fix_params = (
-                ["cx", "cy"] if fix_params is None else list(fix_params) + ["cx", "cy"]
-            )
+            fix_params = ["cx", "cy"] if fix_params is None else list(fix_params) + ["cx", "cy"]
         dim = params0.shape[-1]
         optim_idx = (
             None
             if fix_params is None
-            else [
-                idx
-                for (n, idx), _ in zip(cam.PARAMS_IDX.items(), range(dim))
-                if n not in fix_params
-            ]
+            else [idx for (n, idx), _ in zip(cam.PARAMS_IDX.items(), range(dim)) if n not in fix_params]
         )
 
         # current estimates
@@ -120,9 +109,7 @@ class GaussNewtonCalib:
             # solve normal equations J^T W J delta = -J^T W r and update state
             delta = self.compute_update(jac, -residuals, weights_, valid)  # (..., D)
             params = cam.get_optim_update(params, expand_updates(delta, optim_idx, dim))
-            residuals, jac, valid = self.res_jac_fun(
-                cam, observations, params, im_coords
-            )
+            residuals, jac, valid = self.res_jac_fun(cam, observations, params, im_coords)
             jac = cam.get_optim_jac(jac, params)
             jac = jac if optim_idx is None else jac[..., optim_idx]
         final_cost = self.compute_cost(residuals, weights, valid)
@@ -155,16 +142,10 @@ class GaussNewtonCalib:
         # residuals in the tangent space of each observed bearing
         residuals = Unit3.logmap(observed_bearings, best_fit_bearings)  # (.., N, 2)
         # dres/dbearing = dlog/dbearing
-        jac_res_wrt_bearings = Unit3.jac_logmap_wrt_vecs(
-            observed_bearings, best_fit_bearings
-        )  # (..., N, 2, 3)
+        jac_res_wrt_bearings = Unit3.jac_logmap_wrt_vecs(observed_bearings, best_fit_bearings)  # (..., N, 2, 3)
         # dres/dparams = dres/dbearing * dbearing/dparams
-        jac_bearing_wrt_params = cam.jac_bearings_wrt_params(
-            params, best_fit_bearings, im_coords
-        )  # (..., N, 3, D)
-        jac_res_wrt_params = ut.fast_small_matmul(
-            jac_res_wrt_bearings, jac_bearing_wrt_params
-        )
+        jac_bearing_wrt_params = cam.jac_bearings_wrt_params(params, best_fit_bearings, im_coords)  # (..., N, 3, D)
+        jac_res_wrt_params = ut.fast_small_matmul(jac_res_wrt_bearings, jac_bearing_wrt_params)
         return residuals, jac_res_wrt_params, valid
 
     @staticmethod
@@ -197,12 +178,8 @@ class GaussNewtonCalib:
             best_fit_bearings, observed_bearings
         )  # (..., N, 2, 3)
         # dres/dparams = dres/dbearing * dbearing/dparams
-        jac_bearing_wrt_params = cam.jac_bearings_wrt_params(
-            params, best_fit_bearings, im_coords
-        )  # (..., N, 3, D)
-        jac_res_wrt_params = ut.fast_small_matmul(
-            jac_res_wrt_bearings, jac_bearing_wrt_params
-        )
+        jac_bearing_wrt_params = cam.jac_bearings_wrt_params(params, best_fit_bearings, im_coords)  # (..., N, 3, D)
+        jac_res_wrt_params = ut.fast_small_matmul(jac_res_wrt_bearings, jac_bearing_wrt_params)
         # update valid observations for fitting
         valid = valid_jacs if valid is None else valid & valid_jacs
         return residuals, jac_res_wrt_params, valid
@@ -237,12 +214,8 @@ class GaussNewtonCalib:
         # dres/dbearing = dlog/dbearing (..., N, 2, 3)
         jac_res_wrt_bearings = Unit3.jac_logmap_wrt_vecs_at_z1(best_fit_bearings)
         # dres/dparams = dres/dbearing * dbearing/dparams
-        jac_bearing_wrt_params = cam.jac_bearings_wrt_params(
-            params, best_fit_bearings, im_coords
-        )  # (..., N, 3, D)
-        jac_res_wrt_params = ut.fast_small_matmul(
-            jac_res_wrt_bearings, jac_bearing_wrt_params
-        )
+        jac_bearing_wrt_params = cam.jac_bearings_wrt_params(params, best_fit_bearings, im_coords)  # (..., N, 3, D)
+        jac_res_wrt_params = ut.fast_small_matmul(jac_res_wrt_bearings, jac_bearing_wrt_params)
         return residuals, jac_res_wrt_params, valid
 
     @staticmethod
@@ -300,9 +273,7 @@ class GaussNewtonCalib:
         WJs = WJs if mask is None else WJs * mask[..., None, None]
         Wr = neg_res if Ws is None else (Ws * neg_res[..., None]).squeeze(-1)
         Wr = Wr if mask is None else Wr * mask[..., None]
-        results = torch.linalg.lstsq(
-            WJs.flatten(-3, -2), Wr.flatten(-2, -1), driver="gels"
-        )
+        results = torch.linalg.lstsq(WJs.flatten(-3, -2), Wr.flatten(-2, -1), driver="gels")
         return results.solution
 
     @staticmethod
@@ -332,9 +303,7 @@ class GaussNewtonCalib:
         return delta
 
     @staticmethod
-    def compute_cost(
-        res: Tensor, weights: Tensor | None, mask: Tensor | None
-    ) -> Tensor:
+    def compute_cost(res: Tensor, weights: Tensor | None, mask: Tensor | None) -> Tensor:
         """Compute cost with optional weights and mask.
 
         Args:
@@ -350,9 +319,7 @@ class GaussNewtonCalib:
         return cost
 
     @staticmethod
-    def estimate_inverse_covariance(
-        Js: Tensor, mask: Tensor | None = None, Ws: Tensor | None = None
-    ) -> Tensor:
+    def estimate_inverse_covariance(Js: Tensor, mask: Tensor | None = None, Ws: Tensor | None = None) -> Tensor:
         """Aproximate the covariance inverse of the solution as J^T W J.
 
         This aproximation is appropriate for residuals that follow a Gaussian distribution

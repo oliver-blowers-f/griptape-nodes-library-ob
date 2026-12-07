@@ -75,11 +75,7 @@ class SimpleKannalaBrandt(KannalaBrandt):
             As[..., 0] = im_coords - cxcy[..., None, :]
             offset = 1
         # form RHS (..., N, 2)
-        bs = (
-            theta
-            * bearings[..., :2]
-            / ray_radii.clamp(torch.finfo(ray_radii.dtype).eps)
-        )
+        bs = theta * bearings[..., :2] / ray_radii.clamp(torch.finfo(ray_radii.dtype).eps)
         # eqs corresponding to distortion terms
         theta_2 = theta**2
         coeff_i = -theta_2 * bs

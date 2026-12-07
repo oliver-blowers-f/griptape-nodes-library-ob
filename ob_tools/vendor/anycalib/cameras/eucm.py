@@ -94,9 +94,7 @@ class EUCM(BaseCamera):
         if params.shape[-1] != self.NUM_F + 4:
             num_f = self.NUM_F
             total = num_f + 4
-            params_str = (
-                "fx, fy" if self.NUM_F == 2 else "f"
-            ) + ", cx, cy, \u03b1, \u03b2"
+            params_str = ("fx, fy" if self.NUM_F == 2 else "f") + ", cx, cy, \u03b1, \u03b2"
             raise ValueError(
                 f"Expected (..., {total}) parameters as input, representing (...) "
                 f"cameras and {total} intrinsic params per cameras: {params_str}, i.e. "
@@ -107,9 +105,7 @@ class EUCM(BaseCamera):
     def get_min_sample_size(self, with_cxcy: bool) -> int:
         """Minimal number of 2D-3D samples needed to fit the intrinsics."""
         num_f = self.NUM_F
-        total_params = (num_f if with_cxcy else num_f + 2) + max(
-            2, self.proxy_cam_sac.num_k
-        )
+        total_params = (num_f if with_cxcy else num_f + 2) + max(2, self.proxy_cam_sac.num_k)
         return ceil(0.5 * total_params)
 
     def project(self, params: Tensor, points_3d: Tensor) -> tuple[Tensor, Tensor]:
@@ -128,15 +124,10 @@ class EUCM(BaseCamera):
         xy = points_3d[..., :2]
         z = points_3d[..., 2:]
         d = torch.sqrt(
-            (params[..., None, -1:] * (xy**2).sum(dim=-1, keepdim=True) + z**2).clamp(
-                eps
-            )  # fmt: skip
+            (params[..., None, -1:] * (xy**2).sum(dim=-1, keepdim=True) + z**2).clamp(eps)  # fmt: skip
         )
         alpha = params[..., None, -2:-1]  # (..., 1, 1)
-        im_coords = (
-            params[..., None, :-4] * xy / (alpha * d + (1 - alpha) * z)
-            + params[..., None, -4:-2]
-        )
+        im_coords = params[..., None, :-4] * xy / (alpha * d + (1 - alpha) * z) + params[..., None, -4:-2]
         # 3d points that are in a range with unique (valid) projection
         eps = torch.finfo(params.dtype).eps
         alpha = alpha.clamp(eps, 1 - eps)
@@ -163,15 +154,11 @@ class EUCM(BaseCamera):
         r2 = (m**2).sum(dim=-1, keepdim=True)  # (..., N, 1)
         tmp = 1 - (2 * alpha - 1) * beta * r2
         valid = tmp.squeeze(-1) >= 0
-        mz = (1 - beta * alpha**2 * r2) / (
-            alpha * torch.sqrt(tmp.clamp(eps)) + (1 - alpha)
-        )
+        mz = (1 - beta * alpha**2 * r2) / (alpha * torch.sqrt(tmp.clamp(eps)) + (1 - alpha))
         bearings = F.normalize(torch.cat((m, mz), dim=-1), dim=-1)
         return bearings, valid
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -184,9 +171,7 @@ class EUCM(BaseCamera):
         # use intermediate camera model to approximate the radial profile that will be
         # used to fit the EUCM model
         ms_kb = self.proxy_cam_sac.get_min_sample_size(cxcy is not None)
-        params0_ = self.proxy_cam_sac.fit_minimal(
-            im_coords[..., :ms_kb, :], bearings[..., :ms_kb, :], cxcy
-        )
+        params0_ = self.proxy_cam_sac.fit_minimal(im_coords[..., :ms_kb, :], bearings[..., :ms_kb, :], cxcy)
         # intermediate variables
         num_f = self.NUM_F
         f_x = params0_[..., None, :1] * bearings[..., :2, :1]
@@ -250,9 +235,7 @@ class EUCM(BaseCamera):
         params = torch.cat((params0_[..., : num_f + 2], coeffs), dim=-1)
         return params, info
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -323,9 +306,7 @@ class EUCM(BaseCamera):
         )
         return db_dparams
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings w.r.t. the image coordinates.
 
         Args:
@@ -365,9 +346,7 @@ class EUCM(BaseCamera):
         db_dim = db_dim_mxy + db_dm[..., 2:] * dmz_dr2[..., None] * dr2_dim
         return db_dim
 
-    def fit_dist_from_radii(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, Tensor]:
+    def fit_dist_from_radii(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, Tensor]:
         """Fit distortion parameters from sensor and ray radii.
 
         Args:
@@ -388,9 +367,7 @@ class EUCM(BaseCamera):
         Ab = 2 * Zr * Zr_R
         A = torch.stack((Aa, Ab), dim=-1)  # (..., N, 2)
         b = Zr_R**2  # (..., N)
-        sol, info = torch.linalg.solve_ex(
-            A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1)
-        )
+        sol, info = torch.linalg.solve_ex(A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1))
 
         alpha = sol[..., 1]  # (...,)
         a2b = sol[..., 0]
@@ -443,9 +420,7 @@ class EUCM(BaseCamera):
         # undo reparametrization of β and clamp it for perspective cameras since β is
         # undefined for them (the projection model becomes independent of β).
         beta = torch.where(best_alpha < 0.025, 1, best_a2b / (best_alpha**2).clamp(eps))
-        params = torch.where(
-            on_bounds[..., None], params, torch.cat((best_alpha, beta), dim=-1)
-        )
+        params = torch.where(on_bounds[..., None], params, torch.cat((best_alpha, beta), dim=-1))
         return params, info
         # return torch.stack((best_alpha, best_a2b), dim=-1), info
 
@@ -511,9 +486,7 @@ class EUCM(BaseCamera):
             dim=-1,
         )
 
-    def fit_from_radii_unsafe(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, Tensor]:
+    def fit_from_radii_unsafe(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, Tensor]:
         """Fit distortion parameters from sensor and ray radii.
 
         Args:
@@ -529,9 +502,7 @@ class EUCM(BaseCamera):
         """
         A = torch.stack(((R * r) ** 2, 2 * Z * r * (Z * r - R)), dim=-1)  # (..., N, 2)
         b = (R - Z * r) ** 2
-        sol, info = torch.linalg.solve_ex(
-            A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1)
-        )
+        sol, info = torch.linalg.solve_ex(A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1))
         # print(torch.linalg.svdvals(A.transpose(-1, -2) @ A))
         alpha = sol[..., -1:]
         beta = sol[..., :1] / (alpha**2).clamp(torch.finfo(alpha.dtype).eps)
@@ -539,9 +510,7 @@ class EUCM(BaseCamera):
         return dist_params, info
         # return sol.flip(-1), info
 
-    def fit_from_radii_scipy(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, Tensor]:
+    def fit_from_radii_scipy(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, Tensor]:
         """Fit distortion parameters from sensor and ray radii.
 
         Args:

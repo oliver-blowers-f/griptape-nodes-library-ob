@@ -55,6 +55,7 @@ No verbs, no "please", no full sentences.
 separate, well-spaced objects, give each its own line (buoy_left, buoy_right) so each gets its own \
 layer. Many small identical things close together (a cluster of markers) can share one line.
 - One connected structure is one object, named as the whole thing: a camera or dolly track (rails, sleepers and blocks together) is "metal camera dolly track", a light stand is "black light stand", a fence is "wooden fence". Never split a structure into its parts: the edit model keeps whatever part is still in view and rebuilds the rest.
+- If parts of that one structure look clearly different from the rest (another material or colour), add each as a plain noun after a "+" on the same line, so the segmenter finds them too: "track: metal camera dolly track + wooden block". Only for parts attached to the structure, at most three, never for separate objects (those get their own lines).
 - Write each prompt as a plain noun phrase, plus left / right / top / bottom when there are several of the same thing: "right rope", "left orange buoy". Never describe one object by another (not "rope tied to the right buoy"): the segmenter can't find relations.
 - Describe the object itself, never its surroundings: "in the water", "on the ground", "in the \
 sky" make the detector find the water, ground or sky.
@@ -69,6 +70,51 @@ you can't find in the frames, gets its own line starting with "# skipped:" and t
 Reply with only these lines: no introduction, no explanation, no code block.\
 """
 
+REPLACE_INSTRUCTIONS = """\
+You are a VFX paint supervisor. A client has written notes about what to change on objects in a \
+shot (a colour, a material, a logo, a prop swapped for another). Turn them into the list our \
+automatic object replacement tool runs on.
+
+The image shows frames {frames} of shot {shot} (first, middle and last frame, top to bottom).
+
+CLIENT NOTES:
+<<<
+{notes}
+>>>
+
+How the tool works: for each object, a text-prompted segmenter (SAM 3) finds it in every frame from \
+your prompt. An image model then edits one still of a crop around it with your change instruction, \
+and a video model carries that edit through the shot. Only the object (and what changes right next \
+to it, like its shadow) is replaced; the rest stays the original plate.
+
+Write one line per object, exactly:
+name: prompt | change
+
+Rules:
+- name: lower case snake_case, 1-3 words, unique, e.g. boot_left, mug, sign.
+- prompt: a short noun phrase (2-6 words) naming the object as it looks NOW in these frames, so \
+the segmenter finds it: colour, material or shape, plus left / right / top / bottom when there are \
+several alike. Good: "brown leather boot", "left red mug". No verbs, no full sentences. Never \
+describe one object by another ("boot on the man" is wrong), and never its surroundings.
+- change: one short instruction starting with a verb (change, replace, make, add, remove), naming \
+the object and the result, e.g. "change the boot to black leather instead of brown". Say only what \
+changes; everything else about the object (shape, lighting, position) stays as it is.
+- If parts of the object look clearly different (a sole, a lace, a handle), add each as a plain \
+noun after a "+" in the prompt so the segmenter finds them too: "brown leather boot + boot sole". \
+Only for parts attached to it, at most three.
+- If the notes name a group ("the boots") and they are separate, well-spaced objects, give each \
+its own line (boot_left, boot_right) with the same change.
+- Only include things you can see in the frames.
+- If the notes already hold lines written as "name: prompt | change", keep them exactly as written.
+- Order: biggest or most important object first.
+- A note that isn't a change to an object you can see (a grade, a retime, a removal, something not \
+in the frames) gets its own line starting with "# skipped:" and the reason.
+
+Reply with only these lines: no introduction, no explanation, no code block.\
+"""
+
+MODES = {"cleanup": INSTRUCTIONS, "replace": REPLACE_INSTRUCTIONS}
+
 _FENCE = re.compile(r"^\s*```")
 _OBJECT_LINE = re.compile(r"^\s*[-*•]?\s*([A-Za-z][A-Za-z0-9_ -]{0,40})\s*:\s*(\S.*)$")
 
@@ -77,12 +123,24 @@ class BriefError(ValueError):
     """The notes or the plate can't be briefed, or the agent's reply holds no objects."""
 
 
-def instructions(notes: str, shot: str, frames: list[int]) -> str:
+def instructions(notes: str, shot: str, frames: list[int], mode: str = "cleanup") -> str:
     notes = (notes or "").strip()
     if not notes:
-        raise BriefError("No client notes. Put what to remove in the task's description in Flow.")
+        raise BriefError("No client notes. Put what to remove or change in the task's description in Flow.")
     shown = ", ".join(str(f) for f in frames) if frames else "of the plate"
-    return INSTRUCTIONS.format(notes=notes, shot=shot or "this shot", frames=shown)
+    return MODES.get(mode, INSTRUCTIONS).format(notes=notes, shot=shot or "this shot", frames=shown)
+
+
+def check_changes(description: str) -> None:
+    """Object replacement: every object line must say what to change ('name: prompt | change')."""
+    from ob_tools.core.cleanup.objects import parse_objects  # noqa: PLC0415
+
+    missing = [o.name for o in parse_objects(description) if not o.change]
+    if missing:
+        raise BriefError(
+            f"No change given for {', '.join(missing)}. Object replacement needs 'name: prompt | change', "
+            "e.g. 'boot: brown leather boot | change the boot to black leather'."
+        )
 
 
 def pick_frames(frames: list[tuple[int | None, Path]], count: int = 3) -> list[tuple[int | None, Path]]:
@@ -177,5 +235,5 @@ def read_reply(text: str) -> tuple[str, list[str]]:
             objects.append(f"{name}: {prompt}")
     if not objects:
         why = f" It skipped: {'; '.join(skipped)}." if skipped else ""
-        raise BriefError(f"The agent found nothing to remove in the notes.{why} Reply was: {text.strip()[:300]!r}")
+        raise BriefError(f"The agent found nothing to act on in the notes.{why} Reply was: {text.strip()[:300]!r}")
     return "\n".join(objects), skipped

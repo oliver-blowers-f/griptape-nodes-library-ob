@@ -67,9 +67,7 @@ class ConvexTangentDecoder(nn.Module):
         tangent_pred = cvx_upsample(tangent_pred, weights, self.up_factor)
         # postprocess
         tangent_coords = tangent_pred[:, :2]
-        rays = Unit3.expmap_at_z1(tangent_coords.permute(0, 2, 3, 1)).permute(
-            0, 3, 1, 2
-        )
+        rays = Unit3.expmap_at_z1(tangent_coords.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
         out: dict[str, Tensor | float] = {
             "rays": rays,
             "tangent_coords": tangent_coords,

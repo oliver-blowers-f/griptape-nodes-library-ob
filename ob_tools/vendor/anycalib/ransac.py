@@ -97,15 +97,9 @@ class RANSAC:
 
         batch_size = im_coords.shape[:-2]
         # draw sample indices (..., n_samples, sample_dim)
-        indices = self.sampler(bearings[..., 0], n_samples, sample_dim, probs).view(
-            *batch_size, -1, 1
-        )
-        im_coords_ = im_coords.take_along_dim(indices, dim=-2).view(
-            *batch_size, n_samples, sample_dim, 2
-        )
-        bearings_ = bearings.take_along_dim(indices, dim=-2).view(
-            *batch_size, n_samples, sample_dim, 3
-        )
+        indices = self.sampler(bearings[..., 0], n_samples, sample_dim, probs).view(*batch_size, -1, 1)
+        im_coords_ = im_coords.take_along_dim(indices, dim=-2).view(*batch_size, n_samples, sample_dim, 2)
+        bearings_ = bearings.take_along_dim(indices, dim=-2).view(*batch_size, n_samples, sample_dim, 3)
 
         # intrinsics (model) for each sample
         cxcy = None if cxcy is None else cxcy.view(*batch_size, 1, 2)
@@ -155,9 +149,7 @@ class RANSAC:
         return best_model, inliers if valid is None else inliers & valid
 
     @staticmethod
-    def sampler(
-        ref_tensor: Tensor, n_samples: int, sample_dim: int, probs: Tensor | None = None
-    ) -> Tensor:
+    def sampler(ref_tensor: Tensor, n_samples: int, sample_dim: int, probs: Tensor | None = None) -> Tensor:
         """Random sampling of indices.
 
         Args:
@@ -196,9 +188,7 @@ class RANSAC:
                 # to ensure the while loop terminates, sample from uniform distribution.
                 # This only affects the (potentially) small number of samples that have
                 # repeated indices
-                samples[..., i][mask] = torch.randint_like(
-                    samples[..., i][mask], 0, max_index
-                )
+                samples[..., i][mask] = torch.randint_like(samples[..., i][mask], 0, max_index)
                 mask = (samples[..., :i] == samples[..., i, None]).any(dim=-1)
 
         # batchify if needed
@@ -254,4 +244,3 @@ class RANSAC:
         if return_valid:
             return ang_dist, valid
         return ang_dist
-

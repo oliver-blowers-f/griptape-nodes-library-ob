@@ -4,7 +4,6 @@ from torch import Tensor
 
 
 class ResidualConvUnit(nn.Module):
-
     def __init__(self, in_channels: int):
         super().__init__()
         self.conv = nn.Sequential(
@@ -39,18 +38,11 @@ class ReassembleBlocks(nn.Module):
 
     def __init__(self, embed_dim: int, post_process_channels: list[int]):
         super().__init__()
-        self.projects = nn.ModuleList(
-            [
-                nn.Conv2d(embed_dim, out_channel, 1)
-                for out_channel in post_process_channels
-            ]
-        )
+        self.projects = nn.ModuleList([nn.Conv2d(embed_dim, out_channel, 1) for out_channel in post_process_channels])
 
     def forward(self, inputs: list[Tensor]) -> list[Tensor]:
         return [
-            F.interpolate(
-                project(x), scale_factor=2, mode="bilinear", align_corners=False
-            )
+            F.interpolate(project(x), scale_factor=2, mode="bilinear", align_corners=False)
             for x, project in zip(inputs, self.projects)
         ]
 
@@ -89,28 +81,17 @@ class LightDPTDecoder(nn.Module):
         if post_process_channels is None:
             # e.g. [96, 192, 384, 768] for vitb (embed_dim=768)
             post_process_channels = [embed_dim // 2 ** (3 - i) for i in range(4)]
-        post_process_channels = (
-            post_process_channels * 4
-            if len(post_process_channels) == 1
-            else post_process_channels
-        )
+        post_process_channels = post_process_channels * 4 if len(post_process_channels) == 1 else post_process_channels
 
         # just "resample"'s 1x1 convs -> 2x upsampling -> projection to D^ dims
         self.reassemble_blocks = ReassembleBlocks(embed_dim, post_process_channels)
         # projection to D^ dims
         self.convs = nn.ModuleList(
-            [
-                nn.Conv2d(out_channel, dim_dhat, 3, padding=1)
-                for out_channel in post_process_channels
-            ]
+            [nn.Conv2d(out_channel, dim_dhat, 3, padding=1) for out_channel in post_process_channels]
         )
         # fusion between intermediate layers without upsampling
-        self.fusion_blocks = nn.ModuleList(
-            [FeatureFusionBlock(dim_dhat, does_fusion=(i != 0)) for i in range(4)]
-        )
-        self.project = nn.Sequential(
-            nn.Conv2d(dim_dhat, dim_dhat, 3, padding=1), nn.ReLU(True)
-        )
+        self.fusion_blocks = nn.ModuleList([FeatureFusionBlock(dim_dhat, does_fusion=(i != 0)) for i in range(4)])
+        self.project = nn.Sequential(nn.Conv2d(dim_dhat, dim_dhat, 3, padding=1), nn.ReLU(True))
         # self.project = nn.Conv2d(dim_dhat, dim_dhat, 3, padding=1)
         # info
         self.out_channels = dim_dhat

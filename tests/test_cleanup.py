@@ -315,3 +315,10 @@ def test_edge_fade_spares_frame_edges():
     f = _edge_fade((50, 80), masks.Box(0, 10, 80, 60), (80, 100), 10)
     assert f[25, 0] == 1.0 and f[25, 79] == 1.0  # box sides on the frame edge: no fade
     assert f[0, 40] == 0.0 and f[49, 40] == 0.0 and f[25, 40] == 1.0
+
+
+def test_spoken_prompt_joins_sam_parts():
+    from ob_tools.core.cleanup import job as cj
+
+    assert cj.spoken_prompt("metal camera dolly track + wooden block") == "metal camera dolly track and wooden block"
+    assert cj.spoken_prompt("left orange buoy") == "left orange buoy"

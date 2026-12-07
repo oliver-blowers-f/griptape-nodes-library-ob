@@ -8,11 +8,8 @@ from ob_tools.vendor.anycalib.cameras.base import BaseCamera
 
 
 class NewtonThetaFromRadii(torch.autograd.Function):
-
     @staticmethod
-    def forward(
-        ctx, k: Tensor, sen_radii: Tensor, newton_iters: int, newton_tol: float
-    ) -> tuple[Tensor, Tensor]:
+    def forward(ctx, k: Tensor, sen_radii: Tensor, newton_iters: int, newton_tol: float) -> tuple[Tensor, Tensor]:
         """Newton method for mapping sensor radii to polar angles (θ).
 
         Solve for θ in:
@@ -153,9 +150,7 @@ class KannalaBrandt(BaseCamera):
         newton_tol: float = 1e-5,
     ):
         if num_k < 1 or num_k > 4 or not isinstance(num_k, int):
-            raise ValueError(
-                f"`num_k` must be a positive integer in [1, 4] but got: {num_k=}."
-            )
+            raise ValueError(f"`num_k` must be a positive integer in [1, 4] but got: {num_k=}.")
         self.num_k = num_k
         self.newton_iters = newton_iters
         self.newton_tol = newton_tol
@@ -269,9 +264,7 @@ class KannalaBrandt(BaseCamera):
         f, c, k = self.parse_params(params)
         sen_coords = (points_2d - c.unsqueeze(-2)) / f.unsqueeze(-2)
         sen_radii = torch.linalg.norm(sen_coords, dim=-1)
-        theta, valid = newton_theta_from_radii(
-            k, sen_radii, self.newton_iters, self.newton_tol
-        )
+        theta, valid = newton_theta_from_radii(k, sen_radii, self.newton_iters, self.newton_tol)
         bearings = torch.cat(
             (
                 torch.sin(theta).unsqueeze(-1)
@@ -283,9 +276,7 @@ class KannalaBrandt(BaseCamera):
         )
         return bearings, valid
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -296,11 +287,9 @@ class KannalaBrandt(BaseCamera):
         Returns:
             (..., D) fitted intrinsic parameters: fx, fy, cx, cy, k1, ...
         """
-        assert (
-            self.get_min_sample_size(cxcy is not None)
-            == im_coords.shape[-2]
-            == bearings.shape[-2]
-        ), f"Input sizes do not match the minimal sample size: {im_coords.shape[-2]=}, {bearings.shape[-2]=}."
+        assert self.get_min_sample_size(cxcy is not None) == im_coords.shape[-2] == bearings.shape[-2], (
+            f"Input sizes do not match the minimal sample size: {im_coords.shape[-2]=}, {bearings.shape[-2]=}."
+        )
         As, bs = self._form_batched_system(im_coords, bearings, cxcy)
         A = As.flatten(-3, -2)[..., : As.shape[-1], :]  # (..., D, D)
         b = bs.flatten(-2, -1)[..., : As.shape[-1]]  # (..., D)
@@ -342,9 +331,7 @@ class KannalaBrandt(BaseCamera):
         if covs is not None:
             raise NotImplementedError
         nf = self.NUM_F  # number of focal lengths
-        As, bs = self._form_batched_system(
-            im_coords, bearings, None if cxcy is None else cxcy
-        )
+        As, bs = self._form_batched_system(im_coords, bearings, None if cxcy is None else cxcy)
         sol, info = ut.solve_2dweighted_lstsq_qr(As, bs)
         f = sol[..., :nf].reciprocal()
         if cxcy is None:
@@ -352,9 +339,7 @@ class KannalaBrandt(BaseCamera):
             return torch.cat((f, c, sol[..., nf + 2 :]), dim=-1), info
         return torch.cat((f, cxcy, sol[..., nf:]), dim=-1), info
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         NOTE: This method assumes that all input bearings have unit norm.
@@ -392,9 +377,7 @@ class KannalaBrandt(BaseCamera):
         theta = torch.atan2(R, Z)
         sens_coords = (im_coords - c.unsqueeze(-2)) * if_  # (..., N, 2)
         sens_iradii = (
-            torch.linalg.norm(sens_coords, dim=-1, keepdim=True)
-            .clamp(torch.finfo(sens_coords.dtype).eps)
-            .reciprocal()
+            torch.linalg.norm(sens_coords, dim=-1, keepdim=True).clamp(torch.finfo(sens_coords.dtype).eps).reciprocal()
         )
         sens_cs: Tensor = sens_coords * sens_iradii
 
@@ -415,34 +398,23 @@ class KannalaBrandt(BaseCamera):
         # Jacobian of sensor radii w.r.t. focal length(s) and principal point
         dsradii_dc = -if_ * sens_cs  # (..., N, 2)
         dsradii_df = (  # (..., N, num_f)
-            dsradii_dc * sens_coords
-            if two_f
-            else (dsradii_dc * sens_coords).sum(-1, keepdim=True)
+            dsradii_dc * sens_coords if two_f else (dsradii_dc * sens_coords).sum(-1, keepdim=True)
         )
         # Jacobian of sensor_cs w.r.t. focal and principal point
         dcs_dc = (if_ * sens_iradii).unsqueeze(-2) * (  # (..., N, 2, 2)
-            sens_cs[..., None] * sens_cs.unsqueeze(-2)
-            - torch.eye(2, device=sens_cs.device, dtype=sens_cs.dtype)
+            sens_cs[..., None] * sens_cs.unsqueeze(-2) - torch.eye(2, device=sens_cs.device, dtype=sens_cs.dtype)
         )
         dcs_df = (
-            sens_coords.unsqueeze(-2) * dcs_dc
-            if two_f
-            else (sens_coords.unsqueeze(-2) * dcs_dc).sum(-1, keepdim=True)
+            sens_coords.unsqueeze(-2) * dcs_dc if two_f else (sens_coords.unsqueeze(-2) * dcs_dc).sum(-1, keepdim=True)
         )
         # Jacobian of bearings w.r.t. focal and principal point (..., N, 3, num_f + 2)
-        db_dfc = (
-            db_dtheta
-            * dtheta_dsradii
-            * torch.cat((dsradii_df, dsradii_dc), dim=-1).unsqueeze(-2)
-        )
+        db_dfc = db_dtheta * dtheta_dsradii * torch.cat((dsradii_df, dsradii_dc), dim=-1).unsqueeze(-2)
         db_dfc[..., :2, :] += R[..., None] * torch.cat((dcs_df, dcs_dc), dim=-1)
         # Jacobian of bearings w.r.t. distortion coeffs (..., N, 3, num_k)
         db_dk = db_dtheta * dtheta_dk  # (..., N, 3, num_k)
         return torch.cat((db_dfc, db_dk), dim=-1)
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the image coordinates.
 
         NOTE: This method assumes that all input bearings have unit norm.
@@ -466,9 +438,7 @@ class KannalaBrandt(BaseCamera):
         theta = torch.atan2(R, Z)
         sens_coords = (im_coords - c.unsqueeze(-2)) * if_  # (..., N, 2)
         sens_iradii = (
-            torch.linalg.norm(sens_coords, dim=-1, keepdim=True)
-            .clamp(torch.finfo(sens_coords.dtype).eps)
-            .reciprocal()
+            torch.linalg.norm(sens_coords, dim=-1, keepdim=True).clamp(torch.finfo(sens_coords.dtype).eps).reciprocal()
         )
         sens_cs: Tensor = sens_coords * sens_iradii
 
@@ -486,8 +456,7 @@ class KannalaBrandt(BaseCamera):
         dsradii_dim = if_ * sens_cs  # (..., N, 2)
         # Jacobian of sensor_cs w.r.t. image coordinates
         dcs_dim = (-if_ * sens_iradii).unsqueeze(-2) * (  # (..., N, 2, 2)
-            sens_cs[..., None] * sens_cs.unsqueeze(-2)
-            - torch.eye(2, device=sens_cs.device, dtype=sens_cs.dtype)
+            sens_cs[..., None] * sens_cs.unsqueeze(-2) - torch.eye(2, device=sens_cs.device, dtype=sens_cs.dtype)
         )
         # Jacobian of bearings w.r.t. image coordinates
         db_dim = db_dtheta * dtheta_dsradii * dsradii_dim.unsqueeze(-2)

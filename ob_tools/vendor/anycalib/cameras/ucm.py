@@ -98,14 +98,9 @@ class UCM(BaseCamera):
         self.validate_params(params)
         xi = params[..., -1:]  # (..., 1)
         b = F.normalize(points_3d, dim=-1)
-        im_coords = (
-            params[..., None, :-3] * b[..., :2] / (xi.unsqueeze(-1) + b[..., 2:])
-            + params[..., None, -3:-1]
-        )
+        im_coords = params[..., None, :-3] * b[..., :2] / (xi.unsqueeze(-1) + b[..., 2:]) + params[..., None, -3:-1]
         # 3d points that are in a range with unique (valid) projection
-        valid = b[..., 2] > -torch.minimum(
-            xi, xi.clamp(torch.finfo(xi.dtype).eps).reciprocal()
-        )
+        valid = b[..., 2] > -torch.minimum(xi, xi.clamp(torch.finfo(xi.dtype).eps).reciprocal())
         return im_coords, valid
 
     def unproject(self, params: Tensor, points_2d: Tensor) -> tuple[Tensor, Tensor]:
@@ -130,9 +125,7 @@ class UCM(BaseCamera):
         unit_bearings = torch.cat((fac * m, fac - xi), dim=-1)
         return unit_bearings, valid
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -158,9 +151,7 @@ class UCM(BaseCamera):
         fx = sol[..., :1]
         if is_simple:
             return torch.cat((fx, cxcy_.expand_as(sol), sol[..., 1:]), dim=-1)
-        return torch.cat(
-            (fx, pix_ar.unsqueeze(-1) * fx, cxcy_.expand_as(sol), sol[..., 1:]), dim=-1
-        )
+        return torch.cat((fx, pix_ar.unsqueeze(-1) * fx, cxcy_.expand_as(sol), sol[..., 1:]), dim=-1)
 
     def fit(
         self,
@@ -201,16 +192,12 @@ class UCM(BaseCamera):
 
         # form batched system.
         rc = torch.linalg.norm(im_coords - cxcy_[..., None, :], dim=-1)  # (..., N)
-        Ra = torch.linalg.norm(
-            torch.stack((bearings[..., 0], pix_ar * bearings[..., 1]), dim=-1), dim=-1
-        )  # (..., N)
+        Ra = torch.linalg.norm(torch.stack((bearings[..., 0], pix_ar * bearings[..., 1]), dim=-1), dim=-1)  # (..., N)
         d = torch.linalg.norm(bearings, dim=-1)  # (..., N)
         A = torch.stack((Ra, -rc * d), dim=-1)  # (..., N, 2)
         b = rc * bearings[..., 2]  # (..., N)
         # solve
-        sol, info2 = torch.linalg.solve_ex(
-            A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1)
-        )
+        sol, info2 = torch.linalg.solve_ex(A.transpose(-1, -2) @ A, (A.transpose(-1, -2) @ b.unsqueeze(-1)).squeeze(-1))
         info = torch.where((info1 == 0) & (info2 == 0), 0, -1)
 
         # check bound ξ >= 0
@@ -219,9 +206,7 @@ class UCM(BaseCamera):
             fx = sol[..., :1]
             if is_simple:
                 return torch.cat((fx, cxcy_.expand_as(sol), sol[..., 1:]), dim=-1), info
-            params = torch.cat(
-                (fx, pix_ar * fx, cxcy_.expand_as(sol), sol[..., 1:]), dim=-1
-            )
+            params = torch.cat((fx, pix_ar * fx, cxcy_.expand_as(sol), sol[..., 1:]), dim=-1)
             return params, info
 
         # activate inequality (bound) ξ=0 (pinhole) and re-solve
@@ -235,14 +220,10 @@ class UCM(BaseCamera):
                 torch.cat((fx, cxcy_.expand_as(sol), sol[..., 1:].clamp(0)), dim=-1),
                 info,
             )
-        params = torch.cat(
-            (fx, pix_ar * fx, cxcy_.expand_as(sol), sol[..., 1:].clamp(0)), dim=-1
-        )
+        params = torch.cat((fx, pix_ar * fx, cxcy_.expand_as(sol), sol[..., 1:].clamp(0)), dim=-1)
         return params, info
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -279,9 +260,7 @@ class UCM(BaseCamera):
         )  # (..., N, 3, {3, 4})
         # remaining chain rule term
         db_dfc[..., :2, :num_f] += (
-            (0.5 * fac * dr2_dc).unsqueeze(-1)
-            if is_simple
-            else (0.5 * fac * dr2_dc).diag_embed()
+            (0.5 * fac * dr2_dc).unsqueeze(-1) if is_simple else (0.5 * fac * dr2_dc).diag_embed()
         )
         db_dfc[..., :2, num_f:] -= (fac * if_).expand_as(im_coords).diag_embed()
 
@@ -291,9 +270,7 @@ class UCM(BaseCamera):
         db_dparams = torch.cat((db_dfc, db_dxi.unsqueeze(-1)), dim=-1)
         return db_dparams
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings w.r.t. the image coordinates.
 
         Args:
@@ -325,9 +302,7 @@ class UCM(BaseCamera):
         dr2_dim[..., :2, :] += (fac * if_).expand_as(im_coords).diag_embed()
         return dr2_dim
 
-    def fit_dist_from_radii(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, None]:
+    def fit_dist_from_radii(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, None]:
         """Fit distortion parameters (ξ) from sensor and ray radii.
 
         Args:
@@ -408,9 +383,7 @@ class UCM(BaseCamera):
         #     dim=-1,
         # )
 
-    def fit_from_radii_reparametrized(
-        self, r: Tensor, R: Tensor, Z: Tensor
-    ) -> tuple[Tensor, None]:
+    def fit_from_radii_reparametrized(self, r: Tensor, R: Tensor, Z: Tensor) -> tuple[Tensor, None]:
         """Fit distortion parameters (ξ) from sensor and ray radii.
 
         This class estimates a reparametrized version of the distortion parameter (ξ),

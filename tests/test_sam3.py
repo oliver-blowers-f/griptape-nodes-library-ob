@@ -165,3 +165,87 @@ def test_despeckle_drops_flickering_specks_but_keeps_thin_and_tracked_parts() ->
     assert (out[:, 20:40, 30:50]).all()
     same, none = sam3.despeckle(np.zeros((2, 8, 8), bool))
     assert none == 0 and not same.any()
+
+
+class _PerPromptProc(_FakeProc):
+    """A fake processor whose detections depend on the text prompt."""
+
+    def __init__(self, by_prompt: dict[str, list[list[tuple[int, float, np.ndarray]]]]) -> None:
+        super().__init__([])
+        self.by_prompt = by_prompt
+        self.asked: list[str] = []
+
+    def add_text_prompt(self, session: _FakeSession, text: str) -> _FakeSession:
+        self.asked.append(text)
+        self.per_frame = self.by_prompt.get(text, [[]] * 2)
+        return session
+
+
+def test_segment_parts_adds_only_attached_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = np.zeros((2, 4, 6, 3), np.uint8)
+    track = np.zeros((4, 6), bool)
+    track[1:3, 1:3] = True
+    block = np.zeros((4, 6), bool)
+    block[1:3, 3] = True  # touches the track
+    log = np.zeros((4, 6), bool)
+    log[0, 5] = True  # a 'wooden block' match away from the track
+    proc = _PerPromptProc({"track": [[(1, 0.9, track)]] * 2, "wooden block": [[(1, 0.9, block), (2, 0.9, log)]] * 2})
+    monkeypatch.setattr(sam3, "load", lambda *a, **k: (_FakeModel(2), proc, "cpu"))
+
+    seg = sam3.segment_parts(frames, "track + wooden block", near=1)
+    assert proc.asked == ["track", "wooden block"]
+    assert seg.masks[0, 1:3, 3].all() and not seg.masks[0, 0, 5]
+    assert "'wooden block': added on 2/2 frames, left out 2 match(es)" in seg.summary()
+
+    proc.asked.clear()
+    single = sam3.segment_parts(frames, "track")  # one prompt: exactly segment_video
+    assert proc.asked == ["track"]
+    assert (single.masks == sam3.segment_video(frames, "track").masks).all()
+
+    proc.asked.clear()
+    lost = sam3.segment_parts(frames, "dolly + wooden block")  # main finds nothing: no mask at all
+    assert proc.asked == ["dolly"] and not lost.object_ids and not lost.masks.any()
+    assert sam3.prompt_parts(" metal track +  wooden block. + ") == ["metal track", "wooden block"]
+
+
+def test_refine_box_pads_and_skips_big_objects():
+    m = np.zeros((3, 100, 200), bool)
+    m[:, 40:50, 90:110] = True
+    x0, y0, x1, y1 = sam3.refine_box(m, min_side=8)
+    assert x0 <= 90 and x1 >= 110 and y0 <= 40 and y1 >= 50 and (x1 - x0) < 100
+    big = np.zeros((3, 100, 200), bool)
+    big[:, 10:90, 10:190] = True
+    assert sam3.refine_box(big) is None
+    assert sam3.refine_box(np.zeros((2, 10, 10), bool)) is None
+
+
+def test_merge_refined_only_adds_what_touches_the_object():
+    coarse = np.zeros((3, 20, 20), bool)
+    coarse[:, 5:15, 5:15] = True
+    box = (2, 2, 18, 18)
+    fine = np.zeros((3, 16, 16), bool)
+    fine[0, 4:12, 4:14] = True  # tighter on one side, one column further on the other: only that column is added
+    fine[1] = False  # found nothing: as it was
+    fine[2, 0:16, 0:16] = True  # 2.56x bigger: something else, left as it was
+    fine[0, 0, 15] = True  # a speck away from the object: not added
+    out, grown = sam3.merge_refined(coarse, fine, box, near=1)
+    assert grown == 1
+    assert out[0, 5:15, 5:15].all() and out[0, 6:14, 15].all() and out[0].sum() == 108
+    assert not out[0, 2, 17]
+    assert np.array_equal(out[1], coarse[1]) and np.array_equal(out[2], coarse[2])
+
+
+def test_smooth_removes_one_frame_flicker_but_keeps_fast_motion():
+    m = np.zeros((5, 10, 30), bool)
+    m[:, 2:8, 2:8] = True
+    m[2, 2:8, 20:24] = True  # extra bit on one frame
+    m[3, 4, 4] = False  # one-frame hole
+    out, changed = sam3.smooth(m, 1)
+    assert not out[2, :, 20:24].any() and out[3, 4, 4]
+    assert changed == 2
+    fast = np.zeros((4, 10, 60), bool)
+    for i in range(4):
+        fast[i, 3:6, 10 * i : 10 * i + 4] = True  # moves further than its size every frame
+    kept, changed = sam3.smooth(fast, 1)
+    assert np.array_equal(kept, fast) and changed == 0
+    assert sam3.smooth(m, 0)[1] == 0

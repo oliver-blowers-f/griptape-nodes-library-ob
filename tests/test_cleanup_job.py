@@ -350,3 +350,67 @@ def test_model_crop_puts_a_centre_cropped_result_back_unstretched():
     assert 1000 < ch < 1024 and y == (1024 - ch) // 2
     assert cj.model_crop(1280, 512, 1920, 768, 2560, 1024) is None  # same aspect: plain scaling
     assert cj.model_crop(608, 608, 608, 608, 608, 608) is None
+
+
+def test_tile_spans_split_a_wide_crop_to_full_resolution():
+    # PINE_0040's track: 1920x768 would go at 1408x544; two tiles of 1024x768 go at full size.
+    tiles = cj.tile_spans(1920, 768, max_tiles=3)
+    assert tiles == [(0, 0, 1024, 768), (896, 0, 1920, 768)]
+    for x0, y0, x1, y1 in tiles:
+        assert cj.edit_size(x1 - x0, y1 - y0) == (x1 - x0, y1 - y0)
+    assert tiles[0][2] - tiles[1][0] >= cj.TILE_OVERLAP
+    assert cj.tile_spans(1920, 768, max_tiles=1) == []  # off
+    assert cj.tile_spans(1024, 640, max_tiles=3) == []  # already full size
+    tall = cj.tile_spans(768, 1920, max_tiles=3)
+    assert all(t[0] == 0 and t[2] == 768 for t in tall) and tall[-1][3] == 1920
+
+
+def test_tile_weights_add_up_to_one():
+    spans = [(0, 1056), (864, 1920)]
+    w = cj.tile_weights(spans, 1920)
+    assert np.allclose(w[0] + w[1], 1.0)
+    assert w[0][0] == 1.0 and w[1][-1] == 1.0 and w[0][1500] == 0.0
+    assert 0.4 < w[0][960] < 0.6  # middle of the overlap
+
+
+def test_tiled_crop_is_edited_per_tile_and_joined(tmp_path: Path, plate: str):
+    job = cj.prepare(
+        plate=plate,
+        description="boom: remove the boom mic",
+        ffmpeg=FFMPEG,
+        output_pattern=str(tmp_path / "out" / "sh010_cleanup.####.exr"),
+        proxy_width=160,
+    )
+    mask = _fake_sam(job, "boom", tmp_path / "sam_boom.mp4")
+    crop = cj.crop_object(job, "boom", [mask], FFMPEG, max_edit_size=128, max_tiles=2)
+    assert len(crop.tiles) == 2 and "tiles" in crop.note
+    ready, _ = cj.edit_items(job, job.items())
+    used = [t for t in crop.tiles if not t["empty"]]
+    assert [r.get("tile") for r in ready] == [t["index"] for t in used]
+    assert all(Path(r["crop_video"]).is_file() and Path(r["crop_mask_video"]).is_file() for r in ready)
+
+    fwd, _ = cj.view_processors(job)
+    clean = np.full((H, W, 3), BG, np.float32)
+    clean[:, :, 0] += np.linspace(0, 0.05, W)[None, :]
+    disp = media.to_uint8(cj.djob.apply_rgb(fwd, clean))
+    bx0, by0 = crop.box[:2]
+    for k, t in enumerate(used):
+        x0, y0, x1, y1 = t["box"]
+        patch = disp[by0 + y0 : by0 + y1, bx0 + x0 : bx0 + x1].copy()
+        out = tmp_path / f"edit_tile{k}.mp4"
+        media.write_mp4(FFMPEG, out, [patch] * N, x1 - x0, y1 - y0, 24, out_size=tuple(t["encode_size"]))
+        done, missing = cj.add_tile_edit(job, "boom", t["index"], str(out))
+        assert done == (k == len(used) - 1)
+    stitched, note = cj.stitch_tiles(job, "boom", FFMPEG, FFPROBE)
+    x0, y0, x1, y1 = crop.box
+    assert media.probe_size(FFPROBE, stitched)[:2] == (x1 - x0, y1 - y0)
+    assert "tile" in note
+    pattern, enote = cj.make_element(job, "boom", stitched, FFMPEG, FFPROBE, grow=3, softness=4)
+    assert "centre-cropped" not in enote
+    result = cj.merge(job)
+    ch = OpenEXR.File(result.output_pattern.replace("####", "1004"), separate_channels=True).channels()
+    ry, rx = _rect("boom", 3)
+    assert abs(float(np.asarray(ch["R"].pixels, np.float32)[ry, rx].mean()) - BG) < 0.05
+
+    cj.reset_object(job, "boom")
+    assert not (job.object_dir("boom") / cj.TILE_EDITS).exists()

@@ -103,11 +103,7 @@ class FOV(BaseCamera):
         w = params[..., -1:]  # (..., 1)
         R = torch.linalg.norm(points_3d[..., :2], dim=-1)  # (..., N)
         r = torch.arctan2(2 * R * torch.tan(0.5 * w), points_3d[..., 2]) / w  # (..., N)
-        m = (
-            r.unsqueeze(-1)
-            * points_3d[..., :2]
-            / R.unsqueeze(-1).clamp(torch.finfo(R.dtype).eps)
-        )
+        m = r.unsqueeze(-1) * points_3d[..., :2] / R.unsqueeze(-1).clamp(torch.finfo(R.dtype).eps)
         im_coords = params[..., None, :-3] * m + params[..., None, -3:-1]
         return im_coords, None
 
@@ -131,9 +127,7 @@ class FOV(BaseCamera):
         unit_bearings = torch.cat((xy_factor * m, torch.cos(r * w)), dim=-1)
         return F.normalize(unit_bearings, dim=-1), None
 
-    def fit_minimal(
-        self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None
-    ) -> Tensor:
+    def fit_minimal(self, im_coords: Tensor, bearings: Tensor, cxcy: Tensor | None = None) -> Tensor:
         """Fit instrinsics with a minimal set of 2D-bearing correspondences.
 
         Args:
@@ -172,9 +166,7 @@ class FOV(BaseCamera):
         """
         raise NotImplementedError
 
-    def jac_bearings_wrt_params(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_params(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings wrt the intrinsic parameters.
 
         Args:
@@ -187,9 +179,7 @@ class FOV(BaseCamera):
         """
         raise NotImplementedError
 
-    def jac_bearings_wrt_imcoords(
-        self, params: Tensor, bearings: Tensor, im_coords: Tensor
-    ) -> Tensor:
+    def jac_bearings_wrt_imcoords(self, params: Tensor, bearings: Tensor, im_coords: Tensor) -> Tensor:
         """Compute the Jacobian of the bearings w.r.t. the image coordinates.
 
         Args:
