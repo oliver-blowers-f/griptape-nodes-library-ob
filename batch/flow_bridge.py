@@ -86,6 +86,7 @@ class FlowConfig:
     cost_field: str = "sg_cs_cost"  # Task field (Float or Currency) for the job's cloud cost in USD
     cost_usd_per_credit: float = 0.01  # provider credits -> USD (Black Forest Labs: 1 credit = $0.01)
     cost_ledger: str = "costs.csv"  # one row per job, in work_dir; blank = none
+    cost_estimates: dict[str, dict[str, Any]] | None = None  # list prices for models with no reported cost; None = built in
     work_dir: str = "~/CSStudio/flow_runs"
     tasks_file: str = "tasks.json"
     batch_args: list[str] = field(default_factory=list)
@@ -216,10 +217,20 @@ class Flow:
         ]
         return self.sg.find("Task", filters, fields, order=[{"field_name": "id", "direction": "asc"}])
 
+    def task_cost(self, task_id: int) -> float:
+        """The cost already on a task (the cost field), 0 when blank."""
+        rows = self.sg.find("Task", [["id", "in", [task_id]]], [self.cfg.cost_field])
+        try:
+            return float((rows[0].get(self.cfg.cost_field) if rows else 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
     def get_tasks(self, ids: list[int]) -> dict[int, dict[str, Any]]:
         if not ids:
             return {}
-        fields = ["content", "sg_status_list", "upstream_tasks"]
+        fields = ["content", "step.Step.code", "sg_status_list", "upstream_tasks"]
+        if self.has("Task", self.cfg.task_description_field):
+            fields.append(self.cfg.task_description_field)
         if self.has("Task", self.cfg.output_field):
             fields.append(self.cfg.output_field)
         return {t["id"]: t for t in self.sg.find("Task", [["id", "in", ids]], fields)}
@@ -570,16 +581,41 @@ def write_csv(path: Path, rows: list[dict[str, str]]) -> None:
 # --------------------------------------------------------------------------- approvals -> next task
 
 
-def queue_next(flow: Flow) -> list[int]:
-    """Approved tasks unlock their downstream tasks: each downstream task still waiting (wtg) whose
-    upstream tasks are all approved is set to "queued". Returns the task ids queued."""
+APPROVED_SEEN = "approved_seen.json"
+
+
+def _needs_notes(config: rb.Config | None, task: dict[str, Any]) -> bool:
+    """Whether the batch task a Flow task maps to runs on the client notes (its Description)."""
+    if config is None:
+        return False
+    tid = config.resolve_task(task.get("content") or "") or config.resolve_task(task.get("step.Step.code") or "")
+    return bool(tid) and "{task_description}" in json.dumps(config.tasks[tid].inputs)
+
+
+def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
+    """A task that has just been approved unlocks its downstream tasks: each one still waiting (wtg)
+    whose upstream tasks are all approved is set to "queued". Returns the task ids queued.
+
+    Only approvals new since the last pass count (the approved task ids are kept in
+    work_dir/approved_seen.json), so a task added later under an already approved Lens, or one put
+    back to waiting by hand, stays waiting until someone queues it. A task that runs on client notes
+    is left waiting while its Description is empty."""
     cfg = flow.cfg
     if not cfg.auto_queue_next:
         return []
     approved: list[dict[str, Any]] = []
     for status in cfg.approved_statuses:
         approved += flow.tasks_with_status(status)
-    down_ids = sorted({d["id"] for t in approved for d in (t.get("downstream_tasks") or [])})
+    seen_path = cfg.work_path / APPROVED_SEEN
+    try:
+        seen = set(json.loads(seen_path.read_text()))
+    except (OSError, ValueError):
+        seen = set()
+    fresh = [t for t in approved if t["id"] not in seen]
+    if not flow.dry_run:
+        seen_path.parent.mkdir(parents=True, exist_ok=True)
+        seen_path.write_text(json.dumps(sorted(t["id"] for t in approved)))
+    down_ids = sorted({d["id"] for t in fresh for d in (t.get("downstream_tasks") or [])})
     down = flow.get_tasks(down_ids)
     ready: list[int] = []
     up_needed = sorted({u["id"] for d in down.values() for u in (d.get("upstream_tasks") or [])})
@@ -587,8 +623,13 @@ def queue_next(flow: Flow) -> list[int]:
     for did, d in down.items():
         if d.get("sg_status_list") != "wtg":
             continue
-        if all(ups.get(u["id"], {}).get("sg_status_list") in cfg.approved_statuses for u in d.get("upstream_tasks") or []):
-            ready.append(did)
+        if not all(ups.get(u["id"], {}).get("sg_status_list") in cfg.approved_statuses
+                   for u in d.get("upstream_tasks") or []):
+            continue
+        if _needs_notes(config, d) and not (d.get(cfg.task_description_field) or "").strip():
+            print(f"Approved upstream, but {d.get('content')} (task {did}) has no Description (client notes): left waiting")
+            continue
+        ready.append(did)
     if ready:
         print(f"Approved upstream: queuing task(s) {', '.join(map(str, ready))}")
         flow.set_status(ready, cfg.statuses["queued"])
@@ -627,17 +668,19 @@ def job_cost(cfg: FlowConfig, r: dict[str, Any] | None) -> cloud_cost.JobCost | 
     """The job's Griptape Cloud spend from its log, or None when cost reporting is off or there's no log."""
     if not cfg.report_cost or not r or not r.get("log"):
         return None
-    return cloud_cost.job_cost(r["log"], usd_per_credit=cfg.cost_usd_per_credit, ca_certs=cfg.ca_certs)
+    return cloud_cost.job_cost(r["log"], usd_per_credit=cfg.cost_usd_per_credit, ca_certs=cfg.ca_certs,
+                               estimates=cfg.cost_estimates)
 
 
 LEDGER_COLUMNS = ["time", "run", "project", "shot", "flow_task_id", "task", "status", "seconds",
                   "generations", "credits", "usd", "models", "log"]
 
 
-def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: cloud_cost.JobCost, run_dir: Path) -> None:
-    """Append the job to the cost ledger (CSV in work_dir) that a producer can sort and total."""
+def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: cloud_cost.JobCost, run_dir: Path) -> bool:
+    """Append the job to the cost ledger (CSV in work_dir) that a producer can sort and total.
+    Returns False when this run of this task is already in it (a re-sent report)."""
     if not cfg.cost_ledger:
-        return
+        return True
     path = cfg.work_path / cfg.cost_ledger
     path.parent.mkdir(parents=True, exist_ok=True)
     new = not path.is_file()
@@ -645,7 +688,7 @@ def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: clou
         with path.open(newline="") as f:
             if any(row.get("run") == run_dir.name and row.get("flow_task_id") == str(job.flow_task_id)
                    for row in csv.DictReader(f)):
-                return
+                return False
     with path.open("a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=LEDGER_COLUMNS)
         if new:
@@ -665,6 +708,7 @@ def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: clou
             "models": "; ".join(f"{m} x{n}" for m, (n, _) in cost.by_model().items()),
             "log": (r or {}).get("log", ""),
         })
+    return True
 
 
 def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, Any]], run_dir: Path) -> str:
@@ -679,12 +723,15 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
     cost_extra: dict[str, Any] = {}
     if cost is not None:
         body += f"\n{cost.summary()}"
+        counted = flow.dry_run or write_ledger(cfg, job, r, cost, run_dir)
         if cfg.cost_field and flow.has("Task", cfg.cost_field):
-            cost_extra[cfg.cost_field] = cost.usd
+            # The task's cost is cumulative: every run of it adds to it (a re-sent report doesn't).
+            if counted:
+                total = round(flow.task_cost(job.flow_task_id) + cost.usd, 4)
+                cost_extra[cfg.cost_field] = total
+                body += f"\nTask's cloud cost so far: ${total:.2f}"
         elif cfg.cost_field:
             flow.warn(f"Task field '{cfg.cost_field}' doesn't exist; the cloud cost is only in the note and ledger")
-        if not flow.dry_run:
-            write_ledger(cfg, job, r, cost, run_dir)
     if r and r["status"] == "ok":
         out = r.get("output") or r.get("output_file", "")
         fields = dict(cost_extra)
@@ -754,7 +801,7 @@ def cmd_check(cfg: FlowConfig, flow: Flow) -> int:
 
 def cmd_run(cfg: FlowConfig, flow: Flow, extra_args: list[str]) -> int:
     config = batch_config(cfg)
-    queue_next(flow)
+    queue_next(flow, config)
     tasks = flow.queued_tasks()
     if not tasks:
         print("Nothing queued.")
@@ -871,7 +918,8 @@ def cmd_cost(cfg: FlowConfig, works: list[Path]) -> int:
             print(f"{work}: {e}")
             continue
         r = next((x for x in results if x["task"] == job.batch_task), None)
-        cost = cloud_cost.job_cost((r or {}).get("log", ""), usd_per_credit=cfg.cost_usd_per_credit, ca_certs=cfg.ca_certs)
+        cost = cloud_cost.job_cost((r or {}).get("log", ""), usd_per_credit=cfg.cost_usd_per_credit,
+                                   ca_certs=cfg.ca_certs, estimates=cfg.cost_estimates)
         total += cost.usd
         print(f"{job.shot} / {job.flow_task_name} ({run_dir.name}): {cost.summary()}")
         for g in cost.generations:

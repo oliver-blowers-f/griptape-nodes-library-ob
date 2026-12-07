@@ -9,6 +9,11 @@ and the generation's result (GET /api/proxy/v2/generations/<id>/result) carries 
 `cost`, in provider credits. `job_cost` finds the generations in a job's log, reads each cost and
 adds them up. Local work (denoise, lens, SAM) costs nothing here; its time is in the job's seconds.
 
+Some models return no cost (Griptape Cloud hands back the file itself): Nano Banana Pro and LTX
+Shot Edit. Those are priced from `ESTIMATES` (the provider's list price, per image or per second of
+input clip; override with `estimates=`) and marked as estimated. A per-second model needs the clip's
+length: the node that prepares its clips logs `clip_seconds=<s>` once per clip, in order.
+
 Only the standard library is used, so the Flow bridge's Python can run it.
 """
 
@@ -28,6 +33,14 @@ CLOUD_KEY_FILE = Path("~/.config/csstudio/griptape_cloud_key").expanduser()
 
 _SUBMIT = re.compile(r"POST \S*/api/proxy/v2/models/([\w.-]+)\b")
 _GENERATION = re.compile(r"Submitted\. generation_id=([0-9a-fA-F-]{8,})")
+_CLIP_SECONDS = re.compile(r"clip_seconds=([0-9.]+)")
+
+# List prices for models whose Griptape Cloud result carries no cost (USD; checked 2026-12-07):
+# Nano Banana Pro (Google, 1K/2K image) and LTX Shot Edit (LTX retake, per second of input video).
+ESTIMATES: dict[str, dict[str, float | str]] = {
+    "gemini-3-pro-image": {"usd": 0.134, "per": "image"},
+    "ltx": {"usd": 0.10, "per": "second"},
+}
 
 
 @dataclass
@@ -36,6 +49,7 @@ class Generation:
     generation_id: str
     credits: float | None = None  # None: Cloud didn't say (or couldn't be asked)
     problem: str = ""
+    estimate_usd: float | None = None  # list-price estimate when Cloud gives no cost
 
 
 @dataclass
@@ -48,12 +62,17 @@ class JobCost:
         return float(sum(g.credits for g in self.generations if g.credits is not None))
 
     @property
+    def estimated_usd(self) -> float:
+        return float(sum(g.estimate_usd for g in self.generations if g.credits is None and g.estimate_usd is not None))
+
+    @property
     def usd(self) -> float:
-        return round(self.credits * self.usd_per_credit, 4)
+        """Reported cost plus list-price estimates."""
+        return round(self.credits * self.usd_per_credit + self.estimated_usd, 4)
 
     @property
     def unknown(self) -> int:
-        return sum(g.credits is None for g in self.generations)
+        return sum(g.credits is None and g.estimate_usd is None for g in self.generations)
 
     def by_model(self) -> dict[str, tuple[int, float]]:
         out: dict[str, tuple[int, float]] = {}
@@ -68,6 +87,8 @@ class JobCost:
             return "Cloud cost: $0.00 (no paid cloud generations)"
         models = ", ".join(f"{m} x{n}" for m, (n, _) in self.by_model().items())
         line = f"Cloud cost: ${self.usd:.2f} ({self.credits:g} credits; {models})"
+        if self.estimated_usd:
+            line += f"; ${self.estimated_usd:.2f} of it estimated at list price (no cost from Griptape Cloud)"
         if self.unknown:
             line += f"; cost unknown for {self.unknown} generation(s), not counted"
         return line
@@ -122,16 +143,24 @@ def fetch_credits(
     return float(cost) if isinstance(cost, (int, float)) else None
 
 
-def job_cost(
-    log: str | Path, *, key: str = "", usd_per_credit: float = 0.01, ca_certs: str = "", fetch=fetch_credits
-) -> JobCost:  # noqa: ANN001 - injectable for tests
+def job_cost(  # noqa: PLR0913
+    log: str | Path,
+    *,
+    key: str = "",
+    usd_per_credit: float = 0.01,
+    ca_certs: str = "",
+    estimates: dict[str, dict[str, float | str]] | None = None,
+    fetch=fetch_credits,  # noqa: ANN001 - injectable for tests
+) -> JobCost:
     """Find the job's paid generations in its log and price them. Never raises: a generation whose
-    cost can't be read is listed with credits=None and the reason."""
+    cost can't be read and has no estimate is listed with credits=None and the reason."""
     out = JobCost(usd_per_credit=usd_per_credit)
     try:
         text = Path(log).read_text(errors="replace")
     except OSError:
         return out
+    prices = ESTIMATES if estimates is None else estimates
+    clips = [float(x) for x in _CLIP_SECONDS.findall(text)]
     key = key or cloud_key()
     for model, gid in generations_in_log(text):
         g = Generation(model, gid)
@@ -144,5 +173,14 @@ def job_cost(
                     g.problem = "result has no cost"
             except (urllib.error.URLError, OSError, ValueError) as e:
                 g.problem = f"{type(e).__name__}: {e}"
+        price = prices.get(model)
+        if g.credits is None and price:
+            if price.get("per") == "second":
+                if clips:
+                    g.estimate_usd = round(float(price["usd"]) * clips.pop(0), 4)
+                    g.problem = "estimated at list price"
+            else:
+                g.estimate_usd = float(price["usd"])
+                g.problem = "estimated at list price"
         out.generations.append(g)
     return out

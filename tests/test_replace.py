@@ -165,6 +165,7 @@ def test_replacement_look_then_shot(tmp_path: Path, plate: str):  # noqa: F811
     assert not failed and [i["name"] for i in items] == ["boom"]
     assert items[0]["look_still"] == path and items[0]["keyframe_time"] == record["objects"]["boom"]["keyframe_time"]
     assert job2.output_pattern == out
+    assert items[0]["clip_seconds"] == pytest.approx(N / 24, abs=1e-3)
     video = _fake_ltx(job2, crop, items[0]["look_still"], tmp_path / "ltx.mp4")
     cj.make_element(job2, "boom", video, FFMPEG, FFPROBE, grow=3, softness=4)
     result = cj.merge(job2)

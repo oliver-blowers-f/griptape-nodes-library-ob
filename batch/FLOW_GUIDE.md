@@ -34,7 +34,7 @@ Every Griptape workflow is its own Flow task on the shot, and a task's status is
 | Task statuses | `csq` Run In Griptape, `csr` Running In Griptape, `csf` Griptape Failed, plus `rev` Pending Review and `apr` Approved |
 | Shot fields | **CS Plate Path** `sg_cs_plate_path` (`/path/plate.######.exr`), **CS Colourspace** `sg_cs_colourspace` (blank or `auto` reads the EXR) |
 | Shot frame range | **Head In / Tail Out** (`sg_head_in`, `sg_tail_out`); blank = whole plate |
-| Task fields | **Description** `sg_description` (Cleanup: the client notes as written, e.g. `Please remove the buoys and their ropes`; see Cleanup notes below), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional) |
+| Task fields | **Description** `sg_description` (Cleanup: the client notes as written, e.g. `Please remove the buoys and their ropes`; see Cleanup notes below), **CS Output** `sg_cs_output` (written by the bridge), **CS Cost** `sg_cs_cost` (Float or Currency, USD; written by the bridge, optional; the task's total over all its runs, with Nano Banana Pro and LTX Shot Edit at list price because Griptape Cloud reports no cost for them) |
 | Pipeline steps | Denoise, Lens, Key, Roto, Cleanup, Replacement Look, Object Replacement |
 | Task templates | **CS Studio - Cleanup / Roto / Key**: Denoise → Lens → that task. **CS Studio - Full Prep**: Denoise → Lens → Key, Roto and Cleanup. **CS Studio - Object Replacement**: Denoise → Lens → Replacement Look → Object Replacement |
 | Script | `csstudio_batch` (API key on the Mac in `~/.config/csstudio/flow_key`, never in the repo) |

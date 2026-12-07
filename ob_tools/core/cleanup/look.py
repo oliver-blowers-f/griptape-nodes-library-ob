@@ -189,7 +189,12 @@ def video_items(
         if not entry or not Path(entry["still"]).is_file():
             failed.append((item["name"], "no approved look still"))
             continue
-        ready.append(item | {"look_still": entry["still"], "keyframe_time": float(entry["keyframe_time"])})
+        crop = json.loads((job.object_dir(item["name"]) / "crop.json").read_text())
+        seconds = round(int(crop["frames"]) / float(Fraction(crop["fps"])), 3)
+        ready.append(
+            item
+            | {"look_still": entry["still"], "keyframe_time": float(entry["keyframe_time"]), "clip_seconds": seconds}
+        )
     for name in look.get("missing") or []:
         if all(n != name for n, _ in failed):
             failed.append((name, "no look in the approved Replacement Look"))

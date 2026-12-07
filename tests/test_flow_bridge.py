@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import sys
 from pathlib import Path
@@ -282,6 +283,23 @@ def test_approval_queues_next_task_once_all_upstream_approved(cfg: fb.FlowConfig
     assert fb.queue_next(fb.Flow(sg, cfg)) == []
 
 
+def test_only_new_approvals_queue_and_notes_tasks_need_notes(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str
+) -> None:
+    chain[1]["sg_status_list"] = "apr"  # Lens approved; Cleanup (with notes) and a new look task under it
+    chain[1]["downstream_tasks"].append({"type": "Task", "id": 4})
+    chain.append(task(4, "Replacement Look", 10, "SH010", plate, status="wtg", up=[2]))
+    sg = FakeFlow(chain)
+    assert fb.queue_next(fb.Flow(sg, cfg), config) == [3]  # the look task has no notes: left waiting
+    sg.tasks[2]["sg_status_list"] = "wtg"  # put back to waiting by hand
+    sg.tasks[3]["sg_description"] = "change the boot to black"
+    assert fb.queue_next(fb.Flow(sg, cfg), config) == []  # Lens was approved before: nothing re-queued
+    sg.tasks[1]["sg_status_list"] = "rev"
+    fb.queue_next(fb.Flow(sg, cfg), config)
+    sg.tasks[1]["sg_status_list"] = "apr"  # approved again: a new approval
+    assert fb.queue_next(fb.Flow(sg, cfg), config) == [3, 4]
+
+
 def test_version_plate_source(cfg: fb.FlowConfig, config: rb.Config, plate: str) -> None:
     cfg.plate = {"source": "version"}
     t = task(1, "Denoise", 10, "SH010", "")
@@ -315,7 +333,7 @@ def test_dry_run_changes_nothing(
 
 def _fake_batch(status: str, output: str = "/o/x.####.exr", files: str = ""):
     def run(cmd: list[str]) -> Any:
-        d = Path(cmd[cmd.index("--runs-dir") + 1]) / "shots_x"
+        d = Path(cmd[cmd.index("--runs-dir") + 1]) / f"shots_{next(_RUN_NUMBER)}"
         d.mkdir(parents=True)
         task_id = cmd[cmd.index("--tasks") + 1]
         (d / "results.json").write_text(
@@ -660,9 +678,34 @@ def test_job_cost_adds_up_and_counts_unknowns(tmp_path: Path, cloud: dict) -> No
     assert fb.cloud_cost.job_cost(tmp_path / "missing.log").summary().startswith("Cloud cost: $0.00")
 
 
+REPLACE_LOG = """\
+2026-12-07 11:33:00,100 INFO griptape_nodes: Replace Video Prep: boot clip_seconds=6.042
+2026-12-07 11:33:03,467 INFO httpx: HTTP Request: POST https://cloud.griptape.ai/api/proxy/v2/models/ltx:video-shot-edit "HTTP/1.1 201 Created"
+2026-12-07 11:33:03,500 INFO griptape_nodes: Submitted. generation_id=ca0d9bc5-2b01-4fcf-93e5-5fe5b71171b4
+2026-12-07 11:31:00,000 INFO httpx: HTTP Request: POST https://cloud.griptape.ai/api/proxy/v2/models/gemini-3-pro-image "HTTP/1.1 201 Created"
+2026-12-07 11:31:00,100 INFO griptape_nodes: Submitted. generation_id=28227540-24bc-426c-b8b7-75187b396e16
+"""
+
+
+def test_models_without_a_reported_cost_are_estimated(tmp_path: Path, cloud: dict) -> None:
+    log = tmp_path / "job.log"
+    log.write_text(REPLACE_LOG)
+    cost = fb.cloud_cost.job_cost(log)  # the fake Cloud reports no cost for either
+    assert [g.model for g in cost.generations] == ["ltx", "gemini-3-pro-image"]
+    assert cost.estimated_usd == pytest.approx(0.6042 + 0.134) and cost.unknown == 0
+    assert cost.usd == pytest.approx(0.7382)
+    assert "estimated at list price" in cost.summary()
+    no_clip = tmp_path / "noclip.log"
+    no_clip.write_text(REPLACE_LOG.splitlines(keepends=True)[1] + REPLACE_LOG.split("\n", 2)[2])
+    assert fb.cloud_cost.job_cost(no_clip).unknown == 1  # per-second price but no clip length
+
+
+_RUN_NUMBER = itertools.count()
+
+
 def _batch_with_log(status: str, log: Path):
     def run(cmd: list[str]) -> Any:
-        d = Path(cmd[cmd.index("--runs-dir") + 1]) / "shots_x"
+        d = Path(cmd[cmd.index("--runs-dir") + 1]) / f"shots_{next(_RUN_NUMBER)}"
         d.mkdir(parents=True)
         (d / "results.json").write_text(
             json.dumps(
@@ -706,6 +749,11 @@ def test_cost_goes_to_note_field_and_ledger(
     work = next(Path(cfg.work_dir).glob("2*/*__denoise__1"))
     fb.cmd_report(cfg, fb.Flow(sg, cfg), work)  # re-sending doesn't count it twice
     assert len(ledger.read_text().splitlines()) == 2
+    assert sg.tasks[0]["sg_cs_cost"] == 0.12
+    # Running the task again adds to its cost instead of replacing it
+    sg.tasks[0]["sg_status_list"] = "csq"
+    fb.cmd_run(cfg, fb.Flow(sg, cfg), [])
+    assert sg.tasks[0]["sg_cs_cost"] == 0.24
 
 
 def test_cost_without_field_only_warns(

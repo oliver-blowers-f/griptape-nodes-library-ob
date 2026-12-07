@@ -199,6 +199,8 @@ class ReplaceVideoPrep(_CleanupNode):
             logger.exception("Replace Video Prep failed")
             self._fail(f"Replace Video Prep failed: {e}")
             return
+        for i in ready:  # LTX Shot Edit bills per second of clip; the Flow bridge prices it from these lines
+            logger.info("Replace Video Prep: %s clip_seconds=%.3f", i["name"], i["clip_seconds"])
         failed_text = "\n".join(f"{n}: {why}" for n, why in failed)
         self._out("ready", ready)
         self._out("ready_count", len(ready))

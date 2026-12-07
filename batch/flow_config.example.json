@@ -43,7 +43,7 @@
   "proxy_fps": 24,
   "proxy_python": "",
   "version_department": "CS Studio",
-  "_cost_help": "report_cost: after each job, read what its Griptape Cloud generations cost (FLUX Video Edit etc.; local denoise/lens/SAM are free) and add it to the Flow note, the Task field cost_field (Float or Currency, USD; skipped if missing) and the CSV cost_ledger in work_dir. cost_usd_per_credit converts provider credits to USD (Black Forest Labs: 1 credit = $0.01).",
+  "_cost_help": "report_cost: after each job, read what its Griptape Cloud generations cost (FLUX Video Edit etc.; local denoise/lens/SAM are free) and add it to the Flow note, the Task field cost_field (Float or Currency, USD; skipped if missing) and the CSV cost_ledger in work_dir. cost_usd_per_credit converts provider credits to USD (Black Forest Labs: 1 credit = $0.01). The Task field is cumulative: each run adds its cost. Models whose Cloud result has no cost (Nano Banana Pro, LTX Shot Edit) are priced at list price, marked as estimated; cost_estimates overrides those prices, e.g. {\"ltx\": {\"usd\": 0.10, \"per\": \"second\"}}.",
   "report_cost": true,
   "cost_field": "sg_cs_cost",
   "cost_usd_per_credit": 0.01,
