@@ -43,6 +43,9 @@ sys.path.insert(0, str(HERE))
 import cloud_cost  # noqa: E402
 import run_batch as rb  # noqa: E402
 
+sys.path.insert(0, str(HERE.parent))
+from ob_tools.core import nukescript as nks  # noqa: E402  (pure Python: no engine packages needed)
+
 DEFAULT_CONFIG = HERE / "flow_config.json"
 RESULT_COLUMNS = ["shot", "plate_path", "colourspace", "first_frame", "last_frame", "tasks", "task_description", "notes"]
 
@@ -355,29 +358,38 @@ def frames_on_disk(pattern: str) -> tuple[int | None, int | None, int]:
 
 
 def write_read_script(pattern: str, first: int, last: int, colourspace: str = "") -> str:
-    """A small Nuke script with one Read node for the sequence, beside the frames. Returns its path
-    ('' if it couldn't be written). An existing script is left alone."""
+    """A small Nuke script for a task that wrote none (e.g. Denoise): a Read of the sequence and a
+    Write to the next version folder, beside the frames. Returns its path ('' if it couldn't be
+    written). An existing script is left alone. The colourspace is the shot's, or with 'auto' the
+    one the EXR header names."""
     folder, base = os.path.split(pattern)
     m = list(_FRAME_TOKEN.finditer(base))[-1]
     pad = int(m.group(2)) if m.group(2) else len(m.group(1))
     nuke_file = os.path.join(folder, base[: m.start()] + f"%0{pad}d" + base[m.end():]).replace(os.sep, "/")
     stem = base[: m.start()].rstrip("._-") or "frames"
     path = os.path.join(folder, f"{stem}.nk")
-    cs = colourspace if colourspace and colourspace.lower() != "auto" else "ACEScg"
-    name = re.sub(r"[^A-Za-z0-9_]", "_", f"Read_{stem}")
-    text = (
-        f"# Written by the CS Studio Flow bridge\n"
-        f"Root {{\n inputs 0\n first_frame {first}\n last_frame {last}\n}}\n"
-        f"Read {{\n inputs 0\n file \"{nuke_file}\"\n first {first}\n last {last}\n"
-        f" origfirst {first}\n origlast {last}\n origset true\n colorspace \"{cs}\"\n name {name}\n"
-        f" selected true\n}}\n"
-    )
+    cs = colourspace if colourspace and colourspace.lower() != "auto" else nks.exr_colorspace(pattern)
+    s = nks.Script(first, last, *_display_size(pattern))
+    rd = nks.read(s, f"Read_{stem}", nuke_file, x=0, y=0, colorspace=cs or None, label=os.path.basename(folder))
+    out = nks.dot(s, "OUT", rd, x=0, y=200, label="OUT")
+    write_to = nks.next_version(nuke_file)
+    wr = nks.write(s, "Write", out, write_to, x=0, y=260, channels="all", colorspace=cs or None,
+                   label="renders to " + Path(write_to).parent.name)
+    s.backdrop(stem, [rd, out, wr], nks.TEAL)
     try:
         if not os.path.exists(path):
-            Path(path).write_text(text)
+            Path(path).write_text(s.text("Flow bridge"))
     except OSError:
         return ""
     return path
+
+
+def _display_size(pattern: str) -> tuple[int, int]:
+    """Width and height from the first frame's EXR header (1920x1080 if it can't be read)."""
+    dw = nks.exr_attributes(nks.first_frame_file(pattern), ("displayWindow",)).get("displayWindow")
+    if isinstance(dw, tuple) and len(dw) == 4:
+        return dw[2] - dw[0] + 1, dw[3] - dw[1] + 1
+    return 1920, 1080
 
 
 def published_files(files: str) -> dict[str, str]:
@@ -468,6 +480,7 @@ class Job:
     shot_entity: dict[str, Any]
     project: dict[str, Any]
     row: dict[str, str]  # the one-row shots CSV for run_batch.py
+    remarks: str = ""  # for the Flow note, e.g. upstream tasks left out of a Compositing run
 
 
 @dataclass
@@ -514,6 +527,7 @@ def absolute_output(template: str, shot_plate: str) -> str:
 
 # Batch tasks whose outputs are element EXRs, in the order Compositing merges them (later on top).
 ELEMENT_TASKS = ("cleanup", "replace")
+MULTI_INPUT_TASKS = ("comp",)  # batch tasks that take every upstream element output
 
 
 def upstream_elements(cfg: FlowConfig, config: rb.Config, outs: list[tuple[dict[str, Any], str]]) -> list[str]:
@@ -555,9 +569,20 @@ def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Pl
         ups = [upstream[u["id"]] for u in (t.get("upstream_tasks") or []) if u["id"] in upstream]
         ups = [u for u in ups if u.get("sg_status_list") not in cfg.skip_statuses]
         elements: list[str] = []
+        remarks = ""
         if ups:
             outs = [(u, local_path(u.get(cfg.output_field))) for u in ups]
             missing = [u.get("content") or str(u["id"]) for u, o in outs if not o]
+            if missing and tid in MULTI_INPUT_TASKS:
+                # Compositing: an element task that never ran (still waiting, no output) isn't part of
+                # this shot's comp; comp the elements that exist as long as there is at least one.
+                unstarted = [u for u, o in outs if not o and u.get("sg_status_list") == "wtg"]
+                kept = [(u, o) for u, o in outs if o]
+                if unstarted and len(unstarted) == len(missing) and upstream_elements(cfg, config, kept):
+                    names = ", ".join(u.get("content") or str(u["id"]) for u in unstarted)
+                    remarks = f"Left out (waiting, no CS Output yet): {names}"
+                    print(f"  {shot} / {t.get('content')}: {remarks}")
+                    outs, missing = kept, []
             if missing:
                 rejected.append((t, f"upstream task {', '.join(missing)} has no CS Output yet; run it first"))
                 continue
@@ -581,7 +606,7 @@ def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Pl
             "upstream_outputs": ";".join(elements),
             f"{tid}_output": absolute_output(config.output_template(tid), shot_plate),
         }
-        jobs.append(Job(t["id"], t.get("content") or "", tid, shot, shot_entity, t["project"], row))
+        jobs.append(Job(t["id"], t.get("content") or "", tid, shot, shot_entity, t["project"], row, remarks))
     return Plan(jobs, rejected, ignored)
 
 
@@ -738,6 +763,8 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
     r = next((x for x in results if x["task"] == job.batch_task), None)
     label = config.tasks[job.batch_task].label
     body = f"CS Studio run {run_dir.name}\n\n{describe(r, label)}"
+    if job.remarks:
+        body += f"\n{job.remarks}"
     cost = job_cost(cfg, r)
     cost_extra: dict[str, Any] = {}
     if cost is not None:

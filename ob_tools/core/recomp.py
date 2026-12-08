@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import OpenEXR
 
+from ob_tools.core import nukescript as nks
 from ob_tools.core import regrain as rg
 from ob_tools.core.cleanup.combine import ELEMENTS_ATTR, PREMULT_ATTR, element_names
 from ob_tools.core.paths import frame_path
@@ -53,6 +54,7 @@ class FrameSources:
     plate: str  # the original plate frame
     degrained: str  # the denoised plate frame ("" when the shot wasn't denoised)
     stmap: str = ""  # the redistort STMap ("" when there was no Lens step)
+    comp: str = ""  # a finished comp frame to regrain as it is (no elements to merge)
 
 
 @dataclass
@@ -78,16 +80,46 @@ def _stmap_for(lens_frame: str) -> str:
     return str(candidate) if candidate.is_file() else ""
 
 
-def plan(element_patterns: list[str]) -> Plan:
-    """Frames and sources for the comp. Frames are those the first element EXR has (and the others share)."""
+def _frames_of(pattern: str, what: str) -> dict[int, str]:
+    frames = {n: str(f) for n, f in frames_on_disk(pattern) if n is not None}
+    if not frames:
+        raise CompError(f"No frames found for the {what} {pattern}.")
+    return frames
+
+
+def plan(element_patterns: list[str], *, plate: str = "", denoised: str = "", comp: str = "") -> Plan:
+    """Frames and sources for the comp. Frames are those the first element EXR has (and the others share).
+
+    `plate` and `denoised` (EXR #### patterns), when given, are used instead of the sources the
+    element EXRs' headers name. With `comp` instead of elements, that finished comp is regrained as
+    it is: it then needs `plate` (and `denoised` for the grain)."""
     pats = [p for p in element_patterns if p]
+    if comp and pats:
+        raise CompError("Give either the element EXRs or a finished comp, not both.")
+    plates = _frames_of(plate, "plate") if plate else {}
+    denoise = _frames_of(denoised, "denoised plate") if denoised else {}
+    if comp:
+        if not plate:
+            raise CompError("Regraining a finished comp needs the original plate (plate).")
+        comps = _frames_of(comp, "comp")
+        numbers = sorted(n for n in comps if n in plates and (not denoised or n in denoise))
+        if not numbers:
+            raise CompError("The comp, plate and denoised plate share no frame numbers.")
+        return Plan([FrameSources(n, [], plates[n], denoise.get(n, ""), comp=comps[n]) for n in numbers])
     if not pats:
-        raise CompError("No element EXR to comp. Connect a Cleanup or Object Replacement output.")
+        raise CompError("No element EXR to comp. Connect a Cleanup or Object Replacement output, or a finished comp.")
     on_disk = [dict(frames_on_disk(p)) for p in pats]
     for p, frames in zip(pats, on_disk, strict=True):
         if not frames:
             raise CompError(f"No frames found for {p}.")
-    numbers = sorted(n for n in on_disk[0] if n is not None and all(n in f for f in on_disk[1:]))
+    numbers = sorted(
+        n
+        for n in on_disk[0]
+        if n is not None
+        and all(n in f for f in on_disk[1:])
+        and (not plates or n in plates)
+        and (not denoise or n in denoise)
+    )
     if not numbers:
         raise CompError("The element EXRs share no frame numbers: " + ", ".join(pats))
     out = Plan([])
@@ -98,6 +130,8 @@ def plan(element_patterns: list[str]) -> Plan:
         lens_src = str(h.get(LENS_SOURCE, ""))
         plate = str(h.get(DENOISE_SOURCE, "")) or lens_src or made_on
         degrained = (lens_src or made_on) if h.get(DENOISE_SOURCE) else ""
+        plate = plates.get(n, plate)
+        degrained = denoise.get(n, degrained)
         stmap = _stmap_for(made_on) if h.get(LENS_SOURCE) else ""
         for need, what in ((plate, "original plate"), (degrained, "denoised plate")):
             if need and not Path(need).is_file():
@@ -166,6 +200,18 @@ def comp_frame(
     fs: FrameSources, plan_: Plan, redistort: Redistort | None
 ) -> tuple[dict, np.ndarray, np.ndarray, dict[str, np.ndarray]]:
     """(plate header, comp RGB, comp alpha, redistorted unpremultiplied RGBA per layer) for one frame."""
+    if fs.comp:
+        h, ch, origin = read_exr(fs.comp)
+        image = rgb(ch)
+        plate_h, plate_ch, plate_origin = read_exr(fs.plate)
+        ph, pw = rgb(plate_ch).shape[:2]
+        if image.shape[:2] != (ph, pw):  # e.g. overscan: cut it to the plate's window
+            y0, x0 = plate_origin[1] - origin[1], plate_origin[0] - origin[0]
+            if y0 < 0 or x0 < 0 or y0 + ph > image.shape[0] or x0 + pw > image.shape[1]:
+                raise CompError(f"{Path(fs.comp).name} doesn't cover the plate's {pw}x{ph} frame.")
+            image = image[y0 : y0 + ph, x0 : x0 + pw]
+        alpha = ch.get("A", np.ones(image.shape[:2], np.float32))[: image.shape[0], : image.shape[1]]
+        return plate_h, image.astype(np.float32), alpha, {}
     reads = [read_exr(p) for p in fs.elements]
     base_path = fs.degrained or fs.plate
     plate_h, plate_ch, _ = read_exr(base_path)
@@ -237,6 +283,9 @@ def run(  # noqa: PLR0913, PLR0915
     element_patterns: list[str],
     output_pattern: str,
     *,
+    plate: str = "",
+    denoised: str = "",
+    comp: str = "",
     shot: str = "",
     box_override: str = "",
     cell_size: int = rg.CELL_SIZE,
@@ -245,12 +294,12 @@ def run(  # noqa: PLR0913, PLR0915
     progress=None,  # noqa: ANN001 - callable(done, total, text) or None
 ) -> Result:
     """Comp every frame, regrain it and write the final EXR sequence and its Nuke script."""
-    p = plan(element_patterns)
+    p = plan(element_patterns, plate=plate, denoised=denoised, comp=comp)
     redistort = Redistort(p.stmap) if p.stmap else None
     notes: list[str] = []
     n = len(p.frames)
     grain = all(f.degrained for f in p.frames)
-    response, box, sample_frame, sample_grain = None, None, None, None
+    response, box, sample_frame, sample_grain, curves = None, None, None, None, None
     if grain:
         picks = rg.sample_frames(n)
         plates, degr, masks, numbers = [], [], [], []
@@ -267,6 +316,7 @@ def run(  # noqa: PLR0913, PLR0915
         steps = len(picks)
         response = rg.analyse(plates, degr, masks)
         notes.append(response.describe() + f" (from {len(picks)} frames)")
+        curves = _dasgrain_curves(plates, degr, p.frames[0].plate)
         height = degr[0].shape[0]
         override = parse_box(box_override)
         if override:
@@ -312,7 +362,7 @@ def run(  # noqa: PLR0913, PLR0915
         for label, rgba in layers.items():
             ch |= {f"{label}.{c}": rgba[..., i] for i, c in enumerate("RGBA")}
         hdr = dict(_header(fs.plate))
-        hdr["prepbuddy/compSources"] = "; ".join(fs.elements)
+        hdr["prepbuddy/compSources"] = "; ".join(fs.elements or [fs.comp])
         hdr[ELEMENTS_ATTR] = ",".join(layers)
         hdr[PREMULT_ATTR] = "0"
         if box is not None:
@@ -321,13 +371,28 @@ def run(  # noqa: PLR0913, PLR0915
         if progress:
             progress(steps + k + 1, steps + n, f"frame {fs.number}")
     notes.append(f"{n} frames; the comp changed up to {100 * changed:.1f}% of a frame")
-    script = write_nuke_script(p, output_pattern, shot=shot, box=box, sample_frame=sample_frame)
+    script = write_nuke_script(
+        p, output_pattern, shot=shot, box=box, sample_frame=sample_frame, curves=curves, cell_size=cell_size
+    )
     record = {"plan": asdict(p), "output": output_pattern, "notes": notes, "box": box, "sample_frame": sample_frame}
     (Path(output_pattern).parent / "comp.json").write_text(json.dumps(record, indent=2, default=str))
     nuke_box = ""
     if box is not None:
         nuke_box = f"{box[0]} {height - box[3]} {box[2]} {height - box[1]} @ {sample_frame}"
     return Result(output_pattern, script, n, notes, box, sample_frame, nuke_box)
+
+
+def _dasgrain_curves(plates: list[np.ndarray], degr: list[np.ndarray], plate_frame: str) -> list | None:
+    """DasGrain's analysis of these frames, as Nuke sees them (files read in their colourspace into
+    the ACEScg working space). None when the plate's colourspace isn't one that maps simply."""
+    cs = nks.exr_colorspace(plate_frame)
+    if cs == "ACES2065-1":
+        to_working = rg.AP0_TO_AP1
+    elif cs in ("ACEScg", ""):
+        to_working = None
+    else:
+        return None
+    return rg.dasgrain_curves(plates, degr, to_working)
 
 
 _FRAME_NUMBER = re.compile(r"(\d+)(\.[A-Za-z0-9]+)$")
@@ -339,74 +404,156 @@ def _pattern_of(frame: str) -> str:
     return frame if not m else frame[: m.start(1)] + "#" * len(m.group(1)) + frame[m.end(1) :]
 
 
-def write_nuke_script(p: Plan, output_pattern: str, *, shot: str = "", box=None, sample_frame=None) -> str:  # noqa: ANN001
-    """A .nk script that rebuilds the comp as a compositor would (each element Shuffled out and
-    Premulted, merged, redistorted with the Lens STMap, over the denoised plate) beside a Read of the
-    regrained result, so an artist can check it or take it over (e.g. with DasGrain)."""
-    from ob_tools.core.cleanup.nuke import _nk_path, _shuffle2, _text  # noqa: PLC0415
-
+def write_nuke_script(  # noqa: PLR0913, PLR0915
+    p: Plan,
+    output_pattern: str,
+    *,
+    shot: str = "",
+    box=None,  # noqa: ANN001 - (x0, y0, x1, y1), y down, or None
+    sample_frame: int | None = None,
+    curves: list[list[tuple[float, float]]] | None = None,
+    cell_size: int = rg.CELL_SIZE,
+    dasgrain: str | None = None,
+) -> str:
+    """The comp as a Nuke script, laid out as a compositor's recomp: each element Shuffled out,
+    Premulted and merged (A over B), redistorted, over the denoised plate (elements as A), the
+    regrain mask (Difference, x100, Blur 5) and DasGrain set up with the same sample box and grain
+    analysis Griptape used, so it renders as it is. Its Write points at the next comp version.
+    `dasgrain`: the DasGrain ToolSet to paste (None: look for it; '': leave it out)."""
     first, last = p.frames[0].number, p.frames[-1].number
-    rng = f"first {first}\n last {last}\n origfirst {first}\n origlast {last}\n origset true"
-
-    def read(path: str, name: str, x: int, y: int, label: str = "") -> str:
-        return (
-            f'Read {{\n inputs 0\n file "{_nk_path(path)}"\n {rng}\n raw true\n name {name}\n'
-            f' label "{_text(label)}"\n xpos {x}\n ypos {y}\n}}\n'
-        )
-
     fs0 = p.frames[0]
-    note = (
-        _text(f"CS Studio comp {shot}".strip())
-        + "\\nElements, in merge order: "
-        + ", ".join(lab for lab, _, _ in p.layers)
-    )
+    width, height = _plate_size(fs0.plate)
+    s = nks.Script(first, last, width, height)
+    plate_cs = nks.exr_colorspace(_pattern_of(fs0.plate))
+    base = fs0.degrained or fs0.plate
+    base_label = "denoised plate" if fs0.degrained else "plate (not denoised)"
+    col = 170  # column spacing
+
+    # elements: one Read per EXR, a Shuffle + Premult per layer, merged down the trunk (column 0)
+    el_nodes, lens_nodes = [], []
+    if fs0.comp:
+        comp_in = nks.read(s, "Comp", _pattern_of(fs0.comp), x=0, y=0, label="finished comp\n(regrained as it is)")
+        el_nodes.append(comp_in)
+        k_count = 1
+    else:
+        first_layer = {}
+        for k, (_, i, _) in enumerate(p.layers):
+            first_layer.setdefault(i, k)
+        reads, buses = {}, {}
+        for i, path in enumerate(fs0.elements):
+            x = col * first_layer.get(i, i)
+            reads[i] = nks.read(s, f"Elements{i + 1}", _pattern_of(path), x=x, y=0, label=_task_label(path))
+            buses[i] = nks.dot(s, f"Dot_elements{i + 1}", reads[i], x=x, y=140)
+            el_nodes += [reads[i], buses[i]]
+        trunk = None
+        k_count = len(p.layers)
+        for k, (label, i, layer) in enumerate(p.layers):
+            x = col * k
+            src = buses[i]
+            if x != col * first_layer[i]:  # carry the EXR's bus across to this column
+                src = nks.dot(s, f"Dot_{label}_in", buses[i], x=x, y=140)
+                buses[i] = src
+                el_nodes.append(src)
+            sh = nks.shuffle_out(s, f"Shuffle_{label}", src, layer, x=x, y=200, label=label)
+            pm = s.node("Premult", f"Premult_{label}", [sh], x=x, y=240)
+            el_nodes += [sh, pm]
+            if trunk is None:
+                trunk = nks.dot(s, f"Dot_{label}", pm, x=0, y=320)
+            else:
+                y = 320 + 70 * k
+                a = nks.dot(s, f"Dot_{label}", pm, x=x, y=y + 7)
+                trunk = nks.merge_over(s, f"Over_{label}", trunk, a, x=0, y=y, label=f"{label} over the elements below")
+                el_nodes.append(a)
+            el_nodes.append(trunk)
+        comp_in = trunk
+    y = 320 + 70 * max(k_count - 1, 0) + 230
+    if p.stmap and not fs0.comp:
+        rmap = nks.read(s, "RedistortSTMap", p.stmap, x=-col * 2, y=y - 27, raw=True, label="Lens task's redistort STMap")
+        comp_in = s.node("STMap", "Redistort", [comp_in, rmap], x=0, y=y, uv="rgb", label="back to the plate's lens")
+        lens_nodes += [rmap, comp_in]
+        y += 100
+
+    # over the denoised plate: B = denoised (down its own column), A = the elements (from the left)
+    xd = max(col * k_count, 2 * col) + 2 * col
+    xm, xp = xd + col + 40, xd + 2 * col + 80
+    den = nks.read(s, "Denoised", _pattern_of(base), x=xd, y=0, label=base_label)
+    plate = nks.read(s, "Plate", _pattern_of(fs0.plate), x=xp, y=0, label="original plate (grain source)")
+    ym = y + 40
+    den_dot = nks.dot(s, "Dot_denoised", den, x=xd, y=ym - 120)
+    if fs0.comp:
+        comp = nks.dot(s, "Dot_comp", comp_in, x=0, y=ym + 7)
+        merge_nodes = [comp]
+    else:
+        a = nks.dot(s, "Dot_elements_out", comp_in, x=0, y=ym + 7, label="ELEMENTS")
+        comp = nks.merge_over(s, "Elements_over_Denoised", den_dot, a, x=xd, y=ym, label="elements over the denoised plate")
+        merge_nodes = [a, comp]
+    reg_nodes, notes = [], []
+    if fs0.degrained:
+        den_dot2 = nks.dot(s, "Dot_denoised_mask", den_dot, x=xm, y=ym - 120)
+        diff = s.node("Difference", "Difference_mask", [den_dot2, comp], x=xm, y=ym, label="where the comp changed")
+        grade = s.node("Grade", "Grade_mask", [diff], x=xm, y=ym + 40, channels="alpha", multiply=100, white_clamp=True)
+        blur = s.node("Blur", "Blur_mask", [grade], x=xm, y=ym + 80, size=5)
+        plate_dot = nks.dot(s, "Dot_plate", plate, x=xp, y=ym - 120)
+        comp_dot = nks.dot(s, "Dot_comp_to_regrain", comp, x=xd, y=ym + 200 + 7)
+        toolset = nks.find_dasgrain() if dasgrain is None else dasgrain
+        reg_nodes = [den_dot2, diff, grade, blur]
+        out_src = comp_dot
+        if toolset:
+            nk_box = None if box is None else (box[0], height - box[3], box[2], height - box[1])
+            group, notes = nks.dasgrain_group(
+                Path(toolset).read_text(), name="DasGrain", x=xp, y=ym + 200, box=nk_box,
+                sample_frame=sample_frame, cell_size=cell_size, curves=curves,
+            )  # fmt: skip
+            out_src = s.paste("DasGrain", group, [comp_dot, plate_dot, den_dot2, blur], x=xp, y=ym + 200)
+        else:
+            notes.append("DasGrain isn't installed as a ToolSet (~/.nuke/ToolSets/DasGrain.nk), so the comp isn't regrained in this script")
+        reg_nodes += [plate_dot, comp_dot, out_src]
+    else:
+        out_src = comp
+        notes.append("no denoised plate, so nothing to regrain")
+    out_dot = nks.dot(s, "COMP_OUT", out_src, x=xp, y=ym + 380, label="COMP OUT")
+    write_to = nks.next_version(output_pattern)
+    wr = nks.write(
+        s, "Write_comp", out_dot, write_to, x=xp, y=ym + 440, colorspace=plate_cs,
+        label="renders to " + Path(write_to).parent.name,
+    )  # fmt: skip
+    griptape = nks.read(s, "Griptape_render", output_pattern, x=xp + col + 60, y=ym + 413,
+                        label=f"what Griptape rendered ({Path(output_pattern).parent.name})")  # fmt: skip
+    viewer = s.node("Viewer", "Viewer1", [out_dot, griptape], x=xp, y=ym + 560, frame_range=f"{first}-{last}")
+
+    info = [f"CS Studio comp {shot}".strip()]
+    if fs0.comp:
+        info.append("Regrains a finished comp.")
+    else:
+        info.append("Elements, bottom to top: " + ", ".join(lab for lab, _, _ in p.layers))
     if box is not None:
         x0, y0, x1, y1 = box
-        note += f"\\nGrain sample box (x0 y0 x1 y1, y down) {x0} {y0} {x1} {y1} at frame {sample_frame}"
-    out = [
-        f"""#! nuke script written by OB TOOLING Comp
-version 14.0
-StickyNote {{
- inputs 0
- name CompInfo
- label "{note}"
- xpos 600
- ypos -600
-}}
-"""
-    ]
-    for i, path in enumerate(fs0.elements):
-        out.append(
-            read(_pattern_of(path), f"Elements{i + 1}", 300 + 300 * i, -600, Path(path).parent.name)
-            + f"set N_el{i} [stack 0]\n"
-        )
-    y = -450
-    for k, (label, i, name) in enumerate(p.layers):
-        x = 300 + 150 * (k % 4)
-        out.append(
-            f"push $N_el{i}\n"
-            + _shuffle2(name, f"Element_{label}", label, x, y)
-            + f"Premult {{\n name Premult_{label}\n xpos {x}\n ypos {y + 40}\n}}\n"
-        )
-        if k:
-            out.append(f"Merge2 {{\n inputs 2\n name Over_{label}\n xpos 0\n ypos {y + 40}\n}}\n")
-        y += 100
-    out.append("set N_elements [stack 0]\n")
-    if p.stmap:
-        out.append(
-            read(p.stmap, "RedistortSTMap", -250, y) + "set N_rmap [stack 0]\npush $N_rmap\npush $N_elements\n"
-            f'STMap {{\n inputs 2\n uv rgb\n name Redistort\n label "back to the plate\'s lens"\n xpos 0\n ypos {y}\n}}\n'
-            "set N_elements [stack 0]\n"
-        )
-        y += 100
-    out.append(
-        read(_pattern_of(fs0.degrained or fs0.plate), "Degrained", -500, y, "denoised plate")
-        + f"push $N_elements\nMerge2 {{\n inputs 2\n name CompOverDegrained\n xpos 0\n ypos {y}\n}}\n"
-    )
-    y += 200
-    out.append(read(_pattern_of(fs0.plate), "Plate", -500, y, "original plate"))
-    out.append(read(output_pattern, "Regrained", 300, y, "CS Studio comp, regrained"))
-    out.append(f"Viewer {{\n frame_range {first}-{last}\n name Viewer1\n xpos 300\n ypos {y + 150}\n}}\n")
+        info.append(f"Grain sample box {x0} {height - y1} {x1} {height - y0} at frame {sample_frame} (DasGrain's box)")
+    if curves is not None and not notes:
+        info.append("DasGrain is already analysed: no need to press Analyze.")
+    info += notes
+    info.append(f"Write_comp renders to {write_to}")
+    note = s.sticky("CompInfo", "\n".join(info), x=xp + col + 60, y=-40)
+
+    s.backdrop("Elements" if not fs0.comp else "Comp", el_nodes, nks.TEAL)
+    s.backdrop("Lens", lens_nodes, nks.OLIVE)
+    merge_nodes = [m for m in merge_nodes if not m.startswith("Dot_elements_out")]
+    s.backdrop("Over the denoised plate, regrain", [den, den_dot, *merge_nodes, plate, *reg_nodes], nks.PURPLE)
+    s.backdrop("Render", [out_dot, wr, griptape, viewer], nks.RED)
+    del note
     path = Path(output_pattern).parent / (_FRAME_PART.sub("", Path(output_pattern).name) + ".nk")
-    path.write_text("".join(out))
+    path.write_text(s.text("Compositing"))
     return str(path)
+
+
+def _task_label(path: str) -> str:
+    """'cleanup v009' from .../prep/cleanup/v009/x.1001.exr."""
+    parent = Path(path).parent
+    return f"{parent.parent.name} {parent.name}"
+
+
+def _plate_size(path: str) -> tuple[int, int]:
+    dw = _header(path).get("displayWindow")
+    if dw is None:
+        return 1920, 1080
+    return int(dw[1][0] - dw[0][0] + 1), int(dw[1][1] - dw[0][1] + 1)

@@ -72,8 +72,8 @@ Reply with only these lines: no introduction, no explanation, no code block.\
 
 REPLACE_INSTRUCTIONS = """\
 You are a VFX paint supervisor. A client has written notes about what to change on objects in a \
-shot (a colour, a material, a logo, a prop swapped for another). Turn them into the list our \
-automatic object replacement tool runs on.
+shot (a colour, a material, a logo, a prop swapped for another, or an object removed and filled in \
+with what is around it). Turn them into the list our automatic object replacement tool runs on.
 
 The image shows frames {frames} of shot {shot} (first, middle and last frame, top to bottom).
 
@@ -92,12 +92,14 @@ name: prompt | change
 
 Rules:
 - name: lower case snake_case, 1-3 words, unique, e.g. boot_left, mug, sign.
-- prompt: a short noun phrase (2-6 words) naming the object as it looks NOW in these frames, so \
-the segmenter finds it: colour, material or shape, plus left / right / top / bottom when there are \
-several alike. Good: "brown leather boot", "left red mug". No verbs, no full sentences. Never \
+- prompt: a short noun phrase (2-4 words) naming the object as it looks NOW in these frames, so \
+the segmenter finds it: the plain noun with at most one or two words of colour, material or shape, \
+plus left / right / top / bottom when there are several alike. Good: "brown leather boot", "left \
+red mug", "red handprint". No verbs, no full sentences, no piled-up adjectives. Never \
 describe one object by another ("boot on the man" is wrong), and never its surroundings.
 - change: one short instruction starting with a verb (change, replace, make, add, remove), naming \
-the object and the result, e.g. "change the boot to black leather instead of brown". Say only what \
+the object and the result, e.g. "change the boot to black leather instead of brown". A removal is \
+a change too: "remove the beetle and fill in the bark where it was". Say only what \
 changes; everything else about the object (shape, lighting, position) stays as it is.
 - If parts of the object look clearly different (a sole, a lace, a handle), add each as a plain \
 noun after a "+" in the prompt so the segmenter finds them too: "brown leather boot + boot sole". \
@@ -107,8 +109,8 @@ its own line (boot_left, boot_right) with the same change.
 - Only include things you can see in the frames.
 - If the notes already hold lines written as "name: prompt | change", keep them exactly as written.
 - Order: biggest or most important object first.
-- A note that isn't a change to an object you can see (a grade, a retime, a removal, something not \
-in the frames) gets its own line starting with "# skipped:" and the reason.
+- A note that isn't a change to an object you can see (a grade, a retime, something not in the \
+frames) gets its own line starting with "# skipped:" and the reason.
 
 Reply with only these lines: no introduction, no explanation, no code block.\
 """

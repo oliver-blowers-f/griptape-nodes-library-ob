@@ -432,22 +432,14 @@ def nuke_lens_distortion(lens: Lens, samples: int = 400) -> dict:
     }
 
 
-def _nk_path(path: str) -> str:
-    return str(path).replace("\\", "/").replace('"', '\\"')
-
-
-def _lens_distortion_node(name: str, output: str, fit: dict, width: int, height: int, xpos: int, ypos: int) -> str:
-    return f"""LensDistortion2 {{
- inputs 1
- distortionDenominator0 {fit["k0"]:.8f}
- distortionDenominator1 {fit["k1"]:.8f}
- centre {{{fit["centre"][0]:.8f} {fit["centre"][1]:.8f}}}
- output {output}
- name {name}
- xpos {xpos}
- ypos {ypos}
-}}
-"""
+def _lens_distortion(s, name: str, src: str, output: str, fit: dict, x: int, y: int, label: str) -> str:  # noqa: ANN001
+    return s.node(
+        "LensDistortion2", name, [src], x=x, y=y, label=label,
+        distortionDenominator0=f"{fit['k0']:.8f}",
+        distortionDenominator1=f"{fit['k1']:.8f}",
+        centre=f"{{{fit['centre'][0]:.8f} {fit['centre'][1]:.8f}}}",
+        output=output,
+    )  # fmt: skip
 
 
 def nuke_script(
@@ -462,105 +454,42 @@ def nuke_script(
     width: int,
     height: int,
 ) -> str:
-    """A .nk script with two undistort -> redistort chains on the plate: STMaps and Nuke LensDistortion.
+    """A .nk script with two undistort -> redistort chains on the plate: STMaps (left) and Nuke
+    LensDistortion fitted to them (right), a difference of the two undistorts (should be black),
+    the undistorted plate Griptape wrote, and a Write of the STMap undistort to the next version.
+    Wiring by name through ob_tools.core.nukescript (STMap inputs: src, then stmap)."""
+    from ob_tools.core import nukescript as nks  # noqa: PLC0415
 
-    Stack rule in .nk files: for a node with `inputs N`, the item pushed first becomes input 0 and the
-    top of the stack the last input. STMap's input 0 is 'stmap' and input 1 is 'src', so each STMap
-    pushes its map first, then the image. A Merge (difference) compares the two undistorts.
-    """
     fit = nuke_lens_distortion(lens)
+    s = nks.Script(first, last, width, height)
+    cs = nks.exr_colorspace(plate)
+    col = 180
+    pl = nks.read(s, "Plate", plate, x=0, y=0, label="plate the lens was solved on")
+    bus = nks.dot(s, "Dot_plate", pl, x=0, y=130)
+    umap = nks.read(s, "UndistortSTMap", undistort_stmap, x=-2 * col, y=173, raw=True, label="undistort STMap")
+    rmap = nks.read(s, "RedistortSTMap", redistort_stmap, x=-2 * col, y=313, raw=True, label="redistort STMap")
+    und_st = s.node("STMap", "Undistort_STMap", [bus, umap], x=0, y=200, uv="rgb", label="undistort")
+    red_st = s.node("STMap", "Redistort_STMap", [und_st, rmap], x=0, y=340, uv="rgb", label="back to the plate's lens")
+    bus2 = nks.dot(s, "Dot_plate_ld", bus, x=2 * col, y=130)
+    und_ld = _lens_distortion(s, "Undistort_LensDistortion", bus2, "Undistort", fit, 2 * col, 200, "undistort")
+    red_ld = _lens_distortion(s, "Redistort_LensDistortion", und_ld, "Redistort", fit, 2 * col, 340, "redistort")
+    check = s.node("Merge2", "Check_STMap_vs_LensDistortion", [und_ld, und_st], x=col, y=270, operation="difference",
+                   label="should be black")  # fmt: skip
+    griptape = nks.read(s, "UndistortedPlate", undistorted, x=-2 * col, y=593, label="what Griptape wrote")
+    out = nks.dot(s, "UNDISTORTED_OUT", und_st, x=0, y=620, label="UNDISTORTED OUT")
+    write_to = nks.next_version(undistorted)
+    wr = nks.write(s, "Write_undistorted", out, write_to, x=0, y=680, colorspace=cs,
+                   label="renders to " + Path(write_to).parent.name)  # fmt: skip
+    viewer = s.node("Viewer", "Viewer1", [out, griptape], x=0, y=800, frame_range=f"{first}-{last}")
     note = (
-        f"AnyCalib lens estimate\\n{lens.describe()}\\n\\n"
-        "Left: STMaps (exact for this lens model).\\n"
-        f"Right: LensDistortion, fitted to it (max fit error {fit['max_error_px']:.2f} px).\\n"
-        "Check: difference of the two undistorts should be close to black."
-    ).replace('"', "'")
-    fmt = f"{width} {height} 0 0 {width} {height} 1 cs_studio_plate"
-    read_seq = f"""first {first}
- last {last}
- origfirst {first}
- origlast {last}
- origset true"""
-    return f"""#! nuke script written by OB TOOLING Lens Undistort (AnyCalib)
-version 14.0
-Root {{
- inputs 0
- first_frame {first}
- last_frame {last}
- format "{fmt}"
-}}
-StickyNote {{
- inputs 0
- name LensInfo
- label "{note}"
- xpos 250
- ypos -350
-}}
-Read {{
- inputs 0
- file "{_nk_path(plate)}"
- {read_seq}
- name Plate
- xpos 0
- ypos -300
-}}
-set N_plate [stack 0]
-Read {{
- inputs 0
- file "{_nk_path(undistort_stmap)}"
- raw true
- name UndistortSTMap
- xpos -300
- ypos -300
-}}
-set N_umap [stack 0]
-Read {{
- inputs 0
- file "{_nk_path(redistort_stmap)}"
- raw true
- name RedistortSTMap
- xpos -300
- ypos -150
-}}
-set N_rmap [stack 0]
-push $N_umap
-push $N_plate
-STMap {{
- inputs 2
- uv rgb
- name Undistort_STMap
- xpos -150
- ypos -200
-}}
-set N_und_st [stack 0]
-push $N_rmap
-push $N_und_st
-STMap {{
- inputs 2
- uv rgb
- name Redistort_STMap
- label "back to the plate's lens"
- xpos -150
- ypos -100
-}}
-push $N_plate
-{_lens_distortion_node("Undistort_LensDistortion", "Undistort", fit, width, height, 150, -200)}set N_und_ld [stack 0]
-{_lens_distortion_node("Redistort_LensDistortion", "Redistort", fit, width, height, 150, -100)}push $N_und_ld
-push $N_und_st
-Merge2 {{
- inputs 2
- operation difference
- name Check_STMap_vs_LensDistortion
- xpos 0
- ypos -100
-}}
-Read {{
- inputs 0
- file "{_nk_path(undistorted)}"
- {read_seq}
- name UndistortedPlate
- label "written by Griptape"
- xpos -450
- ypos -200
-}}
-"""
+        f"AnyCalib lens estimate\n{lens.describe()}\n\n"
+        "Left: STMaps (exact for this lens model).\n"
+        f"Right: LensDistortion, fitted to it (max fit error {fit['max_error_px']:.2f} px).\n"
+        "The difference of the two undistorts should be close to black.\n"
+        f"Write_undistorted renders to {nks.nuke_path(write_to)}"
+    )
+    s.sticky("LensInfo", note, x=3 * col + 60, y=0)
+    s.backdrop("Lens: STMaps", [pl, bus, umap, rmap, und_st, red_st], nks.OLIVE)
+    s.backdrop("Check: LensDistortion", [bus2, und_ld, red_ld, check], nks.BLUE)
+    s.backdrop("Render", [griptape, out, wr, viewer], nks.RED)
+    return s.text("Lens Undistort (AnyCalib)")

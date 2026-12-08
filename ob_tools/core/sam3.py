@@ -106,6 +106,25 @@ def text_prompt(prompt: str) -> str:
     return " ".join(str(prompt or "").split()).rstrip(" .")
 
 
+_POSITION_WORDS = {"left", "right", "top", "bottom", "front", "back", "upper", "lower", "middle", "centre", "center"}
+
+
+def simpler_prompts(prompt: str, most: int = 3) -> list[str]:
+    """Shorter prompts to try when SAM 3 finds nothing for a descriptive one: the main phrase loses
+    its first describing word each time ('dark red bloody handprint' -> 'red bloody handprint' ->
+    'bloody handprint' -> 'handprint'); position words and '+' parts are kept."""
+    main, *parts = [p.strip() for p in str(prompt or "").split("+")]
+    words = text_prompt(main).split()
+    out: list[str] = []
+    while len(words) > 1 and len(out) < most:
+        k = next((i for i, w in enumerate(words[:-1]) if w.lower() not in _POSITION_WORDS), None)
+        if k is None:
+            break
+        words = words[:k] + words[k + 1 :]
+        out.append(" + ".join([" ".join(words), *[p for p in parts if p]]))
+    return out
+
+
 def pick_device(device: str = "auto") -> str:
     import torch  # noqa: PLC0415
 

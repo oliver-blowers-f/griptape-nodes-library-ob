@@ -27,7 +27,7 @@ import PyOpenColorIO as ocio
 
 from ob_tools.core import colour
 from ob_tools.core import denoise_job as djob
-from ob_tools.core.cleanup import combine, masks, media
+from ob_tools.core.cleanup import combine, masks, media, stabilise
 from ob_tools.core.cleanup import nuke as nk
 from ob_tools.core.cleanup import replace as rp
 from ob_tools.core.cleanup.objects import CleanupObject, parse_objects
@@ -1075,6 +1075,7 @@ def make_element(  # noqa: PLR0913, PLR0915
     change_threshold: float = 0.035,
     max_jump: float = 3.0,
     protect_earlier: bool = True,
+    scene_locked: bool = True,
 ) -> tuple[str, str]:
     """Write the object's cleanup element sequence. Returns (#### pattern, note).
 
@@ -1089,6 +1090,11 @@ def make_element(  # noqa: PLR0913, PLR0915
     frame. With `protect_earlier`, the matte is kept off what the elements of the objects listed
     before this one took (their hard mattes, grown by `grow`): those elements sit under this one in
     the comp, and this edit still shows those objects, so it would paste them back.
+
+    With `scene_locked` (cleanup and object replacement alike), the hard mattes are then
+    tied to the background (see stabilise.scene_lock): the background around the object is tracked
+    through the crop clip and the matte becomes the object's whole footprint on the scene, carried
+    back to every frame, so its edge doesn't slide with the camera or with a moving object.
     """
     if job.mode == "replace":
         min_change = 0.0  # replacement changes every part of the mask (both boots), so keep them all
@@ -1139,6 +1145,7 @@ def make_element(  # noqa: PLR0913, PLR0915
     cores: list[np.ndarray] = []
     extensions: list[np.ndarray] = []
     zones: list[np.ndarray] = []
+    not_bg: list[np.ndarray] = []  # mask parts left out (other objects): not background either
     left_out = 0
     for i, (_, path) in enumerate(job.frames):
         _, plate = read_plate(path)
@@ -1147,6 +1154,7 @@ def make_element(  # noqa: PLR0913, PLR0915
         m, dropped, others = changed_parts(stack[i], box, sx, sy, edit_display, plate_display, min_change)
         left_out += dropped > 0
         cores.append(m)
+        not_bg.append(others)
         if extend_to_changes:
             ext, zone = change_extension(
                 m, others, edit_display, sources[i] if sources else plate_display,
@@ -1169,11 +1177,22 @@ def make_element(  # noqa: PLR0913, PLR0915
     swap = nearest_good(n, bad)
     for i, j in swap.items():
         hards[i] = hards[j]
+        cores[i] = cores[j]
     if swap:
         notes.append(
             f"matte jumped on frame(s) {_frame_list(list(swap), job.frames[0][0])} (the edit changed most of the "
             "crop there); used the nearest good frame's matte"
         )
+    if scene_locked:
+        clip = sources if len(sources) == n else list(media.read_frames(ffmpeg, crop.video, box.width, box.height))
+        if len(clip) == n:
+            margin = max(16, 2 * grow)
+            keep_out = [masks.dilate_round(hards[i] | not_bg[i], margin) for i in range(n)]
+            locked = stabilise.scene_lock(hards, clip, keep_out, cores=cores)
+            hards = locked.mattes
+            notes.append(locked.note)
+        else:
+            notes.append("scene-locked matte not used: the crop clip couldn't be read")
     _save_mattes(job, name, box, hards)
     earlier = _earlier_mattes(job, name) if protect_earlier else []
 
@@ -1339,6 +1358,7 @@ def merge(job: Job, *, drop: list[str] | None = None) -> MergeResult:
         shot=job.shot,
         redistort_stmap=job.redistort_stmap,
         notes=f"Not in the comp: {', '.join(missing + drop)}" if (missing or drop) else "",
+        task="Object Replacement" if job.mode == "replace" else "Cleanup",
     )
     Path(job.nuke_script).parent.mkdir(parents=True, exist_ok=True)
     Path(job.nuke_script).write_text(script)

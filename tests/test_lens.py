@@ -14,6 +14,7 @@ import pytest
 
 from ob_tools.core import lens as L
 from ob_tools.core import lens_job
+from ob_tools.core.nukescript import wiring
 
 W, H = 160, 90
 
@@ -134,9 +135,10 @@ def test_nuke_script_wires_stmap_inputs():
         plate="/p/plate.####.exr", first=1001, last=1010, undistort_stmap="/o/u.exr", redistort_stmap="/o/r.exr",
         undistorted="/o/und.####.exr", lens=_barrel(), width=W, height=H,
     )  # fmt: skip
-    # .nk stack: the first item pushed is input 0. STMap input 0 = stmap, input 1 = src.
-    assert "push $N_umap\npush $N_plate\nSTMap {" in nk
-    assert "push $N_rmap\npush $N_und_st\nSTMap {" in nk
+    w = wiring(nk)  # STMap input 0 = src, input 1 = stmap
+    assert w["Undistort_STMap"] == ["Dot_plate", "UndistortSTMap"]
+    assert w["Redistort_STMap"] == ["Undistort_STMap", "RedistortSTMap"]
+    assert w["Write_undistorted"] == ["UNDISTORTED_OUT"] and 'file "/o/und_nuke.####.exr"' in nk
     assert nk.count("LensDistortion2 {") == 2
     assert "output Undistort" in nk and "output Redistort" in nk
     assert "distortionDenominator0" in nk and "Numerator" not in nk  # NukeX Classic reads the denominators

@@ -253,6 +253,15 @@ class Sam3VideoMask(SuccessFailureNode):
                 "progress": progress,
             }
             seg = await to_thread(sam3.segment_parts, frames, prompt, **sam_args)
+            asked = prompt
+            for simpler in sam3.simpler_prompts(prompt) if not seg.object_ids else []:
+                logger.info("%s: SAM 3 found nothing for '%s'; trying '%s'", self.name, prompt, simpler)
+                prompt = simpler
+                seg = await to_thread(sam3.segment_parts, frames, prompt, **sam_args)
+                if seg.object_ids:
+                    found = f"found nothing for '{asked}', so used the simpler '{prompt}'"
+                    seg.note = f"{seg.note}; {found}" if seg.note else found
+                    break
             if self.get_parameter_value("refine") and seg.object_ids:
                 seg.masks, refined = await to_thread(sam3.refine, frames, seg, prompt, **sam_args)
                 seg.note = f"{seg.note}; {refined}" if seg.note else refined
@@ -292,7 +301,9 @@ class Sam3VideoMask(SuccessFailureNode):
         details = f"'{prompt}': {seg.summary()}. {seg.frames} frames in {seconds:.0f}s.\nMask: {mask_path}"
         if not seg.object_ids:
             self._failed(
-                f"SAM 3 found nothing for '{prompt}' (score threshold "
+                f"SAM 3 found nothing for '{asked}'"
+                + (f" or simpler versions of it (down to '{prompt}')" if prompt != asked else "")
+                + " (score threshold "
                 f"{float(self.get_parameter_value('score_threshold') or 0):.2f}, fallback "
                 f"{_float(self.get_parameter_value('fallback_threshold'), 0.3):.2f}). Try a simpler noun, or lower the threshold."
             )

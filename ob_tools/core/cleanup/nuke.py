@@ -1,24 +1,25 @@
-"""Nuke script for a cleanup EXR: the plate with each element merged over it, one switchable Merge each.
+"""Nuke script for a cleanup / object replacement EXR, laid out to work in and render straight away.
 
-The artist disables an element's Merge (or its Dissolve to 0) to drop it; nothing else needs redoing.
-Elements are unpremultiplied (the whole clean patch, alpha = matte), so each goes through a Premult;
-re-matte between the Shuffle and the Premult.
-If a redistort STMap is given, the comp also goes back through it to the plate's lens.
+    CleanupEXR -> Plate (the PLATE layer, the clean plate the elements go over)
+       each element: Shuffle out -> [fix it here] -> Premult -> merged over the plate (A over B)
+       each (fixed) element copied back into its layer -> Write (all layers, next version folder)
+       preview: the comp back through the Lens task's redistort STMap (not rendered)
 
-Stack rule in .nk files: for a node with `inputs N`, the item pushed first becomes input 0. Merge2's
-input 0 is B (background), input 1 is A, so each Merge pushes the comp first, then the element.
+Elements are unpremultiplied (the whole clean patch, alpha = matte). The artist disables an
+element's Merge to drop it, or fixes it between its Shuffle and its "fix here" Dot: the fix goes into
+the comp (rgba) and back into the element's layer, which is what the Compositing task reads. The
+Write renders the same multilayer EXR the task wrote, with its metadata, one version up.
+Wiring is by name through ob_tools.core.nukescript (Merge2 inputs: B first, then A).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
+from ob_tools.core import nukescript as nks
 from ob_tools.core.cleanup.combine import PLATE_LAYER
 from ob_tools.core.cleanup.objects import CleanupObject
-
-
-def _nk_path(path: str) -> str:
-    return str(path).replace("\\", "/").replace('"', '\\"')
 
 
 def _text(text: str) -> str:
@@ -33,31 +34,6 @@ def _text(text: str) -> str:
     )
 
 
-def _shuffle2(layer: str, name: str, label: str, x: int, y: int, *, alpha: bool = True) -> str:
-    """Shuffle2 (Nuke 12.1+) copying `layer` into rgba; with alpha=False, alpha is set to white."""
-    rgb = " ".join(f"{layer}.{c} 0 {i} rgba.{c} 0 {i}" for i, c in enumerate(("red", "green", "blue")))
-    a = f"{layer}.alpha 0 3 rgba.alpha 0 3" if alpha else "white -1 -1 rgba.alpha 0 3"
-    channels = f"{layer}.red {layer}.green {layer}.blue" + (f" {layer}.alpha" if alpha else "")
-    return f"""add_layer {{{layer} {channels}}}
-Shuffle2 {{
- fromInput1 {{
-  {{0}}
-  B
- }}
- in1 {layer}
- fromInput2 {{
-  {{0}}
-  B
- }}
- mappings "4 {rgb} {a}"
- name {name}
- label "{label}"
- xpos {x}
- ypos {y}
-}}
-"""
-
-
 def cleanup_script(
     *,
     exr: str,
@@ -69,100 +45,62 @@ def cleanup_script(
     shot: str = "",
     redistort_stmap: str = "",
     notes: str = "",
+    task: str = "Cleanup",
 ) -> str:
-    """A .nk script that reads the cleanup EXR and rebuilds its comp, one Merge per object."""
-    read_range = f"first {first}\n last {last}\n origfirst {first}\n origlast {last}\n origset true"
-    summary = "\\n".join(f"{o.name}: {_text(o.prompt)}" for o in objects)
-    note = _text(f"CS Studio cleanup {shot}".strip()) + "\\n" + summary
-    note += "\\n\\nDisable an element's Merge to drop it from the comp."
-    if notes:
-        note += "\\n" + _text(notes)
-
-    parts = [
-        f"""#! nuke script written by OB TOOLING Cleanup
-version 14.0
-Root {{
- inputs 0
- first_frame {first}
- last_frame {last}
- format "{width} {height} 0 0 {width} {height} 1 cs_studio_cleanup"
-}}
-StickyNote {{
- inputs 0
- name CleanupInfo
- label "{note}"
- xpos 300
- ypos -400
-}}
-Read {{
- inputs 0
- file "{_nk_path(exr)}"
- {read_range}
- name CleanupEXR
- xpos 0
- ypos -400
-}}
-set N_read [stack 0]
-"""
-        + _shuffle2(PLATE_LAYER, "Plate", PLATE_LAYER, 0, -300, alpha=False)
-    ]
-    y = -300
+    """A .nk script that reads the cleanup EXR, rebuilds its comp (one Merge per object) and renders
+    it, with every element layer, to the next version folder."""
+    s = nks.Script(first, last, width, height)
+    col = 180
+    cs = nks.exr_colorspace(exr)
+    rd = nks.read(s, "CleanupEXR", exr, x=0, y=0, label=f"{task} {Path(exr).parent.name}")
+    bus = nks.dot(s, "Dot_exr", rd, x=0, y=130)
+    plate = nks.shuffle_out(s, "Plate", bus, PLATE_LAYER, x=0, y=200, alpha=False, label="PLATE (clean plate)")
+    src_nodes, el_nodes, store_nodes = [rd, bus], [], []
+    trunk, fixed = plate, {}
+    n = len(objects)
     for i, obj in enumerate(objects):
-        y += 100
-        x = 200 + 150 * (i % 3)
-        parts.append(
-            "push $N_read\n"
-            + _shuffle2(obj.name, f"Element_{obj.name}", _text(obj.prompt), x, y - 75)
-            + f"""Premult {{
- name Premult_{obj.name}
- xpos {x}
- ypos {y - 40}
-}}
-Merge2 {{
- inputs 2
- name Over_{obj.name}
- label "{obj.name}"
- xpos 0
- ypos {y}
-}}
-"""
-        )
-    parts.append(
-        """set N_comp [stack 0]
-"""
-    )
-    y += 100
+        x = col * (i + 1)
+        bus = nks.dot(s, f"Dot_{obj.name}_in", bus, x=x, y=130)
+        sh = nks.shuffle_out(s, f"Element_{obj.name}", bus, obj.name, x=x, y=200, label=_text(obj.prompt))
+        fix = nks.dot(s, f"Fix_{obj.name}", sh, x=x, y=290, label="fix here")
+        pm = s.node("Premult", f"Premult_{obj.name}", [fix], x=x, y=340)
+        y = 420 + 70 * i
+        a = nks.dot(s, f"Dot_{obj.name}", pm, x=x, y=y + 7)
+        trunk = nks.merge_over(s, f"Over_{obj.name}", trunk, a, x=0, y=y, label=f"{obj.name} over the plate")
+        fixed[obj.name] = fix
+        el_nodes += [bus, sh, fix, pm, a, trunk]
+    y = 420 + 70 * max(n - 1, 0) + 200
+    for i, obj in enumerate(objects):
+        x = col * (i + 1) + 80
+        side = nks.dot(s, f"Dot_{obj.name}_keep", fixed[obj.name], x=x, y=290)
+        down = nks.dot(s, f"Dot_{obj.name}_store", side, x=x, y=y + 7)
+        el_nodes.append(side)
+        trunk = nks.copy_in(s, f"Store_{obj.name}", trunk, down, obj.name, x=0, y=y, label=f"fixed {obj.name} into its layer")
+        store_nodes += [down, trunk]
+        y += 60
+    y += 140
+    out = nks.dot(s, "CLEANUP_OUT", trunk, x=0, y=y + 20, label="CLEANUP OUT")
+    write_to = nks.next_version(exr)
+    wr = nks.write(s, "Write_cleanup", out, write_to, x=0, y=y + 80, channels="all", colorspace=cs,
+                   label="renders to " + Path(write_to).parent.name + " (all layers)")  # fmt: skip
+    viewer_in: list[str | None] = [out]
+    preview = []
     if redistort_stmap:
-        parts.append(
-            f"""Read {{
- inputs 0
- file "{_nk_path(redistort_stmap)}"
- raw true
- name RedistortSTMap
- xpos -250
- ypos {y}
-}}
-set N_rmap [stack 0]
-push $N_rmap
-push $N_comp
-STMap {{
- inputs 2
- uv rgb
- name Redistort
- label "back to the plate's lens"
- xpos 0
- ypos {y}
-}}
-"""
-        )
-        y += 100
-    parts.append(
-        f"""Viewer {{
- frame_range {first}-{last}
- name Viewer1
- xpos 0
- ypos {y + 100}
-}}
-"""
-    )
-    return "".join(parts)
+        pdot = nks.dot(s, "Dot_preview", out, x=-col * 2, y=y + 20 + 7 - 7)
+        rmap = nks.read(s, "RedistortSTMap", redistort_stmap, x=-col * 3, y=y + 20, raw=True, label="Lens task's redistort STMap")
+        st = s.node("STMap", "Redistort_preview", [pdot, rmap], x=-col * 2, y=y + 120, uv="rgb", label="in the plate's lens (preview only)")
+        viewer_in.append(st)
+        preview = [pdot, rmap, st]
+    viewer = s.node("Viewer", "Viewer1", viewer_in, x=0, y=y + 200, frame_range=f"{first}-{last}")
+    summary = "\n".join(f"{o.name}: {_text(o.prompt)}" for o in objects)
+    info = _text(f"CS Studio {task.lower()} {shot}".strip()) + "\n" + summary
+    info += "\n\nFix an element above its 'fix' Dot; disable its Merge to drop it."
+    info += f"\nWrite_cleanup renders every layer to {nks.nuke_path(write_to)}"
+    if notes:
+        info += "\n" + _text(notes)
+    s.sticky("CleanupInfo", info, x=col * (n + 1) + 120, y=0)
+    s.backdrop(f"{task} EXR: elements over the plate", src_nodes + [plate, *el_nodes], nks.TEAL)
+    s.backdrop("Fixed elements back into their layers", store_nodes, nks.PURPLE)
+    s.backdrop("Render", [out, wr, viewer], nks.RED)
+    s.backdrop("Lens preview", preview, nks.OLIVE)
+    return s.text(task)

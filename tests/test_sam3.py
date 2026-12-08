@@ -249,3 +249,12 @@ def test_smooth_removes_one_frame_flicker_but_keeps_fast_motion():
     kept, changed = sam3.smooth(fast, 1)
     assert np.array_equal(kept, fast) and changed == 0
     assert sam3.smooth(m, 0)[1] == 0
+
+
+def test_simpler_prompts_drop_describing_words_but_keep_position_and_parts():
+    assert sam3.simpler_prompts("dark red bloody handprint") == [
+        "red bloody handprint", "bloody handprint", "handprint",
+    ]  # fmt: skip
+    assert sam3.simpler_prompts("left orange buoy") == ["left buoy"]
+    assert sam3.simpler_prompts("brown leather boot + boot sole") == ["leather boot + boot sole", "boot + boot sole"]
+    assert sam3.simpler_prompts("buoy") == [] and sam3.simpler_prompts("left buoy") == []

@@ -50,10 +50,19 @@ class CompRegrain(_CleanupNode):
                 default_value="",
                 tooltip="Element EXRs to comp (Cleanup, Object Replacement outputs), separated by ';' or one per "
                 "line. The first goes under the others. Each frame's header names its plate, denoised plate "
-                "and Lens output, so nothing else is needed.",
+                "and Lens output, so nothing else is needed. Leave empty to regrain a finished comp instead.",
                 allowed_modes=_IN,
             )
         )
+        for pname, tip in (
+            ("plate", "Optional: the original plate (EXR #### pattern), where the grain comes from. Overrides "
+             "the one the element EXRs name. Needed with 'comp'."),
+            ("denoised", "Optional: the denoised plate (EXR #### pattern). Overrides the one the element EXRs "
+             "name. Plate minus denoised is the grain; without it no grain is put back."),
+            ("comp", "Optional: a finished comp (EXR #### pattern) to regrain as it is, instead of merging "
+             "elements, e.g. one from Nuke. Needs 'plate' and 'denoised'."),
+        ):  # fmt: skip
+            self.add_parameter(ParameterString(name=pname, default_value="", tooltip=tip, allowed_modes=_IN))
         self.add_parameter(
             ParameterString(
                 name="output_file",
@@ -68,7 +77,8 @@ class CompRegrain(_CleanupNode):
                 name="task_description",
                 default_value="",
                 tooltip="Optional. 'grain box: x y r t @ frame' (DasGrain's box knob, in Nuke's y-up pixels) "
-                "sets the grain sample box; otherwise it is picked automatically.",
+                "sets the grain sample box; otherwise it is picked automatically at run time (the flattest "
+                "area the comp doesn't touch, over 10 frames) and given in grain_box.",
                 allowed_modes=_IN,
             )
         )
@@ -129,6 +139,9 @@ class CompRegrain(_CleanupNode):
                 recomp.run,
                 elements,
                 out,
+                plate=coerce_path(self.get_parameter_value("plate")),
+                denoised=coerce_path(self.get_parameter_value("denoised")),
+                comp=coerce_path(self.get_parameter_value("comp")),
                 shot=self._str("shot"),
                 box_override=self._str("task_description"),
                 cell_size=int(self.get_parameter_value("cell_size") or rg.CELL_SIZE),

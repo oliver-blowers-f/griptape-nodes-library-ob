@@ -265,6 +265,13 @@ def test_compositing_gets_every_element_output_in_merge_order(
     assert job.row["upstream_outputs"] == f"{outs['cleanup']};{outs['replace']}"  # cleanup under, replacement on top
     assert job.row["plate_path"] == outs["cleanup"]
 
+    # the replacement never ran on this shot (still waiting): comp the cleanup alone and say so
+    sg.tasks[3].update(sg_status_list="wtg", sg_cs_output="")
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert job.row["upstream_outputs"] == outs["cleanup"] and "Object Replacement" in job.remarks
+    sg.tasks[3]["sg_status_list"] = "csr"  # running: not left out, the comp has to wait for it
+    assert not fb.build_plan(flow, config, flow.queued_tasks()).jobs
+
 
 def test_unknown_and_unbuilt_tasks(cfg: fb.FlowConfig, config: rb.Config, plate: str) -> None:
     flow = fb.Flow(FakeFlow([task(1, "Animation", 10, "SH010", plate), task(2, "Key", 10, "SH010", plate)]), cfg)
@@ -541,7 +548,8 @@ def test_task_without_nuke_script_gets_a_read_script(
     text = nk.read_text()
     assert f'file "{Path(frames).parent.as_posix()}/SH010_lens_distortion.%06d.exr"' in text
     assert "first 1001" in text and "last 1003" in text and 'colorspace "ACEScg"' in text
-    assert text.count("Read {") == 1
+    assert text.count("Read {") == 1 and text.count("Write {") == 1
+    assert f'file "{Path(frames).parent.parent.as_posix()}/v002/SH010_lens_distortion.%06d.exr"' in text
 
 
 def test_read_script_can_be_turned_off(

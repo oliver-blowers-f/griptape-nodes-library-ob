@@ -11,6 +11,7 @@ import OpenEXR
 import pytest
 
 from ob_tools.core import recomp
+from ob_tools.core.nukescript import wiring
 from tests.test_regrain import H, W, _scene
 
 PAD = 8  # overscan of the "undistorted" frames
@@ -73,6 +74,60 @@ def _shot(tmp: Path, *, lens: bool) -> tuple[str, dict[int, np.ndarray], dict[in
     return str(tmp / "cleanup" / "v001" / "sh_cleanup.####.exr"), plates, degrs
 
 
+DASGRAIN = """set cut_paste_input [stack 0]
+version 18.0 v1
+push $cut_paste_input
+Group {
+ name DasGrain
+ selected true
+ xpos 1
+ ypos 2304
+ addUserKnob {6 scatter l activate}
+ addUserKnob {15 box l "sample box"}
+ box {100 100 500 300}
+ addUserKnob {3 sample_frame l "sample frame"}
+ sample_frame 1
+ addUserKnob {7 cell_size l "cell size"}
+ cell_size 40
+}
+ Sampler {
+  inputs 0
+  lut {red {curve}
+    green {curve}
+    blue {curve}}
+  name Sampler1
+ }
+ ColorLookup {
+  lut {master {}
+    red {curve}
+    green {curve}
+    blue {curve}
+    alpha {}}
+  name ColorLookup1
+ }
+ ColorLookup {
+  lut {master {}
+    red {curve}
+    green {curve}
+    blue {curve}
+    alpha {}}
+  name ColorLookup2
+ }
+ Output {
+  name Output1
+ }
+end_group
+"""
+
+
+@pytest.fixture(autouse=True)
+def _dasgrain(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stand-in DasGrain ToolSet (just the knobs the script sets), never the one on this machine."""
+    f = tmp_path_factory.mktemp("toolsets") / "DasGrain.nk"
+    f.write_text(DASGRAIN)
+    monkeypatch.setenv("CSSTUDIO_DASGRAIN", str(f))
+
+
 def _read(path: str) -> dict[str, np.ndarray]:
     return recomp.read_exr(path)[1]
 
@@ -101,7 +156,17 @@ def test_comp_regrains_the_change_and_keeps_the_plate(tmp_path: Path, lens: bool
         assert np.allclose(recomp.rgb(ch, "box")[BOX], (0.8, 0.7, 0.6), atol=1e-4) and ch["box.A"][BOX].min() > 0.999
         assert np.array_equal(recomp.rgb(ch, "PLATE"), plates[n]) and ch["A"].min() == 1.0
     nk = Path(res.nuke_script).read_text()
-    assert "Element_box" in nk and "CompOverDegrained" in nk and ("Redistort" in nk) == lens
+    w = wiring(nk)
+    assert w["Shuffle_box"] == ["Dot_elements1"] and w["Premult_box"] == ["Shuffle_box"]
+    assert w["Elements_over_Denoised"] == ["Dot_denoised", "Dot_elements_out"]  # B = denoised, A = elements
+    assert w["Dot_elements_out"] == (["Redistort"] if lens else ["Dot_box"])
+    if lens:
+        assert w["Redistort"] == ["Dot_box", "RedistortSTMap"]  # src, stmap
+    assert w["Difference_mask"] == ["Dot_denoised_mask", "Elements_over_Denoised"]
+    assert w["DasGrain"] == ["Dot_comp_to_regrain", "Dot_plate", "Dot_denoised_mask", "Blur_mask"]
+    assert w["Write_comp"] == ["COMP_OUT"] and w["COMP_OUT"] == ["DasGrain"]
+    assert f'file "{(tmp_path / "comp" / "v002" / "sh_comp.####.exr").as_posix()}"' in nk
+    assert "red {curve x" in nk and "scatter true" in nk and f"sample_frame {res.sample_frame}" in nk
     assert json.loads((tmp_path / "comp" / "v001" / "comp.json").read_text())["sample_frame"] == res.sample_frame
 
 
@@ -124,3 +189,44 @@ def test_errors(tmp_path: Path):
     (tmp_path / "lens" / "sh_lens_redistort_stmap.exr").unlink()
     with pytest.raises(recomp.CompError, match="STMap"):
         recomp.plan([pattern])
+
+
+def test_finished_comp_is_regrained_from_separate_plate_and_denoise(tmp_path: Path):
+    _, plates, degrs = _shot(tmp_path, lens=False)
+    for n in FRAMES:  # a comp made elsewhere (e.g. Nuke): the box painted over the denoised plate
+        comp = degrs[n].copy()
+        comp[BOX] = (0.8, 0.7, 0.6)
+        _write(tmp_path / "nuke" / f"sh_comp.{n}.exr", _rgb("", comp))
+    out = str(tmp_path / "regrain" / "sh_regrain.####.exr")
+    res = recomp.run(
+        [],
+        out,
+        plate=str(tmp_path / "plate" / "sh.####.exr"),
+        denoised=str(tmp_path / "denoise" / "sh_denoise.####.exr"),
+        comp=str(tmp_path / "nuke" / "sh_comp.####.exr"),
+        pixel_type="FLOAT",
+    )
+    assert res.frames == len(FRAMES) and res.grain_box
+    for n in FRAMES:
+        ch = _read(out.replace("####", str(n)))
+        img, mask = recomp.rgb(ch), ch["REGRAIN.mask"]
+        far = mask == 0
+        assert np.array_equal(img[far], plates[n][far])
+        patch = img[BOX] - np.array([0.8, 0.7, 0.6], np.float32)
+        assert np.abs(patch[10:-10, 10:-10]).mean() == pytest.approx(0.05 * np.sqrt(0.7), rel=0.2)
+    assert "Comp" in Path(res.nuke_script).read_text()
+    with pytest.raises(recomp.CompError, match="not both"):
+        recomp.plan(["x.####.exr"], plate="p.####.exr", comp="c.####.exr")
+    with pytest.raises(recomp.CompError, match="needs the original plate"):
+        recomp.plan([], comp=str(tmp_path / "nuke" / "sh_comp.####.exr"))
+
+
+def test_plate_and_denoise_inputs_override_the_headers(tmp_path: Path):
+    pattern, _, _ = _shot(tmp_path, lens=False)
+    other = tmp_path / "denoise_v2"
+    other.mkdir()
+    for f in (tmp_path / "denoise").glob("*.exr"):
+        (other / f.name).write_bytes(f.read_bytes())
+    p = recomp.plan([pattern], denoised=str(other / "sh_denoise.####.exr"))
+    assert all(Path(f.degrained).parent == other for f in p.frames)
+    assert all(Path(f.plate).parent.name == "plate" for f in p.frames)  # still from the header

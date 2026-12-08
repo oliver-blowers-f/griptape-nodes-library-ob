@@ -150,12 +150,12 @@ def test_nuke_script_has_a_merge_per_object():
         shot="sh010",
         redistort_stmap="/shots/sh010/prep/lens/redistort.exr",
     )
-    assert script.count("Merge2 {") == 2 and script.count("Premult {") == 2
+    assert script.count("Merge2 {") == 2 and script.count("Premult {") == 2 and script.count("Copy {") == 2
     assert "in1 boom_mic" in script and "name Over_markers" in script
     assert "Shuffle {" not in script and script.count("Shuffle2 {") == 3
     assert "add_layer {boom_mic boom_mic.red boom_mic.green boom_mic.blue boom_mic.alpha}" in script
     assert "white -1 -1 rgba.alpha 0 3" in script
-    assert "STMap {" in script and "[x]" not in script
+    assert "STMap {" in script and "Write {" in script and "[x]" not in script
     assert script.count("{") == script.count("}")
 
 

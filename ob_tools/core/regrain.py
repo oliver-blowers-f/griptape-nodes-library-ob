@@ -255,3 +255,61 @@ def sample_frames(count: int, n: int = 10) -> list[int]:
         return list(range(count))
     step = count / n
     return sorted({int(step / 2 + k * step) for k in range(n)})
+
+
+# --- DasGrain's analysis, for the Nuke script ----------------------------------------------------
+
+# ACES2065-1 (AP0) -> ACEScg (AP1): what a Read set to ACES2065-1 does in an ACEScg working space.
+AP0_TO_AP1 = np.array(
+    [
+        [1.4514393161, -0.2365107469, -0.2149285693],
+        [-0.0765537734, 1.1762296998, -0.0996759264],
+        [0.0083161484, -0.0060324498, 0.9977163014],
+    ],
+    np.float32,
+)
+
+
+def logc3(x: np.ndarray) -> np.ndarray:
+    """ARRI LogC (v3, EI 800): Nuke's Colorspace node 'AlexaV3LogC', which DasGrain bins in."""
+    cut, a, b, c, d, e, f = 0.010591, 5.555556, 0.052272, 0.247190, 0.385537, 5.367655, 0.092809
+    return np.where(x > cut, c * np.log10(np.maximum(a * x + b, 1e-10)) + d, e * x + f)
+
+
+def dasgrain_curves(
+    plates: list[np.ndarray], degrained: list[np.ndarray], to_working: np.ndarray | None = None, samples: int = 20
+) -> list[list[tuple[float, float]]]:
+    """What DasGrain's Analyze button puts in its response curves, from the same frames: per channel,
+    the degrained range (in LogC) is cut into `samples` equal bins and each bin with at least 10
+    pixels a frame gives a point (mean degrained value, mean |plate - degrained|). `to_working` is the
+    3x3 matrix from the files' colourspace to Nuke's working space (None: the same).
+    Matches a real Analyze on sh_0020 to within about 1%."""
+    if not plates or len(plates) != len(degrained):
+        raise RegrainError("dasgrain_curves needs matching lists of plate and degrained frames.")
+    curves = []
+    for c in range(3):
+        xs, gs, ls = [], [], []
+        for p, d in zip(plates, degrained, strict=True):
+            if to_working is not None:
+                p = p @ to_working.T  # noqa: PLW2901
+                d = d @ to_working.T  # noqa: PLW2901
+            dc, g = d[..., c].ravel(), np.abs(p[..., c] - d[..., c]).ravel()
+            keep = np.isfinite(dc) & np.isfinite(g) & (g != 0)
+            xs.append(dc[keep])
+            gs.append(g[keep])
+            ls.append(np.maximum(logc3(dc[keep]), 0.0))
+        x, g, lc = np.concatenate(xs), np.concatenate(gs), np.concatenate(ls)
+        if not lc.size:
+            curves.append([])
+            continue
+        lo, hi = float(lc.min()), float(lc.max())
+        r = (hi - lo) / samples / 2
+        pts = []
+        for k in range(samples):
+            s = k / samples * (hi - lo) + lo + r
+            m = (lc >= s - r) & (lc <= s + r)
+            if m.sum() / len(plates) >= 10:  # noqa: PLR2004
+                pts.append((float(x[m].mean()), float(g[m].mean())))
+        pts.sort()
+        curves.append([pt for k, pt in enumerate(pts) if k == 0 or pt[0] > pts[k - 1][0]])
+    return curves

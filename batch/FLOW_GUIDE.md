@@ -153,6 +153,27 @@ agent writes these itself when it sees attached parts.
 | Video Mask (SAM 3) | `smooth_frames` (0-3) | Each pixel takes the majority over that many frames either side: one-frame holes and extra bits go. Frames where the object moves fast keep their own mask. | free |
 | Cleanup Crop | `max_tiles` (1-4) | A crop the edit model would shrink (e.g. the PINE_0040 track, 1920x768 sent at 1408x544) is cut into overlapping tiles sent at full resolution, edited one by one, and joined in Cleanup Element. Tiles with no mask aren't sent. | one paid edit per tile |
 
+**Scene-locked matte (on by default, cleanup and object replacement):** a matte made from each frame's mask has
+edges that wander, and the patch edge crawls with them: SAM 3's mask and the "what the edit also
+changed" extension come out a little different every frame, a moving camera changes the view of the
+ground (PINE_0040), and a moving object drags the edge across a still surface (the beetle on
+PINE_0030). Cleanup Element now tracks the surface the object sits on through the crop clip (a
+flat-surface track fitted to the background level with the object's lower half and below it, within
+12% of the crop's diagonal, so a distant background moving differently doesn't pull it; no extra cost
+or model), carries
+every frame's matte into one reference frame, combines them into the object's whole footprint on
+the scene, and carries that back to every frame. On a locked-off shot that is the union of the
+mattes (the beetle's whole path); with a moving camera the footprint rides with the ground. The
+object's own mask is always kept; extension bits are kept where they hold for 5% of the frames (and
+3 at least), so one-off blobs go. The edit video is still the patch (FLUX / LTX), only its matte
+changes. The task note says how far the edge moved against the background before (px/frame) and
+how much bigger the footprint is. It falls back to the per-frame matte when the background can't be
+tracked on more than 10% of the frames (too little texture, too much of the crop covered, a cut, or
+an object so close to the camera that the ground under it isn't flat enough, as on PINE_0050) or when the path would be more
+than 8x the object's size. Off: `scene_locked_matte` on Cleanup Element. Object Replacement uses it
+too (its video pass ends in the same Cleanup Element). Strong parallax (objects at very different depths across the crop) needs the depth
+version (phase 2).
+
 SAM 3 weights (`facebook/sam3`, gated on Hugging Face, ~3.4 GB) are cached in
 `~/.cache/huggingface`; the node only asks for Griptape's `HF_TOKEN` if they're missing. To go
 back, point `cleanup` in `tasks.json` at `cleanup-workflow-v002.py`.
@@ -201,10 +222,46 @@ To set the box by hand, put DasGrain's box knob values in the task's Description
 `grain box: 86 918 526 1304 @ 1037` (x y r t in Nuke's y-up pixels, then the frame). The box used is
 in the task's note and the EXR header.
 
+In a graph of your own, **Comp Regrain** also takes `plate` and `denoised` (EXR #### patterns) to
+use instead of the ones the element EXRs name, and `comp`: a finished comp (e.g. from Nuke) to
+regrain as it is, with no elements (it then needs `plate` and `denoised`). The grain box is still
+picked automatically at run time unless `task_description` sets it; the box used comes out of the
+node's `grain_box` output.
+
 The output EXR: RGB = the final comp, `PLATE`, `GRAIN` (the grain added), `REGRAIN.mask`, and each
 element redistorted (unpremultiplied, as in the prep EXRs). The Nuke script rebuilds the comp from
-the prep EXRs (Shuffle → Premult → Merge → STMap → over the denoised plate) next to a Read of the
-result, for checking or for taking over with DasGrain.
+the prep EXRs (see **Nuke scripts** below) and renders it as it is, DasGrain included.
+
+### Nuke scripts
+
+Every task's Nuke script opens ready to work in: nothing to set up, only comp work, then render.
+
+- **Merges are A over B**: the element is A, what it goes onto (the plate, the elements below, the
+  denoised plate) is B. Scripts are written from a node graph wired by name, so A/B can't swap.
+- **Labelled backdrops**, one per stage, a sticky note with what the script is and where it
+  renders, and Dots so lines run straight.
+- **Reads in the right colourspace**: the one the EXR header names (CS Studio EXRs are tagged
+  ACEScg), in Nuke 18's ACES 2.0 CG config (working space ACEScg). Writes use the same colourspace.
+- **A Write that already points at the next version folder** of the task's output, same file name
+  (e.g. cleanup `v009` → `v010`), with its frame range and folders made on render.
+
+Per task:
+
+- **Cleanup / Object Replacement**: the EXR → `PLATE` → each element Shuffled out, a "fix here"
+  Dot (paint or roto above it), Premult, merged over the plate. Each fixed element is copied back
+  into its layer, so the Write (all layers, metadata kept) gives the multilayer EXR Compositing
+  reads. Disable an element's Merge to drop it. A Lens preview branch shows the comp in the
+  plate's lens (not rendered).
+- **Compositing**: as the recomp template: elements Shuffled, Premulted and merged, back through
+  the Lens STMap, over the denoised plate; Difference → Grade ×100 → Blur 5 as the regrain mask;
+  **DasGrain already set up**: the sample box and frame Griptape picked, scatter on, and its grain
+  analysis filled in (computed the way its Analyze button does it, within about 1%), so there is
+  no Analyze step. Then COMP OUT → Write. A Read of Griptape's render sits beside it to compare.
+  DasGrain is taken from your ToolSet (`~/.nuke/ToolSets/DasGrain.nk`, or `$CSSTUDIO_DASGRAIN`);
+  without it the script says so and the Write renders the comp without grain.
+- **Lens**: STMap undistort/redistort beside the fitted LensDistortion (with a difference check),
+  the Griptape undistort to compare, and a Write of the STMap undistort.
+- **Denoise** (and any task that writes no script): a Read and a Write to the next version.
 
 Compositing waits until **all** its upstream tasks are approved. On a shot that only needs
 Cleanup, set its Object Replacement task (and Replacement Look) to **Omitted** and Compositing
