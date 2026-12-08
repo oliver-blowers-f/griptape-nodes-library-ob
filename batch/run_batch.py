@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -111,6 +111,7 @@ class Task:
     timeout: float | None = None
     check_new_files: bool = True
     output: str | None = None  # output path template; None = Config.default_output
+    chain: dict[str, Any] | None = None  # {"look_task": id}: overlapping objects are edited in stages (see run_chained)
 
 
 @dataclass
@@ -159,6 +160,7 @@ def load_config(path: Path) -> Config:
             timeout=spec.get("timeout"),
             check_new_files=bool(spec.get("check_new_files", True)),
             output=spec.get("output") or None,
+            chain=spec.get("chain") or None,
         )
     if not tasks:
         raise BatchError(f"{path} defines no tasks")
@@ -612,6 +614,117 @@ def run_task(
     )
 
 
+# --------------------------------------------------------------------------- chained edits
+
+LIBRARY_ROOT = HERE.parent
+
+
+def library_python() -> str:
+    """Python with the library's own packages (numpy, OpenEXR): $PREPBUDDY_PYTHON or the repo's .venv."""
+    cand = os.environ.get("PREPBUDDY_PYTHON") or str(LIBRARY_ROOT / ".venv" / "bin" / "python")
+    return cand if os.path.isfile(cand) else ""
+
+
+def chain_tool(lib_python: str, *args: str, log: Path) -> dict[str, Any]:
+    """Run ob_tools.core.cleanup.chain; its result (the CHAIN_RESULT line). Output goes to `log`."""
+    proc = subprocess.run(
+        [lib_python, "-m", "ob_tools.core.cleanup.chain", *args],
+        capture_output=True, text=True, cwd=str(LIBRARY_ROOT), env=engine_env(), timeout=3600,
+    )  # fmt: skip
+    with log.open("a") as f:
+        f.write(f"$ chain {' '.join(args)}\n{proc.stdout}{proc.stderr}\n")
+    for line in proc.stdout.splitlines():
+        if line.startswith("CHAIN_RESULT "):
+            return json.loads(line[len("CHAIN_RESULT ") :])
+    raise BatchError(f"chain {args[0]} failed: {(proc.stderr or proc.stdout).strip().splitlines()[-1:]}")
+
+
+def _append_log(log: Path, stage_log: str) -> None:
+    """Copy a stage's log into the chain log, so the task's one log (cost reporting reads it) has them all."""
+    if stage_log and os.path.isfile(stage_log):
+        with log.open("a") as f:
+            f.write(f"\n# ---- {os.path.basename(stage_log)}\n{Path(stage_log).read_text(errors='replace')}\n")
+
+
+def run_chained(  # noqa: PLR0913
+    task: Task, ctx: dict[str, Any], config: Config, python: str, run_dir: Path, project: str | None,
+    timeout: float | None,
+) -> Result:  # fmt: skip
+    """Object Replacement with overlapping objects edited in stages (ob_tools.core.cleanup.chain).
+
+    Stage 1 edits the objects that overlap nothing before them, on the approved look. Each later
+    stage's objects get a new look made on the previous stage's result (the look task, with their
+    exact 'name: prompt | change' lines) and are edited on it, so where they overlap an earlier
+    object they already show it fixed. The stages are then combined into the task's output (PLATE =
+    the original plate, one layer per object, later stages on top). Nothing overlaps: one normal run.
+    """
+    shot, look = ctx["shot"], str(ctx.get("plate") or "")
+    lib = library_python()
+    log = run_dir / "logs" / f"{shot}__{task.id}__chain.log"
+    try:
+        planned = chain_tool(lib, "plan", look, log=log) if lib else {"stages": []}
+    except (BatchError, subprocess.TimeoutExpired) as e:
+        planned = {"stages": [], "error": str(e)}
+    stages = planned.get("stages") or []
+    if len(stages) < 2:
+        return run_task(task, ctx, python, run_dir, project, timeout)
+
+    started = time.time()
+    out = str(ctx["output"])
+    name = os.path.basename(out)
+    chain_dir = Path(out).parent / "_chain"
+    look_task = config.tasks[task.chain.get("look_task", "replace_look")]
+    lines = planned.get("lines") or {}
+    print(f"[{shot}] {task.label}: overlapping objects, chained: {' > '.join(','.join(s) for s in stages)}", flush=True)
+
+    def fail(message: str, res: Result | None = None) -> Result:
+        return Result(
+            shot, task.id, "failed", round(time.time() - started, 1), "", message,
+            (res.log if res else str(log)), out,
+        )  # fmt: skip
+
+    stage_outs, missing, current_look, previous = [], [], look, ""
+    for k, names in enumerate(stages, 1):
+        folder = chain_dir / f"stage{k}"
+        if k == 1:
+            current_look = chain_tool(lib, "stage-look", look, ",".join(names), str(folder / "look"), log=log)["look"]
+        else:
+            lctx = dict(ctx)
+            lctx.update(
+                plate=previous, task_description="\n".join(lines[n] for n in names),
+                output=str(folder / "look" / f"{shot}_look.####.exr"),
+            )  # fmt: skip
+            lctx["output_dir"] = os.path.dirname(lctx["output"])
+            res = run_task(replace(look_task, id=f"{task.id}_stage{k}_look"), lctx, python, run_dir, project, timeout)
+            _append_log(log, res.log)
+            if res.status != "ok":
+                return fail(f"stage {k} look ({', '.join(names)}): {res.message}", res)
+            current_look = res.output
+        sctx = dict(ctx)
+        sctx.update(plate=current_look, output=str(folder / name))
+        sctx["output_dir"] = os.path.dirname(sctx["output"])
+        print(f"[{shot}] {task.label}: stage {k}/{len(stages)} ({', '.join(names)}) ...", flush=True)
+        res = run_task(replace(task, id=f"{task.id}_stage{k}"), sctx, python, run_dir, project, timeout)
+        _append_log(log, res.log)
+        if res.status != "ok":
+            return fail(f"stage {k} ({', '.join(names)}): {res.message}", res)
+        missing += [m for m in str(sctx.get("replace_missing") or "").split(",") if m]
+        stage_outs.append(res.output)
+        previous = res.output
+    try:
+        published = chain_tool(lib, "combine", out, shot, *stage_outs, log=log)
+    except (BatchError, subprocess.TimeoutExpired) as e:
+        return fail(f"combining the stages: {e}")
+    keys = list(task.publish)
+    if len(keys) > 3:
+        published[keys[3]] = ",".join(missing)
+    published = {k: v for k, v in published.items() if v}
+    ctx.update(published)
+    first = next(iter(published.values()), "")
+    files = "; ".join(f"{k}={v}" for k, v in published.items() if v != first)
+    return Result(shot, task.id, "ok", round(time.time() - started, 1), first, "", str(log), out, files)
+
+
 def write_results(run_dir: Path, results: list[Result]) -> None:
     rows = [r.__dict__ for r in results]
     (run_dir / "results.json").write_text(json.dumps(rows, indent=2))
@@ -734,7 +847,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 print(f"[{s.shot}] {task.label} ...", flush=True)
-                res = run_task(task, ctx, python, run_dir, project, task.timeout or args.timeout)
+                if task.chain:
+                    res = run_chained(task, ctx, config, python, run_dir, project, task.timeout or args.timeout)
+                else:
+                    res = run_task(task, ctx, python, run_dir, project, task.timeout or args.timeout)
             done[tid] = res.status
             results.append(res)
             write_results(run_dir, results)

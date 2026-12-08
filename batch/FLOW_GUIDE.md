@@ -197,6 +197,18 @@ black leather instead of brown`.
    20-30 fps) with the approved still as its one keyframe, at that frame's time, and carries the
    change through the shot. Elements, the layered EXR and the Nuke script are made as for cleanup.
 
+**Overlapping objects are chained.** When two objects' masks touch at some point in the shot (a
+beetle crawling over a handprint), editing both on the original plate gives patches that each
+still hold the other object. So the batch edits in stages, as a paint artist would: removals
+first, then each object that overlaps an earlier one is edited on the earlier result. A later
+stage gets a fresh look still made on that result (same `name: prompt | change` line, one more
+Nano Banana call) and its own LTX run. The task's EXR is then combined as usual: `PLATE` is the
+original plate, one layer per object, later stages on top. The header's `prepbuddy/chain` says
+the order (e.g. `bloody_handprint > bug`). A later element was made over the earlier ones, so
+inside the overlap it already shows them fixed. The stage outputs stay in `_chain/` beside the
+output. Objects that don't overlap still run together in one stage. To turn chaining off, remove
+`chain` from the `replace` task in `tasks.json`.
+
 Limits: shots longer than **241 frames** are refused (LTX's limit; set a shorter Head In / Tail
 Out). One keyframe per object. Only the object, and what changes right next to it, replaces the
 plate; the rest stays the original. Compositing goes after Object Replacement.

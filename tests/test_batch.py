@@ -310,3 +310,54 @@ def test_failure_without_details_reports_the_node_error() -> None:
     )
     assert harness._details("[FAILED]\nMerge failed: disk full", errors) == "[FAILED]\nMerge failed: disk full"
     assert harness._details("", harness._ErrorLog()) == "failed"
+
+
+def _fake_runs(monkeypatch, tmp_path, stages):
+    calls: list[tuple[str, dict]] = []
+
+    def tool(_lib, cmd, *args, log):
+        calls.append((cmd, {"args": args}))
+        if cmd == "plan":
+            return {"stages": stages, "lines": {n: f"{n}: x | remove it" for s in stages for n in s}}
+        if cmd == "stage-look":
+            return {"look": str(tmp_path / "s1look.####.exr")}
+        return {"replace_exr": args[0], "replace_nuke_script": "/x.nk", "replace_elements": "a,b"}
+
+    def task_run(task, ctx, *_a):
+        calls.append((task.id, {"plate": ctx["plate"], "output": ctx["output"], "notes": ctx.get("task_description")}))
+        out = ctx["output"]
+        if task.id.endswith("_look"):
+            return rb.Result(ctx["shot"], task.id, "ok", output=out)
+        ctx["replace_missing"] = "c" if task.id.endswith("stage2") else ""
+        return rb.Result(ctx["shot"], task.id, "ok", output=out)
+
+    monkeypatch.setattr(rb, "library_python", lambda: "/lib/python")
+    monkeypatch.setattr(rb, "chain_tool", tool)
+    monkeypatch.setattr(rb, "run_task", task_run)
+    return calls
+
+
+def test_chained_replace_runs_stages_then_combines(config, monkeypatch, tmp_path):
+    calls = _fake_runs(monkeypatch, tmp_path, [["a"], ["b"]])
+    out = str(tmp_path / "replace" / "v005" / "sh_replace.####.exr")
+    ctx = {"shot": "sh", "plate": "/look/v007/look.####.exr", "output": out, "task_description": "notes"}
+    (tmp_path / "logs").mkdir()
+    res = rb.run_chained(config.tasks["replace"], ctx, config, "py", tmp_path, None, None)
+    assert res.status == "ok"
+    assert res.output == out
+    steps = [c[0] for c in calls]
+    assert steps == ["plan", "stage-look", "replace_stage1", "replace_stage2_look", "replace_stage2", "combine"]
+    look2 = calls[3][1]
+    assert look2["plate"].endswith("_chain/stage1/sh_replace.####.exr")  # made on stage 1's result
+    assert look2["notes"] == "b: x | remove it"
+    assert calls[4][1]["plate"] == look2["output"]
+    assert ctx["replace_missing"] == "c"
+    assert calls[5][1]["args"][2:] == (calls[2][1]["output"], calls[4][1]["output"])
+
+
+def test_replace_without_overlap_runs_once(config, monkeypatch, tmp_path):
+    calls = _fake_runs(monkeypatch, tmp_path, [["a", "b"]])
+    ctx = {"shot": "sh", "plate": "/look.####.exr", "output": str(tmp_path / "o.####.exr")}
+    (tmp_path / "logs").mkdir()
+    rb.run_chained(config.tasks["replace"], ctx, config, "py", tmp_path, None, None)
+    assert [c[0] for c in calls] == ["plan", "replace"]

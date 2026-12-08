@@ -166,6 +166,10 @@
         "replace_look"
       ],
       "workflow": "../workflows/replace-workflow-v001.py",
+      "chain": {
+        "look_task": "replace_look",
+        "_help": "Objects whose areas overlap are edited in stages: later ones get a new look made on the earlier result (one more Nano Banana still per later stage) and are edited on it, then everything is combined into one EXR. Remove this to edit every object on the original plate."
+      },
       "_help": "Object replacement, step 2. Its input must be an approved Replacement Look output (look.json sits beside it); the Flow task must depend on the Replacement Look task. LTX Shot Edit carries each object's look still through its crop clip; elements, layered EXR and Nuke script as for cleanup.",
       "inputs": {
         "Start Flow": {
