@@ -109,3 +109,24 @@ def detector_prompt(prompt: str) -> str:
     """Grounding DINO style text query: lower case, ending in '.' (DINO finds far less without it)."""
     text = " ".join(str(prompt or "").split()).lower().rstrip(" .")
     return f"{text}." if text else ""
+
+
+# Words the cloud image/video models' moderation flags as graphic violence, even for a prop or a
+# stain ("reduce the blood on the handprint" was refused). The models only need what it looks like.
+_FLAGGED = [
+    (r"\bblood[- ]?stain(ed|s)?\b", lambda m: "red stain" + ("ed" if m[1] == "ed" else "s" if m[1] else "")),
+    (r"\bblood(y|ied)\b", "red-stained"),
+    (r"\bblood\b", "red stain"),
+    (r"\bbleeding\b", "red-stained"),
+    (r"\bgor(e|y)\b", "red mess"),
+    (r"\bwound(s|ed)?\b", lambda m: "mark" + ("s" if m[1] == "s" else "ed" if m[1] else "")),
+    (r"\bcorpses?\b", "figure"),
+]
+
+
+def model_safe(text: str) -> str:
+    """`text` with words that cloud moderation flags as graphic violence replaced by what they look
+    like ('blood' -> 'red stain'), for prompts sent to the image and video models."""
+    for pattern, repl in _FLAGGED:
+        text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
+    return text

@@ -86,6 +86,7 @@ class FlowConfig:
     proxy_fps: float = 24.0
     proxy_python: str = ""  # Python with numpy/OpenEXR/PyOpenColorIO/Pillow; blank = the repo's .venv
     version_department: str = "CS Studio"  # Version.sg_department on bridge Versions (kept out of plate lookups)
+    check_masks: bool = True  # note each masked task's mask coverage; flag a big drop against the approved run
     report_cost: bool = True  # price the job's Griptape Cloud generations: note line, Task field, ledger
     cost_field: str = "sg_cs_cost"  # Task field (Float or Currency) for the job's cloud cost in USD
     cost_usd_per_credit: float = 0.01  # provider credits -> USD (Black Forest Labs: 1 credit = $0.01)
@@ -209,6 +210,8 @@ class Flow:
     def tasks_with_status(self, status: str) -> list[dict[str, Any]]:
         fields = ["content", "step.Step.code", "entity", "entity.Shot.code", "project", "sg_status_list",
                   "upstream_tasks", "downstream_tasks"]
+        if self.has("Task", self.cfg.output_field):
+            fields.append(self.cfg.output_field)
         if self.has("Task", self.cfg.task_description_field):
             fields.append(self.cfg.task_description_field)
         elif self.cfg.task_description_field:
@@ -325,6 +328,26 @@ def proxy_python(cfg: FlowConfig) -> str:
     if not os.path.isfile(cand):
         raise BridgeError(f"no Python for proxy movies at {cand} (set proxy_python in flow_config.json)")
     return cand
+
+
+def mask_coverage(cfg: FlowConfig, command: str, output: str) -> dict[str, Any]:
+    """Run ob_tools.core.cleanup.coverage (record or approve) for a task's output, with the library's
+    Python. Returns its result ({} when the check is off or fails: it only warns)."""
+    if not cfg.check_masks or not output:
+        return {}
+    try:
+        proc = subprocess.run(
+            [proxy_python(cfg), "-m", "ob_tools.core.cleanup.coverage", command, output],
+            capture_output=True, text=True, timeout=600, cwd=str(HERE.parent),
+        )
+    except (BridgeError, OSError, subprocess.TimeoutExpired) as e:
+        print(f"warning: mask coverage check skipped: {e}", file=sys.stderr)
+        return {}
+    line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("COVERAGE_RESULT ")), "")
+    if not line:
+        print(f"warning: mask coverage check failed: {proc.stderr.strip()[-300:]}", file=sys.stderr)
+        return {}
+    return json.loads(line[len("COVERAGE_RESULT "):])
 
 
 def make_proxy_movie(cfg: FlowConfig, frames: str, colourspace: str = "") -> str:
@@ -659,6 +682,11 @@ def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
     if not flow.dry_run:
         seen_path.parent.mkdir(parents=True, exist_ok=True)
         seen_path.write_text(json.dumps(sorted(t["id"] for t in approved)))
+    if not flow.dry_run:  # an approved run's masks become the coverage baseline for later runs
+        for t in fresh:
+            out = local_path(t.get(cfg.output_field))
+            if out:
+                mask_coverage(cfg, "approve", out)
     down_ids = sorted({d["id"] for t in fresh for d in (t.get("downstream_tasks") or [])})
     down = flow.get_tasks(down_ids)
     ready: list[int] = []
@@ -780,6 +808,10 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
             flow.warn(f"Task field '{cfg.cost_field}' doesn't exist; the cloud cost is only in the note and ledger")
     if r and r["status"] == "ok":
         out = r.get("output") or r.get("output_file", "")
+        if not flow.dry_run:
+            masks = mask_coverage(cfg, "record", out).get("summary")
+            if masks:
+                body += f"\n{masks}"
         fields = dict(cost_extra)
         if flow.has("Task", cfg.output_field):
             fields[cfg.output_field] = out

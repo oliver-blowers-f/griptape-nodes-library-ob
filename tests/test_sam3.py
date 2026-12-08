@@ -208,6 +208,21 @@ def test_segment_parts_adds_only_attached_parts(monkeypatch: pytest.MonkeyPatch)
     assert sam3.prompt_parts(" metal track +  wooden block. + ") == ["metal track", "wooden block"]
 
 
+def test_segment_parts_keeps_a_part_named_by_position_away_from_the_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    frames = np.zeros((2, 4, 8, 3), np.uint8)
+    left = np.zeros((4, 8), bool)
+    left[:, 1] = True
+    right = np.zeros((4, 8), bool)
+    right[:, 6] = True  # the other rail: not touching the left one
+    proc = _PerPromptProc({"rail": [[(1, 0.9, left), (2, 0.9, right)]] * 2})
+    monkeypatch.setattr(sam3, "load", lambda *a, **k: (_FakeModel(2), proc, "cpu"))
+
+    seg = sam3.segment_parts(frames, "rail left + rail right", near=1)
+    assert seg.masks[:, :, 1].all() and seg.masks[:, :, 6].all()
+    assert "'rail right': added on 2/2 frames" in seg.summary()
+    assert "left out" not in seg.summary()
+
+
 def test_refine_box_pads_and_skips_big_objects():
     m = np.zeros((3, 100, 200), bool)
     m[:, 40:50, 90:110] = True

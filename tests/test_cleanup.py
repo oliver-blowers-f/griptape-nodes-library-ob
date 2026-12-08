@@ -322,3 +322,14 @@ def test_spoken_prompt_joins_sam_parts():
 
     assert cj.spoken_prompt("metal camera dolly track + wooden block") == "metal camera dolly track and wooden block"
     assert cj.spoken_prompt("left orange buoy") == "left orange buoy"
+
+
+def test_model_safe_rewrites_words_moderation_flags():
+    from ob_tools.core.cleanup.objects import model_safe
+
+    text = "reduce the blood on the bloody handprint so only the fingers remain marked with blood"
+    assert model_safe(text) == (
+        "reduce the red stain on the red-stained handprint so only the fingers remain marked with red stain"
+    )
+    assert model_safe("remove the Bloodstains and the wound") == "remove the red stains and the mark"
+    assert model_safe("change the boot to black leather") == "change the boot to black leather"

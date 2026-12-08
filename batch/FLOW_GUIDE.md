@@ -178,6 +178,18 @@ SAM 3 weights (`facebook/sam3`, gated on Hugging Face, ~3.4 GB) are cached in
 `~/.cache/huggingface`; the node only asks for Griptape's `HF_TOKEN` if they're missing. To go
 back, point `cleanup` in `tasks.json` at `cleanup-workflow-v002.py`.
 
+### Mask coverage check
+
+Every Cleanup, Replacement Look and Object Replacement note has a line like `Mask coverage: 3.9% of
+the frame (track 3.9%); v003: 3.9%`: how much of the frame each object's mask covers, and the
+run it is compared with. That is the last run of the same task on the shot whose Flow task was
+approved; before any approval, the earlier run whose masks covered the most. When the masks, or an
+object of the same name, cover less than 60% of that run's, the note says **CHECK THE MASKS** and
+names both prompts. This usually means the brief's wording lost part of the object (PINE_0040:
+"railway track + steel rail" covered 3.9%, "steel rail + wooden sleeper" 1.4% and missed the
+sleepers). Pin a line that worked by writing it exactly in the Description. The history is
+`coverage.json` beside the version folders; `check_masks: false` in `flow_config.json` turns it off.
+
 ## Object replacement (two tasks: approve the look, then the shot)
 
 For a change to an object rather than a removal: a colour, a material, a logo, a prop swapped.

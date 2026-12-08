@@ -30,7 +30,7 @@ from ob_tools.core import denoise_job as djob
 from ob_tools.core.cleanup import combine, masks, media, stabilise
 from ob_tools.core.cleanup import nuke as nk
 from ob_tools.core.cleanup import replace as rp
-from ob_tools.core.cleanup.objects import CleanupObject, parse_objects
+from ob_tools.core.cleanup.objects import CleanupObject, model_safe, parse_objects
 from ob_tools.core.paths import frame_path
 from ob_tools.core.reference import _rational
 
@@ -118,7 +118,8 @@ class Job:
     def prompt_for(self, obj: dict | CleanupObject) -> str:
         """The edit model's instruction for an object: the job's edit prompt, filled in."""
         o = obj if isinstance(obj, dict) else asdict(obj)
-        return self.edit_prompt.format(prompt=spoken_prompt(o["prompt"]), name=o["name"], change=o.get("change") or "")
+        filled = self.edit_prompt.format(prompt=spoken_prompt(o["prompt"]), name=o["name"], change=o.get("change") or "")
+        return model_safe(filled)
 
     def save(self) -> Path:
         path = Path(self.job_path)

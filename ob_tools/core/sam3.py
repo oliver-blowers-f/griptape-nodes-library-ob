@@ -380,7 +380,8 @@ def attached(main: np.ndarray, part: np.ndarray, near: int) -> tuple[np.ndarray,
 def segment_parts(frames: np.ndarray, prompt: str, *, near: int = 12, **kwargs: object) -> Segmentation:
     """segment_video for a prompt that may list parts ('main + part + part'). With one prompt this
     is exactly segment_video. Each part is segmented on its own and only its blobs touching the main
-    prompt's mask (within `near` px) are added to it. An object whose main prompt finds nothing has
+    prompt's mask (within `near` px) are added to it, unless the part names a position ('steel rail
+    right'): then it is one picked instance of the structure and is added wherever it is. An object whose main prompt finds nothing has
     no mask, whatever its parts find."""
     parts = prompt_parts(prompt)
     if len(parts) <= 1:
@@ -396,7 +397,10 @@ def segment_parts(frames: np.ndarray, prompt: str, *, near: int = 12, **kwargs: 
         if not seg.object_ids:
             notes.append(f"'{part}': found nothing")
             continue
-        kept, dropped = attached(main.masks, seg.masks, near)
+        if position_word(part):  # a named instance ('steel rail right'): kept wherever it is, since
+            kept, dropped = seg.masks.astype(bool), 0  # the position already picked it (PINE_0040's rails)
+        else:
+            kept, dropped = attached(main.masks, seg.masks, near)
         on = int(kept.reshape(len(kept), -1).any(axis=1).sum())
         text = f"'{part}': added on {on}/{len(kept)} frames"
         if dropped:

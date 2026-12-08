@@ -66,7 +66,11 @@ class ReplaceLook(_CleanupNode):
                 raise cj.CleanupError("No object. Connect Cleanup Edit Item's item_out to 'item'.")
             edited = await to_thread(_local_file, self.get_parameter_value("edited_image"), ".png")
             if not edited:
-                raise cj.CleanupError(f"No edited still for '{name}'. Connect the image model's image.")
+                raise cj.CleanupError(
+                    f"No edited still for '{name}': the image model gave none. It may have refused the change "
+                    "(its error is in the log just above, e.g. content moderation); otherwise connect the image "
+                    "model's image here."
+                )
             path, note = await to_thread(lk.save_look, job, name, edited)
         except (cj.CleanupError, lk.LookError, ValueError, OSError) as e:
             self._fail(str(e))

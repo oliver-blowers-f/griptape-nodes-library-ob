@@ -144,6 +144,19 @@ def proxies(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
 
 
 @pytest.fixture(autouse=True)
+def coverage(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """No mask measuring in unit tests: records (command, output) and answers like the library would."""
+    calls: list[tuple[str, str]] = []
+
+    def fake(cfg: fb.FlowConfig, command: str, output: str) -> dict[str, Any]:
+        calls.append((command, output))
+        return {"summary": "Mask coverage: 3.9% of the frame (track 3.9%)"} if command == "record" else {}
+
+    monkeypatch.setattr(fb, "mask_coverage", fake)
+    return calls
+
+
+@pytest.fixture(autouse=True)
 def cloud(monkeypatch: pytest.MonkeyPatch) -> dict[str, float | None]:
     """No Griptape Cloud in unit tests: generation id -> credits (None = the result has no cost)."""
     costs: dict[str, float | None] = {}
@@ -302,10 +315,14 @@ def test_csv_round_trips_through_batch_reader(
     assert rb.plan_tasks(shots[0], config, {"denoise"}) == ["denoise"]
 
 
-def test_approval_queues_next_task_once_all_upstream_approved(cfg: fb.FlowConfig, chain: list) -> None:
+def test_approval_queues_next_task_once_all_upstream_approved(
+    cfg: fb.FlowConfig, chain: list, coverage: list[tuple[str, str]]
+) -> None:
     chain[0]["sg_status_list"] = "apr"
+    chain[0]["sg_cs_output"] = "/o/dn.####.exr"
     sg = FakeFlow(chain)
     assert fb.queue_next(fb.Flow(sg, cfg)) == [2]
+    assert coverage == [("approve", "/o/dn.####.exr")]  # the approved run is the masks' new baseline
     assert sg.tasks[1]["sg_status_list"] == "csq" and sg.tasks[2]["sg_status_list"] == "wtg"
     assert fb.queue_next(fb.Flow(sg, cfg)) == []  # already queued: nothing new
     cfg.auto_queue_next = False
@@ -387,7 +404,7 @@ def _fake_batch(status: str, output: str = "/o/x.####.exr", files: str = ""):
 
 
 def test_success_goes_to_pending_review_with_output(
-    cfg: fb.FlowConfig, chain: list, monkeypatch: pytest.MonkeyPatch
+    cfg: fb.FlowConfig, chain: list, monkeypatch: pytest.MonkeyPatch, coverage: list[tuple[str, str]]
 ) -> None:
     chain[0]["sg_status_list"] = "csq"
     sg = FakeFlow(chain)
@@ -397,6 +414,8 @@ def test_success_goes_to_pending_review_with_output(
     assert [u["data"]["sg_status_list"] for u in sg.updates] == ["csr", "rev"]
     note = [d for e, d in sg.created if e == "Note"][0]
     assert "ready for review" in note["subject"] and note["tasks"] == [{"type": "Task", "id": 1}]
+    assert "Mask coverage: 3.9%" in note["content"]
+    assert coverage[0] == ("record", "/o/dn.####.exr")
     work = next(Path(cfg.work_dir).glob("2*/*__denoise__1"))
     assert fb.cmd_report(cfg, fb.Flow(sg, cfg), work) == 0  # re-sending is safe
 

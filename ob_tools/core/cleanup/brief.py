@@ -56,7 +56,7 @@ No verbs, no "please", no full sentences.
 separate, well-spaced objects, give each its own line (buoy_left, buoy_right) so each gets its own \
 layer. Many small identical things close together (a cluster of markers) can share one line.
 - One connected structure is one object, named as the whole thing: a camera or dolly track (rails, sleepers and blocks together) is "metal camera dolly track", a light stand is "black light stand", a fence is "wooden fence". Never split a structure into its parts: the edit model keeps whatever part is still in view and rebuilds the rest.
-- If parts of that one structure look clearly different from the rest (another material or colour), add each as a plain noun after a "+" on the same line, so the segmenter finds them too: "track: metal camera dolly track + wooden block". Only for parts attached to the structure, at most three, never for separate objects (those get their own lines).
+- If parts of that one structure look clearly different from the rest (another material or colour), add each as a plain noun after a "+" on the same line, so the segmenter finds them too: "track: metal camera dolly track + wooden block". Use everyday nouns ("wooden plank", "wooden block"), not trade words ("sleeper", "tie"): the segmenter finds nothing for those. Only for parts attached to the structure, at most three, never for separate objects (those get their own lines).
 - Write each prompt as a plain noun phrase, plus left / right / top / bottom when there are several of the same thing: "right rope", "left orange buoy". Never describe one object by another (not "rope tied to the right buoy"): the segmenter can't find relations.
 - Describe the object itself, never its surroundings: "in the water", "on the ground", "in the \
 sky" make the detector find the water, ground or sky.
@@ -103,10 +103,18 @@ describe one object by another ("boot on the man" is wrong), and never its surro
 - change: one short instruction starting with a verb (change, replace, make, add, remove), naming \
 the object and the result, e.g. "change the boot to black leather instead of brown". A removal is \
 a change too: "remove the beetle and fill in the bark where it was". Say only what \
-changes; everything else about the object (shape, lighting, position) stays as it is.
+changes; everything else about the object (shape, lighting, position) stays as it is. \
+Describe the change by how it looks, never with violent or gory words: the image model refuses \
+"blood", "wound" or "gore", so write "red stain", "red marks", "dark patch".
 - If parts of the object look clearly different (a sole, a lace, a handle), add each as a plain \
 noun after a "+" in the prompt so the segmenter finds them too: "brown leather boot + boot sole". \
 Only for parts attached to it, at most three.
+- A structure made of several pieces (a track with rails and sleepers, a row of posts) is ONE \
+object, its prompt starting with the WHOLE structure, then its parts: "track: railway track + \
+steel rail + wooden plank". Never left/right pieces ("steel rail left + steel rail right"), never \
+a part alone as the main prompt.
+- Use everyday nouns the segmenter knows, not trade words: "wooden plank" or "wooden block", not \
+"sleeper" or "tie" (the segmenter finds nothing for "wooden sleeper").
 - If the notes name a group ("the boots") and they are separate, well-spaced objects, give each \
 its own line (boot_left, boot_right) with the same change.
 - Only include things you can see in the frames.
