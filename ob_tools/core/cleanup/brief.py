@@ -50,6 +50,7 @@ Rules:
 - prompt: a short noun phrase (2-6 words) naming the visible thing, as it looks in these frames: \
 colour, material or shape, plus position when there are several alike (left/right, near/far, \
 top/bottom). Good: "left orange buoy", "black boom microphone", "white tracking marker". \
+Name what it looks like, not what it means (a smeared handprint is a "red stain"). \
 No verbs, no "please", no full sentences.
 - Look at the frames. If the notes name a group ("the buoys", "the markers") and they are \
 separate, well-spaced objects, give each its own line (buoy_left, buoy_right) so each gets its own \
@@ -95,7 +96,9 @@ Rules:
 - prompt: a short noun phrase (2-4 words) naming the object as it looks NOW in these frames, so \
 the segmenter finds it: the plain noun with at most one or two words of colour, material or shape, \
 plus left / right / top / bottom when there are several alike. Good: "brown leather boot", "left \
-red mug", "red handprint". No verbs, no full sentences, no piled-up adjectives. Never \
+red mug", "red stain". No verbs, no full sentences, no piled-up adjectives. Name what it LOOKS \
+like, not what it means: a smeared bloody handprint looks like a "red stain", a graffiti tag like \
+"black paint", so the segmenter recognises it. Never \
 describe one object by another ("boot on the man" is wrong), and never its surroundings.
 - change: one short instruction starting with a verb (change, replace, make, add, remove), naming \
 the object and the result, e.g. "change the boot to black leather instead of brown". A removal is \
