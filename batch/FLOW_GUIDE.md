@@ -21,6 +21,9 @@ Every Griptape workflow is its own Flow task on the shot, and a task's status is
 
 - The **first** task in a chain reads the shot's **CS Plate Path**. Every later task reads its
   upstream task's **CS Output**, so each step works on the approved result of the one before.
+  Flow decides what was approved: if the upstream task has an approved Version, its Path to
+  Frames is used instead of the CS Output (the newest approved one if there are several), so a
+  later test run that nobody approved is never picked up. No approved Version: the CS Output.
 - Outputs are versioned beside the original plate: `<plate folder>/../prep/<task>/v###/`.
 - To re-run a task, set it to **Run In Griptape** again (it writes the next v###).
 - A task only unlocks when **all** its upstream tasks are Approved (or Final). Set
@@ -291,6 +294,23 @@ Compositing waits until **all** its upstream tasks are approved. On a shot that 
 Cleanup, set its Object Replacement task (and Replacement Look) to **Omitted** and Compositing
 runs on the Cleanup alone (do that before approving the Cleanup; afterwards, set Compositing to
 Run In Griptape yourself). No denoise upstream: no grain is put back (none was taken out).
+
+## Cost page (graphs of Griptape Cloud spend)
+
+Each job's note carries that run's cost in five Note fields, so a Flow page can graph spend:
+**CS Run Cost** `sg_cs_run_cost` (currency, USD), **CS Job** `sg_cs_job` (e.g. Object Replacement),
+**CS Shot** `sg_cs_shot`, **CS Models** `sg_cs_models`, **CS Result** `sg_cs_result` (ok / failed).
+The note's Date Created is the run's date. Make the fields once and fill the past runs from the
+ledger (costs.csv) with:
+
+    python3 batch/flow_bridge.py cost-fields --dry-run   # what it would make and fill
+    python3 batch/flow_bridge.py cost-fields
+
+Flow's API can't lay out a page, so the page itself is made in Flow (Project > Pages > Create
+page, a canvas page, e.g. "CS Studio Costs"), with Note graphs filtered to CS Run Cost is not empty:
+spend over time (sum of CS Run Cost by Date Created, by week or day, stacked by CS Job), by CS Job,
+by CS Shot, and ok vs failed (CS Result: what failed runs cost). A Task grid with CS Cost summed per
+shot gives the running totals per task.
 
 ## Later: faster triggers
 

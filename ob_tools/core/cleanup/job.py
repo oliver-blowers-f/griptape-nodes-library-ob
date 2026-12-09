@@ -118,7 +118,9 @@ class Job:
     def prompt_for(self, obj: dict | CleanupObject) -> str:
         """The edit model's instruction for an object: the job's edit prompt, filled in."""
         o = obj if isinstance(obj, dict) else asdict(obj)
-        filled = self.edit_prompt.format(prompt=spoken_prompt(o["prompt"]), name=o["name"], change=o.get("change") or "")
+        filled = self.edit_prompt.format(
+            prompt=spoken_prompt(o["prompt"]), name=o["name"], change=o.get("change") or ""
+        )
         return model_safe(filled)
 
     def save(self) -> Path:
@@ -907,6 +909,118 @@ def _local_gain(plate: np.ndarray, edit: np.ndarray, trust: np.ndarray, radius: 
     return weight * out + (1.0 - weight) * fallback[None, None, :]
 
 
+# Edge blend bands, as masks.blur radii: fine detail (finer than ~1.5 px), then ~1.5-3.5 px,
+# ~3.5-8.5 px, then the base. Finer detail swaps from plate to patch over a narrower part of the
+# matte's soft edge; the base fades over the whole edge (the matte itself).
+BLEND_RADII = (3, 9, 24)
+BLEND_SWITCH = ((0.25, 0.75), (0.1, 0.6), (0.0, 0.4))
+DETAIL_GAIN = (0.67, 1.5)  # beyond ~1.5 an edit model's soft smears turn into dark blotches
+
+
+def _bands(img: np.ndarray, weight: np.ndarray | None = None) -> list[np.ndarray]:
+    """[detail bands fine to coarse..., base] of an (H, W, C) image; they add back up to it.
+
+    With `weight`, each blur only averages the weighted pixels (normalised convolution), so what is
+    left out (the object, the black border lens correction leaves) doesn't bleed into the bands of
+    the pixels next to it as a false edge.
+    """
+    w = None if weight is None else np.asarray(weight, np.float32)
+    out, rest = [], img
+    for r in BLEND_RADII:
+        if w is None:
+            low = np.stack([masks.blur(rest[..., c], r) for c in range(rest.shape[-1])], axis=-1)
+        else:
+            ws = masks.blur(w, r)
+            ok = ws > 1e-3
+            low = np.stack(
+                [
+                    np.where(ok, masks.blur(rest[..., c] * w, r) / np.maximum(ws, 1e-3), rest[..., c])
+                    for c in range(rest.shape[-1])
+                ],
+                axis=-1,
+            )
+        out.append(rest - low)
+        rest = low
+    return [*out, rest]
+
+
+def _spread(energy: np.ndarray, where: np.ndarray, radius: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Local mean of `energy` over the pixels in `where`, spread over `radius`: (mean, weight, overall)."""
+    w = where.astype(np.float32)
+    wsum = masks.blur(w, radius)
+    # Box sums of non-negative values can come back a hair below zero; keep them out of the sqrt.
+    num = np.maximum(masks.blur(energy * w, radius), 0.0)
+    local = np.where(wsum > 1e-3, num / np.maximum(wsum, 1e-3), 0.0)
+    overall = float(energy[where].mean()) if where.any() else 0.0
+    return local, np.clip(wsum / 0.25, 0.0, 1.0), overall
+
+
+def _detail_gain(
+    plate_band: np.ndarray, edit_band: np.ndarray, trust: np.ndarray, made: np.ndarray, radius: int
+) -> np.ndarray:
+    """Per-pixel gain (H, W, 1) that brings one detail band of the patch to the ground's strength.
+
+    The ground's strength is the plate's local RMS on the background around the object (`trust`);
+    the patch's is the edit's local RMS where it made new ground (`made`, inside the matte; outside
+    it edit models mostly hand the source back, so that says nothing about what they made). Both
+    are spread over `radius`, so near ground sets the level (texture gets coarser towards camera),
+    with the ratio over the whole crop as the fallback where either is far away.
+    """
+    t, m = np.asarray(trust) >= 0.5, np.asarray(made) >= 0.5
+    if t.sum() < 64 or m.sum() < 64:
+        return np.ones((*t.shape, 1), np.float32)
+    lo, hi = DETAIL_GAIN
+    p_loc, p_w, p_all = _spread((plate_band**2).mean(axis=-1), t, radius)
+    e_loc, e_w, e_all = _spread((edit_band**2).mean(axis=-1), m, radius)
+    fallback = float(np.clip(np.sqrt(p_all / max(e_all, 1e-12)), lo, hi))
+    ok = (p_w > 0) & (e_w > 0) & (e_loc > 1e-12)
+    local = np.clip(np.sqrt(np.where(ok, p_loc / np.where(ok, e_loc, 1.0), fallback**2)), lo, hi)
+    weight = p_w * e_w
+    return (weight * local + (1.0 - weight) * fallback)[..., None].astype(np.float32)
+
+
+def _smoothstep(a: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    x = np.clip((a - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def band_blend(
+    plate: np.ndarray, edit: np.ndarray, matte: np.ndarray, trust: np.ndarray, radius: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The patch's RGB with its detail matched to the plate and its edge blended band by band.
+
+    Video edit models give back softer ground than the plate (the clip is made smaller and scaled
+    back up), and a plain crossfade at the matte's edge lays the two textures over each other, which
+    reads as a smeared seam. Here, per detail band:
+      - the detail the edit made is scaled to the strength of the plate's ground around the object
+        (see _detail_gain), so the patch is as crisp as the ground it sits in;
+      - at the soft edge the patch carries the plate's own detail where the matte is low and its
+        own where it is high, switching faster for finer detail (BLEND_SWITCH).
+    Comped over the plate with the same alpha, colour still fades over the whole soft edge but fine
+    texture changes over a narrow line instead of being doubled. Inside the solid matte the patch
+    is only the detail-matched edit; outside the matte (alpha 0) it is left as made.
+    Returns (rgb, mean detail gain per band).
+    """
+    a = np.clip(np.asarray(matte, np.float32), 0.0, 1.0)
+    # Picture, not the black border a lens correction leaves; measured only well inside it.
+    picture = np.abs(plate).sum(axis=-1) > 1e-4
+    away = masks.erode(picture, 2 * BLEND_RADII[-1]) > 0.5
+    pb = _bands(plate, picture & (a < 0.5))  # the ground only: the object isn't averaged into it
+    eb = _bands(edit, picture)
+    out = eb[-1].copy()
+    gains = []
+    inside = a > 0.5
+    for k, (lo, hi) in enumerate(BLEND_SWITCH):
+        g = _detail_gain(pb[k], eb[k], np.asarray(trust) & away, inside & away, radius)
+        gains.append(float(g[..., 0][inside].mean()) if inside.any() else 1.0)
+        s = _smoothstep(a, lo, hi)[..., None]
+        out += s * g * eb[k] + (1.0 - s) * pb[k]
+    # Boosted detail may not punch a pixel below half its local level unless the edit had it that dark.
+    out = np.maximum(out, np.minimum(edit, 0.5 * eb[-1]))
+    out = np.where(((a > 0) & picture)[..., None], out, edit)
+    return out.astype(np.float32), np.asarray(gains, np.float32)
+
+
 def changed_parts(  # noqa: PLR0913
     mask: np.ndarray,
     box: masks.Box,
@@ -1078,12 +1192,17 @@ def make_element(  # noqa: PLR0913, PLR0915
     protect_earlier: bool = True,
     scene_locked: bool = True,
     align_patch: bool = True,
+    edge_blend: bool = True,
 ) -> tuple[str, str]:
     """Write the object's cleanup element sequence. Returns (#### pattern, note).
 
     With `align_patch`, each edited frame is first lined up with the crop clip on the background
     around the object (see stabilise.register): edit models drift a few pixels and run a frame early
     or late around their keyframe, which shows as the patch jumping against the plate.
+
+    With `edge_blend`, the patch's fine detail is matched to the plate's and its soft edge is
+    blended band by band (see band_blend), so the seam doesn't show as a band of doubled, softer
+    texture.
 
     The element's alpha is its matte: the parts of the mask the edit changed (see changed_parts),
     plus, with `extend_to_changes`, what the edit also changed right next to the object that the
@@ -1217,6 +1336,7 @@ def make_element(  # noqa: PLR0913, PLR0915
     radius = max(48, 3 * (grow + softness))
     pattern = element_pattern(job, name)
     gains = []
+    details: list[np.ndarray] = []
     protected = 0
     for i, (number, path) in enumerate(job.frames):
         header, plate = read_plate(path)
@@ -1234,6 +1354,9 @@ def make_element(  # noqa: PLR0913, PLR0915
             inside = matte > 0.5
             gains.append(g[inside].mean(axis=0) if inside.any() else np.ones(3, np.float32))
             edit = edit * g
+        if edge_blend:
+            edit, dg = band_blend(plate_box, edit, matte, matte < 0.01, radius)
+            details.append(dg)
         rgba = np.zeros((h, w, 4), np.float32)
         rgba[box.slices()] = masks.element_rgba(edit, matte)
         hdr = {k: v for k, v in header.items() if k in ("dataWindow", "displayWindow", "framesPerSecond", "timeCode")}
@@ -1257,6 +1380,9 @@ def make_element(  # noqa: PLR0913, PLR0915
     if gains:
         g = np.mean(gains, axis=0)
         notes.append(f"colour matched to the plate locally (mean gain {g[0]:.2f} {g[1]:.2f} {g[2]:.2f})")
+    if details:
+        d = " ".join(f"x{x:.2f}" for x in np.mean(details, axis=0))
+        notes.append(f"edge blended by detail band; patch detail matched to the ground around it ({d}, fine to coarse)")
     note = "; ".join(notes)
     (job.object_dir(name) / "element.json").write_text(
         json.dumps({"pattern": pattern, "edited_video": str(edited_video), "frames": n_edit, "note": note})

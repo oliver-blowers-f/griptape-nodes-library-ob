@@ -953,6 +953,12 @@ class CleanupElement(_CleanupNode):
                 allowed_modes=_IN,
             )
             ParameterBool(
+                name="edge_blend",
+                default_value=True,
+                tooltip="Match the patch's fine detail to the plate's (video edit models give back softer ground) and blend its soft edge band by band: colour fades over the whole edge, fine texture switches over a narrow line, so the seam isn't a band of doubled, blurry texture. Off: a plain crossfade of the edit as made.",
+                allowed_modes=_IN,
+            )
+            ParameterBool(
                 name="extend_to_changes",
                 default_value=True,
                 tooltip="Also take what the edit changed right next to the object that the mask missed (reflections, clips, rope ends). Only colour changes connected to the object count, so regenerated texture such as water is left alone.",
@@ -1025,6 +1031,7 @@ class CleanupElement(_CleanupNode):
                 change_threshold=float(self.get_parameter_value("change_threshold") or 0.0),
                 scene_locked=self.get_parameter_value("scene_locked_matte") is not False,
                 align_patch=self.get_parameter_value("align_patch") is not False,
+                edge_blend=self.get_parameter_value("edge_blend") is not False,
             )
         except (cj.CleanupError, ValueError) as e:
             self._fail(str(e))

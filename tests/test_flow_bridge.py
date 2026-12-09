@@ -30,6 +30,7 @@ class FakeFlow:
         self.uploads: list[tuple[str, int, str, str]] = []
         self.entity_updates: list[tuple[str, int, dict[str, Any]]] = []
         self.schema = {
+            "Note": {"subject", "content", "sg_cs_run_cost", "sg_cs_job", "sg_cs_shot", "sg_cs_models", "sg_cs_result"},
             "Task": {"content", "sg_status_list", "sg_description", "sg_cs_output", "entity", "step", "project"},
             "Shot": {"code", "sg_cs_plate_path", "sg_cs_colourspace", "sg_head_in", "sg_tail_out"},
             "Version": {
@@ -60,6 +61,16 @@ class FakeFlow:
         return {f: {} for f in self.schema[entity]}
 
     def find(self, entity: str, filters: list, fields: list, order: Any = None) -> list[dict[str, Any]]:
+        if entity == "Note":
+            tid = next(f[2][0]["id"] for f in filters if f[0] == "tasks")
+            text = next(f[2] for f in filters if f[0] == "content")
+            made = [d for e, d in self.created if e == "Note"]
+            return [n for n in made if n["tasks"][0]["id"] == tid and text in n["content"]]
+        if entity == "Version":
+            tids = {x["id"] for x in next(f[2] for f in filters if f[0] == "sg_task")}
+            ok = next((f[2] for f in filters if f[0] == "sg_status_list"), None)
+            vs = [v for v in self.versions if (v.get("sg_task") or {}).get("id") in tids]
+            return [v for v in vs if ok is None or v.get("sg_status_list") in ok]
         assert entity == "Task"
         for f in filters:
             if isinstance(f, list) and f[0] == "id":
@@ -90,6 +101,11 @@ class FakeFlow:
 
     def update(self, entity: str, eid: int, data: dict[str, Any]) -> None:
         self.entity_updates.append((entity, eid, data))
+
+    def schema_field_create(self, entity: str, kind: str, name: str) -> str:
+        code = "sg_" + name.lower().replace(" ", "_")
+        self.schema[entity].add(code)
+        return code
 
     def upload(self, entity: str, eid: int, path: str, field_name: str | None = None) -> int:
         self.uploads.append((entity, eid, path, field_name or ""))
@@ -284,6 +300,56 @@ def test_compositing_gets_every_element_output_in_merge_order(
     assert job.row["upstream_outputs"] == outs["cleanup"] and "Object Replacement" in job.remarks
     sg.tasks[3]["sg_status_list"] = "csr"  # running: not left out, the comp has to wait for it
     assert not fb.build_plan(flow, config, flow.queued_tasks()).jobs
+
+
+def test_compositing_uses_the_approved_version_not_the_last_run(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str, tmp_path: Path
+) -> None:
+    outs = {}
+    for v in ("v002", "v004", "v005"):
+        d = tmp_path / "prep" / "replace" / v
+        d.mkdir(parents=True)
+        (d / "SH010_replace.1001.exr").write_bytes(b"x")
+        outs[v] = str(d / "SH010_replace.####.exr")
+    chain.append(task(4, "Object Replacement", 10, "SH010", plate, status="apr", output=outs["v002"], down=[6]))
+    chain.append(task(6, "Compositing", 10, "SH010", plate, status="csq", up=[4]))
+    shot, t4 = {"type": "Shot", "id": 10}, {"type": "Task", "id": 4}
+    versions = [  # oldest first; v005 (a rebuild posted with `version`) is the one signed off
+        {
+            "code": "SH010_replace_v002",
+            "entity": shot,
+            "sg_task": t4,
+            "sg_status_list": "vwd",
+            "sg_path_to_frames": outs["v002"],
+        },
+        {
+            "code": "SH010_replace_v004",
+            "entity": shot,
+            "sg_task": t4,
+            "sg_status_list": "vwd",
+            "sg_path_to_frames": outs["v004"],
+        },
+        {
+            "code": "SH010_replace_v005",
+            "entity": shot,
+            "sg_task": t4,
+            "sg_status_list": "apr",
+            "sg_path_to_frames": outs["v005"],
+        },
+    ]
+    flow = fb.Flow(FakeFlow(chain, versions), cfg)
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert job.row["upstream_outputs"] == outs["v005"]
+
+    versions[2]["sg_status_list"] = "vwd"  # nothing approved: the task's CS Output (last run) is used
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert job.row["upstream_outputs"] == outs["v002"]
+
+    # a later test run (v004, not approved) doesn't replace the approved v002
+    versions[0]["sg_status_list"] = "apr"
+    chain[-2]["sg_cs_output"] = outs["v004"]
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert job.row["upstream_outputs"] == outs["v002"]
 
 
 def test_unknown_and_unbuilt_tasks(cfg: fb.FlowConfig, config: rb.Config, plate: str) -> None:
@@ -791,6 +857,9 @@ def test_cost_goes_to_note_field_and_ledger(
     fb.cmd_run(cfg, fb.Flow(sg, cfg), [])
     note = [d for e, d in sg.created if e == "Note"][0]
     assert "Cloud cost: $0.12 (12 credits; flux-video-edit-v1 x2)" in note["content"]
+    # the run's own cost on its note, for the cost graphs
+    assert note["sg_cs_run_cost"] == 0.12 and note["sg_cs_job"] == "Denoise" and note["sg_cs_shot"] == "SH010"
+    assert note["sg_cs_models"] == "flux-video-edit-v1 x2" and note["sg_cs_result"] == status
     assert sg.tasks[0]["sg_cs_cost"] == 0.12  # failed runs still paid for their generations
     ledger = Path(cfg.work_dir) / "costs.csv"
     rows = ledger.read_text().splitlines()
@@ -864,3 +933,26 @@ def test_note_lists_the_agents_objects_and_skipped_notes() -> None:
     assert "Objects (from the client notes):\n  buoy_left: left orange buoy\n  buoy_right: right orange buoy" in text
     assert "Not removed (from the notes):\n  make it warmer: a grade, not a removal" in text
     assert fb.nuke_script_of(r["files"]) == "/x/clean.nk"
+
+
+def test_cost_fields_made_once_and_past_notes_filled_from_the_ledger(
+    cfg: fb.FlowConfig, chain: list, tmp_path: Path, cloud: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "job.log"
+    log.write_text(LOG)
+    cloud.update({"0404db49-bd7b-42a1-a28b-e6f9509221e4": 6.0, "34caa253-d3fd-45f7-8af4-e6121c777eff": 6.0})
+    chain[0]["sg_status_list"] = "csq"
+    sg = FakeFlow(chain)
+    sg.schema["Note"] = {"subject", "content"}  # a site without the cost fields yet
+    monkeypatch.setattr(fb.subprocess, "run", _batch_with_log("ok", log))
+    fb.cmd_run(cfg, fb.Flow(sg, cfg), [])
+    note = [d for e, d in sg.created if e == "Note"][0]
+    assert "sg_cs_run_cost" not in note  # fields that don't exist are left out
+
+    assert fb.cmd_cost_fields(cfg, fb.Flow(sg, cfg, dry_run=True)) == 0
+    assert "sg_cs_run_cost" not in sg.schema["Note"] and not sg.entity_updates  # dry run changes nothing
+    fb.cmd_cost_fields(cfg, fb.Flow(sg, cfg))
+    assert set(fb.NOTE_COST_FIELDS) <= sg.schema["Note"]
+    ((entity, _, data),) = sg.entity_updates
+    assert entity == "Note" and data["sg_cs_run_cost"] == 0.12 and data["sg_cs_job"] == "Denoise"
+    assert data["sg_cs_result"] == "ok" and data["sg_cs_shot"] == "SH010"

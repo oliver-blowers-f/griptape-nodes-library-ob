@@ -222,7 +222,42 @@ class Flow:
             ["entity", "type_is", "Shot"],
             *self.project_filter(),
         ]
-        return self.sg.find("Task", filters, fields, order=[{"field_name": "id", "direction": "asc"}])
+        return self.with_approved_output(
+            self.sg.find("Task", filters, fields, order=[{"field_name": "id", "direction": "asc"}])
+        )
+
+    def with_approved_output(self, tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Point each task's output field at its approved Version: Flow is the record of what was signed off.
+
+        The task's CS Output is only its last run, which may be a test nobody approved; downstream
+        tasks (Compositing) must use the Version that was approved. With several approved, the
+        newest. A task with no approved Version keeps its CS Output (approved on the task itself).
+        """
+        cfg = self.cfg
+        ids = [t["id"] for t in tasks]
+        if not ids or not self.has("Task", cfg.output_field) or not self.has("Version", "sg_path_to_frames"):
+            return tasks
+        versions = self.sg.find(
+            "Version",
+            [["sg_task", "in", [{"type": "Task", "id": i} for i in ids]], ["sg_status_list", "in", cfg.approved_statuses]],
+            ["code", "sg_task", "sg_status_list", "sg_path_to_frames", "created_at"],
+            order=[{"field_name": "created_at", "direction": "asc"}],
+        )
+        approved: dict[int, dict[str, Any]] = {}
+        for v in versions:  # oldest first, so the newest approved Version wins
+            if v.get("sg_task") and local_path(v.get("sg_path_to_frames")):
+                approved[v["sg_task"]["id"]] = v
+        out = []
+        for t in tasks:
+            v = approved.get(t["id"])
+            if v:
+                path = local_path(v["sg_path_to_frames"])
+                if local_path(t.get(cfg.output_field)) != path:
+                    print(f"  {t.get('content') or t['id']}: using approved Version {v.get('code')} ({path}), "
+                          "not the task's last run")
+                t = {**t, cfg.output_field: path}
+            out.append(t)
+        return out
 
     def task_cost(self, task_id: int) -> float:
         """The cost already on a task (the cost field), 0 when blank."""
@@ -240,7 +275,7 @@ class Flow:
             fields.append(self.cfg.task_description_field)
         if self.has("Task", self.cfg.output_field):
             fields.append(self.cfg.output_field)
-        return {t["id"]: t for t in self.sg.find("Task", [["id", "in", ids]], fields)}
+        return {t["id"]: t for t in self.with_approved_output(self.sg.find("Task", [["id", "in", ids]], fields))}
 
     def set_status(self, task_ids: list[int], status: str, extra: dict[int, dict[str, Any]] | None = None) -> None:
         if not task_ids or self.dry_run:
@@ -251,19 +286,21 @@ class Flow:
             reqs.append({"request_type": "update", "entity_type": "Task", "entity_id": tid, "data": data})
         self.sg.batch(reqs)
 
-    def note(self, project: dict, shot: dict, task_id: int, subject: str, body: str) -> None:
+    def note(self, project: dict, shot: dict, task_id: int, subject: str, body: str,
+             fields: dict[str, Any] | None = None) -> None:
+        """Post the job's note. `fields` (the run's cost: NOTE_COST_FIELDS) are set where the Note
+        entity has them, so a Flow page can graph spend per run over time."""
         if self.dry_run or not self.cfg.post_notes:
             return
-        self.sg.create(
-            "Note",
-            {
-                "project": project,
-                "subject": subject,
-                "content": body,
-                "note_links": [shot],
-                "tasks": [{"type": "Task", "id": task_id}],
-            },
-        )
+        data = {
+            "project": project,
+            "subject": subject,
+            "content": body,
+            "note_links": [shot],
+            "tasks": [{"type": "Task", "id": task_id}],
+        }
+        data |= {k: v for k, v in (fields or {}).items() if self.has("Note", k)}
+        self.sg.create("Note", data)
 
     def version(self, project: dict, shot: dict, task_id: int, code: str, path: str, body: str,
                 nuke_script: str = "", force: bool = False, colourspace: str = "") -> str:
@@ -748,6 +785,30 @@ LEDGER_COLUMNS = ["time", "run", "project", "shot", "flow_task_id", "task", "sta
                   "generations", "credits", "usd", "models", "log"]
 
 
+# Note fields that carry one run's cost, for graphs on a Flow page (Note: created_at is the run's
+# date). Made once with `flow_bridge.py cost-fields`; each is filled only where it exists.
+NOTE_COST_FIELDS = {
+    "sg_cs_run_cost": ("currency", "CS Run Cost"),  # USD this run spent on Griptape Cloud
+    "sg_cs_job": ("text", "CS Job"),  # the CS Studio task, e.g. Object Replacement
+    "sg_cs_shot": ("text", "CS Shot"),
+    "sg_cs_models": ("text", "CS Models"),  # e.g. "ltx-2-video x1; flux-kontext-pro x2"
+    "sg_cs_result": ("text", "CS Result"),  # ok / failed
+}
+
+
+def note_cost_fields(job: Job, label: str, r: dict[str, Any] | None, cost: cloud_cost.JobCost | None) -> dict[str, Any]:
+    """One run's cost for the note's NOTE_COST_FIELDS (empty with cost reporting off)."""
+    if cost is None:
+        return {}
+    return {
+        "sg_cs_run_cost": round(cost.usd, 4),
+        "sg_cs_job": label,
+        "sg_cs_shot": job.shot,
+        "sg_cs_models": "; ".join(f"{m} x{n}" for m, (n, _) in cost.by_model().items()),
+        "sg_cs_result": "ok" if r and r.get("status") == "ok" else "failed",
+    }
+
+
 def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: cloud_cost.JobCost, run_dir: Path) -> bool:
     """Append the job to the cost ledger (CSV in work_dir) that a producer can sort and total.
     Returns False when this run of this task is already in it (a re-sent report)."""
@@ -794,6 +855,7 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
     if job.remarks:
         body += f"\n{job.remarks}"
     cost = job_cost(cfg, r)
+    run_cost = note_cost_fields(job, label, r, cost)
     cost_extra: dict[str, Any] = {}
     if cost is not None:
         body += f"\n{cost.summary()}"
@@ -821,10 +883,11 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
                      nuke_script=nuke_script_of(r.get("files", "")), colourspace=job.row.get("colourspace", ""))
         if flow.last_proxy_problem:
             body += f"\n\n{flow.last_proxy_problem}"
-        flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} ready for review ({job.shot})", body)
+        flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} ready for review ({job.shot})", body,
+                  run_cost)
         flow.set_status([job.flow_task_id], cfg.statuses["done"], extra)
         return "done"
-    flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} failed ({job.shot})", body)
+    flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} failed ({job.shot})", body, run_cost)
     flow.set_status([job.flow_task_id], cfg.statuses["failed"], {job.flow_task_id: cost_extra} if cost_extra else None)
     return "failed"
 
@@ -1007,6 +1070,52 @@ def cmd_cost(cfg: FlowConfig, works: list[Path]) -> int:
     return 0
 
 
+def cmd_cost_fields(cfg: FlowConfig, flow: Flow) -> int:
+    """Make the Note fields for per-run cost (NOTE_COST_FIELDS) and fill them on the bridge's past
+    notes from the cost ledger, so a Flow page can graph spend from the first run. Safe to repeat:
+    existing fields are kept and a note is only written when its values differ. --dry-run changes nothing."""
+    config = batch_config(cfg)
+    for code, (kind, name) in NOTE_COST_FIELDS.items():
+        if flow.has("Note", code):
+            continue
+        print(f"Note field {name} ({code}, {kind}): " + ("would create" if flow.dry_run else "creating"))
+        if not flow.dry_run:
+            flow.sg.schema_field_create("Note", kind, name)
+            flow._fields.pop("Note", None)  # re-read the schema
+    path = cfg.work_path / cfg.cost_ledger if cfg.cost_ledger else None
+    if not path or not path.is_file():
+        print("No cost ledger to backfill from.")
+        return 0
+    with path.open(newline="") as f:
+        rows = list(csv.DictReader(f))
+    filled = 0
+    for row in rows:
+        if not row.get("flow_task_id"):
+            continue
+        task = {"type": "Task", "id": int(row["flow_task_id"])}
+        notes = flow.sg.find("Note", [["tasks", "in", [task]], ["content", "contains", f"CS Studio run {row['run']}"]],
+                             ["id", *[k for k in NOTE_COST_FIELDS if flow.has("Note", k)]])
+        if not notes:
+            print(f"  {row['shot']} {row['task']} {row['run']}: no note found, skipped")
+            continue
+        label = config.tasks[row["task"]].label if row["task"] in config.tasks else row["task"]
+        data = {
+            "sg_cs_run_cost": round(float(row.get("usd") or 0), 4),
+            "sg_cs_job": label,
+            "sg_cs_shot": row["shot"],
+            "sg_cs_models": row.get("models", ""),
+            "sg_cs_result": "ok" if row.get("status") == "ok" else "failed",
+        }
+        n = notes[-1]
+        data = {k: v for k, v in data.items() if (flow.dry_run or flow.has("Note", k)) and n.get(k) != v}
+        if data:
+            filled += 1
+            if not flow.dry_run:
+                flow.sg.update("Note", n["id"], data)
+    print(f"{'Would fill' if flow.dry_run else 'Filled'} cost on {filled} note(s) from {len(rows)} ledger row(s).")
+    return 0
+
+
 class Lock:
     """One bridge pass at a time (a pass can take hours; watch/launchd must not start a second)."""
 
@@ -1047,6 +1156,8 @@ def main(argv: list[str] | None = None, sg: Any = None) -> int:
     p_ver.add_argument("--dry-run", action="store_true", help="show the Version names; change nothing in Flow")
     p_cost = sub.add_parser("cost", help="print what finished run(s) spent on Griptape Cloud; changes nothing")
     p_cost.add_argument("run_dirs", type=Path, nargs="+", help="run folder(s) or <shot>__<task>__<id> folder(s)")
+    p_cf = sub.add_parser("cost-fields", help="make the per-run cost fields on Notes and fill past runs from the ledger")
+    p_cf.add_argument("--dry-run", action="store_true", help="show what would be made and filled; change nothing")
     args, extra = ap.parse_known_args(argv)
     if extra and args.cmd not in ("run", "watch"):
         ap.error(f"unrecognised arguments: {' '.join(extra)}")
@@ -1063,6 +1174,8 @@ def main(argv: list[str] | None = None, sg: Any = None) -> int:
             return cmd_report(cfg, flow, args.run_dir)
         if args.cmd == "version":
             return cmd_version(cfg, flow, args.run_dirs)
+        if args.cmd == "cost-fields":
+            return cmd_cost_fields(cfg, flow)
         lock = Lock(cfg.work_path / ".bridge.lock")
         while True:
             with lock as got:

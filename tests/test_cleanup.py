@@ -333,3 +333,39 @@ def test_model_safe_rewrites_words_moderation_flags():
     )
     assert model_safe("remove the Bloodstains and the wound") == "remove the red stains and the mark"
     assert model_safe("change the boot to black leather") == "change the boot to black leather"
+
+
+def _textured(h: int = 160, w: int = 240, seed: int = 3) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    base = np.linspace(0.2, 0.6, w, dtype=np.float32)[None, :, None] * np.ones((h, 1, 3), np.float32)
+    return (base + 0.08 * rng.standard_normal((h, w, 3))).astype(np.float32)
+
+
+def test_band_blend_bands_add_back_up():
+    from ob_tools.core.cleanup.job import _bands
+
+    img = _textured()
+    assert np.allclose(sum(_bands(img)), img, atol=1e-5)
+
+
+def test_band_blend_matches_detail_and_keeps_plate_texture_at_the_outer_edge():
+    from ob_tools.core.cleanup import masks
+    from ob_tools.core.cleanup.job import _bands, band_blend
+
+    plate = _textured()
+    soft = np.stack([masks.blur(plate[..., c], 3) for c in range(3)], axis=-1)  # a softer "edit" of the same ground
+    matte = np.zeros(plate.shape[:2], np.float32)
+    matte[:, 120:] = 1.0
+    matte[:, 100:120] = np.linspace(0, 1, 20, endpoint=False)[None, :]
+    rgb, gains = band_blend(plate, soft, matte, matte < 0.01, 48)
+
+    assert gains[0] > 1.4  # the soft edit's fine detail was brought up
+    fine = lambda x: _bands(x)[0][:, 140:-20]  # noqa: E731
+    rms = lambda x: float(np.sqrt((x**2).mean()))  # noqa: E731
+    assert rms(fine(rgb)) > 1.05 * rms(fine(soft))
+    # Comped over the plate, the outer part of the soft edge keeps the plate's own fine texture.
+    comp = matte[..., None] * rgb + (1 - matte[..., None]) * plate
+    outer = slice(102, 104)
+    assert np.allclose(_bands(comp)[0][20:-20, outer], _bands(plate)[0][20:-20, outer], atol=0.02)
+    # Outside the matte the patch is left as made.
+    assert np.array_equal(rgb[:, :100], soft[:, :100])
