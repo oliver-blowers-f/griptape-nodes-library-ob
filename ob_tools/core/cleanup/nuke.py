@@ -1,6 +1,7 @@
 """Nuke script for a cleanup / object replacement EXR, laid out to work in and render straight away.
 
-    CleanupEXR -> Plate (the PLATE layer, the clean plate the elements go over)
+    CleanupEXR (ReplaceEXR for Object Replacement; the OUT Dot, Write and sticky are named the same
+    way) -> Plate (the PLATE layer, the clean plate the elements go over)
        each element: Shuffle out -> [fix it here] -> Premult -> merged over the plate (A over B)
        each (fixed) element copied back into its layer -> Write (all layers, next version folder)
        preview: the comp back through the Lens task's redistort STMap (not rendered)
@@ -34,6 +35,11 @@ def _text(text: str) -> str:
     )
 
 
+def _tag(task: str) -> str:
+    """Node-name word for a task: 'Object Replacement' -> 'Replace', 'Cleanup' -> 'Cleanup'."""
+    return "Replace" if "replac" in task.lower() else "Cleanup"
+
+
 def cleanup_script(
     *,
     exr: str,
@@ -47,12 +53,13 @@ def cleanup_script(
     notes: str = "",
     task: str = "Cleanup",
 ) -> str:
-    """A .nk script that reads the cleanup EXR, rebuilds its comp (one Merge per object) and renders
+    """A .nk script that reads the task's EXR (Cleanup or Object Replacement), rebuilds its comp (one Merge per object) and renders
     it, with every element layer, to the next version folder."""
     s = nks.Script(first, last, width, height)
     col = 180
     cs = nks.exr_colorspace(exr)
-    rd = nks.read(s, "CleanupEXR", exr, x=0, y=0, label=f"{task} {Path(exr).parent.name}")
+    tag = _tag(task)  # "Cleanup" / "Replace": node names say which task's script this is
+    rd = nks.read(s, f"{tag}EXR", exr, x=0, y=0, label=f"{task} {Path(exr).parent.name}")
     bus = nks.dot(s, "Dot_exr", rd, x=0, y=130)
     plate = nks.shuffle_out(s, "Plate", bus, PLATE_LAYER, x=0, y=200, alpha=False, label="PLATE (clean plate)")
     src_nodes, el_nodes, store_nodes = [rd, bus], [], []
@@ -79,9 +86,9 @@ def cleanup_script(
         store_nodes += [down, trunk]
         y += 60
     y += 140
-    out = nks.dot(s, "CLEANUP_OUT", trunk, x=0, y=y + 20, label="CLEANUP OUT")
+    out = nks.dot(s, f"{tag.upper()}_OUT", trunk, x=0, y=y + 20, label=f"{tag.upper()} OUT")
     write_to = nks.next_version(exr)
-    wr = nks.write(s, "Write_cleanup", out, write_to, x=0, y=y + 80, channels="all", colorspace=cs,
+    wr = nks.write(s, f"Write_{tag.lower()}", out, write_to, x=0, y=y + 80, channels="all", colorspace=cs,
                    label="renders to " + Path(write_to).parent.name + " (all layers)")  # fmt: skip
     viewer_in: list[str | None] = [out]
     preview = []
@@ -95,10 +102,10 @@ def cleanup_script(
     summary = "\n".join(f"{o.name}: {_text(o.prompt)}" for o in objects)
     info = _text(f"CS Studio {task.lower()} {shot}".strip()) + "\n" + summary
     info += "\n\nFix an element above its 'fix' Dot; disable its Merge to drop it."
-    info += f"\nWrite_cleanup renders every layer to {nks.nuke_path(write_to)}"
+    info += f"\nWrite_{tag.lower()} renders every layer to {nks.nuke_path(write_to)}"
     if notes:
         info += "\n" + _text(notes)
-    s.sticky("CleanupInfo", info, x=col * (n + 1) + 120, y=0)
+    s.sticky(f"{tag}Info", info, x=col * (n + 1) + 120, y=0)
     s.backdrop(f"{task} EXR: elements over the plate", src_nodes + [plate, *el_nodes], nks.TEAL)
     s.backdrop("Fixed elements back into their layers", store_nodes, nks.PURPLE)
     s.backdrop("Render", [out, wr, viewer], nks.RED)

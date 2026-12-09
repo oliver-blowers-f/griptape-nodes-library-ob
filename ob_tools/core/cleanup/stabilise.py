@@ -133,10 +133,13 @@ def sample(img: np.ndarray, hm: np.ndarray, out_shape: tuple[int, int], offset: 
     fx = np.clip(sx - x0, 0, 1).astype(np.float32)
     fy = np.clip(sy - y0, 0, 1).astype(np.float32)
     a = img.astype(np.float32)
+    if a.ndim == 3:  # noqa: PLR2004 - colour: one weight per pixel for every channel
+        fx, fy = fx[..., None], fy[..., None]
     out = (a[y0, x0] * (1 - fx) + a[y0, x0 + 1] * fx) * (1 - fy) + (
         a[y0 + 1, x0] * (1 - fx) + a[y0 + 1, x0 + 1] * fx
     ) * fy
-    return np.where(valid, out, 0.0).astype(np.float32), valid
+    keep = valid[..., None] if a.ndim == 3 else valid  # noqa: PLR2004
+    return np.where(keep, out, 0.0).astype(np.float32), valid
 
 
 # ------------------------------------------------------------------------------------- fitting
@@ -450,3 +453,75 @@ def scene_lock(
         f"before), {growth:.1f}x the per-frame matte's area"
     )
     return Result(locked, note + note_failed, True, tr, before)
+
+
+# ------------------------------------------------------------------------------------- patch
+
+
+MAX_REGISTER = 0.03  # largest correction (fraction of the crop's size) taken as the patch drifting
+
+
+def _mismatch(ref: np.ndarray, img: np.ndarray, hn: np.ndarray, weight: np.ndarray) -> float:
+    """Median absolute difference of img warped by hn and ref, where weight is set."""
+    h, w = ref.shape
+    warped, valid = sample(img, to_pixels(hn, w, h), (h, w))
+    use = valid & weight
+    return float(np.median(np.abs(warped - ref)[use])) if use.sum() > 50 else np.inf  # noqa: PLR2004
+
+
+@dataclass
+class Registration:
+    frames: list[np.ndarray]
+    moves: list[float]  # per frame, how far the patch was moved (pixels, largest corner move)
+    note: str
+
+
+def register(
+    edits: list[np.ndarray], sources: list[np.ndarray], objects: list[np.ndarray], *, margin: int = 24
+) -> Registration:
+    """Each edited frame lined up with the clip it was made from, on the background around the
+    objects: video edit models (LTX most of all) let the frame drift a few pixels, and around their
+    keyframe they run a frame early or late (PINE_0040: frames 1015-1017 a frame behind, 1018-1025 a
+    frame ahead), so the patch jumps against the plate. A homography fitted to the unchanged
+    surroundings moves the whole edited frame back into place; the object itself is left out of the
+    fit (it is what changed). A frame whose fit is poor, or that would move more than MAX_REGISTER of
+    the crop, is kept as it was."""
+    n = len(edits)
+    if n == 0 or len(sources) != n or len(objects) != n:
+        return Registration(list(edits), [0.0] * n, "")
+    h, w = edits[0].shape[:2]
+    f = factor_for((w, h))
+    limit = MAX_REGISTER * 2  # normalised coords: 2 = the crop's size
+    out, moves, kept = [], [], 0
+    for i in range(n):
+        bg = ~masks.dilate_round(objects[i], margin)
+        weight = _shrink(bg.astype(np.float32), f) > 0.5
+        ref, img = prepare(sources[i], f), prepare(edits[i], f)
+        if weight.mean() < MIN_SUPPORT or texture(sources[i], f) < MIN_TEXTURE:
+            out.append(edits[i])
+            moves.append(0.0)
+            continue
+        hn, _ = align(ref, img, weight, np.eye(3))
+        before, after = _mismatch(ref, img, np.eye(3), weight), _mismatch(ref, img, hn, weight)
+        move = _corner_move(hn)
+        bad = not np.isfinite(hn).all() or _degenerate(hn) or move > limit
+        if bad or after >= 0.97 * before:  # no reliable fit, or already in place
+            out.append(edits[i])
+            moves.append(0.0)
+            kept += bad
+            continue
+        hp = to_pixels(hn, w, h)
+        warped, valid = sample(np.asarray(edits[i], np.float32), hp, (h, w))
+        frame = np.where(valid[..., None], warped, edits[i]).astype(edits[i].dtype)
+        out.append(frame)
+        moves.append(move * max(w, h) / 2)
+    big = [i for i, m in enumerate(moves) if m >= 1.0]
+    note = ""
+    if big:
+        note = (
+            f"patch lined up with the plate on {len(big)} frame(s) (moved up to {max(moves):.1f}px, "
+            f"median {float(np.median([moves[i] for i in big])):.1f}px)"
+        )
+    if kept:
+        note += ("; " if note else "") + f"{kept} frame(s) left as made (no reliable fit)"
+    return Registration(out, moves, note)

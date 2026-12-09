@@ -1077,8 +1077,13 @@ def make_element(  # noqa: PLR0913, PLR0915
     max_jump: float = 3.0,
     protect_earlier: bool = True,
     scene_locked: bool = True,
+    align_patch: bool = True,
 ) -> tuple[str, str]:
     """Write the object's cleanup element sequence. Returns (#### pattern, note).
+
+    With `align_patch`, each edited frame is first lined up with the crop clip on the background
+    around the object (see stabilise.register): edit models drift a few pixels and run a frame early
+    or late around their keyframe, which shows as the patch jumping against the plate.
 
     The element's alpha is its matte: the parts of the mask the edit changed (see changed_parts),
     plus, with `extend_to_changes`, what the edit also changed right next to the object that the
@@ -1139,6 +1144,16 @@ def make_element(  # noqa: PLR0913, PLR0915
     sx, sy = w / job.proxy_size[0], h / job.proxy_size[1]
     n = len(job.frames)
     reach = int(reach) if reach and reach > 0 else auto_reach(box)
+    if align_patch:
+        clip = sources if len(sources) == n else list(media.read_frames(ffmpeg, crop.video, box.width, box.height))
+        if len(clip) == n:
+            objects = [sample_mask(stack[i], box, sx, sy) >= 0.5 for i in range(n)]
+            reg = stabilise.register([edits[index[i]] for i in range(n)], clip, objects)
+            edits, index = reg.frames, list(range(n))
+            if reg.note:
+                notes.append(reg.note)
+            if len(sources) != n:
+                sources = clip
     if not extend_to_changes or len(sources) != n:
         sources = []
 

@@ -119,3 +119,35 @@ def test_tracks_the_surface_under_the_object_not_the_far_background():
     for i in range(N):  # the track is the ground's: 6px a frame to the right
         assert res.track.homographies[i][0, 2] == pytest.approx(6.0 * (i - N // 2), abs=1.0)
     assert np.mean([m.sum() for m in res.mattes]) < 1.2 * np.mean([m.sum() for m in mattes])
+
+
+def test_register_puts_a_drifting_patch_back_on_the_plate():
+    tex = _texture(3)
+    rgb = lambda a: np.repeat(((np.clip(a * 0.15 + 0.5, 0, 1)) * 255).astype(np.uint8)[..., None], 3, -1)  # noqa: E731
+    sources, edits, objects = [], [], []
+    drift = {4: (3.0, 2.0), 5: (-4.0, 0.0)}  # frames the edit model shifted (like LTX round its keyframe)
+    for i in range(6):
+        src = tex[20 + i : 20 + i + H, 30 : 30 + W]
+        obj = np.zeros((H, W), bool)
+        obj[100:140, 150:250] = True
+        dx, dy = drift.get(i, (0.0, 0.0))
+        edit_tex = tex[20 + i - int(dy) : 20 + i - int(dy) + H, 30 - int(dx) : 30 - int(dx) + W].copy()
+        edit_tex[obj] = 0.0  # the object, removed
+        sources.append(rgb(src))
+        edits.append(rgb(edit_tex))
+        objects.append(obj)
+    reg = st.register(edits, sources, objects)
+    for i in range(6):
+        bg = ~objects[i]
+        bg[:8], bg[-8:], bg[:, :8], bg[:, -8:] = False, False, False, False
+        err = np.abs(reg.frames[i].astype(np.float32) - sources[i])[bg].mean()
+        assert err < 3.0, (i, err)
+    assert reg.moves[4] > 2 and reg.moves[5] > 3 and reg.moves[0] < 0.5
+    assert "lined up with the plate on 2 frame(s)" in reg.note
+
+
+def test_register_leaves_frames_it_cannot_fit():
+    flat = np.full((H, W, 3), 128, np.uint8)
+    obj = np.zeros((H, W), bool)
+    reg = st.register([flat, flat], [flat, flat], [obj, obj])
+    assert all((f == flat).all() for f in reg.frames) and reg.moves == [0.0, 0.0]

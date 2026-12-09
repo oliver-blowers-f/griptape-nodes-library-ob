@@ -110,6 +110,20 @@ def test_cleanup_script_merges_elements_over_the_plate(tmp_path: Path):
     assert text.count("{") == text.count("}")
 
 
+def test_object_replacement_script_is_named_for_its_task(tmp_path):
+    objs = parse_objects("track: railway track | remove the track")
+    exr = str(tmp_path / "replace" / "v002" / "sh040_replace.####.exr")
+    text = nuke.cleanup_script(
+        exr=exr, first=1001, last=1101, width=2560, height=1440, objects=objs, shot="sh040", task="Object Replacement"
+    )
+    w = nks.wiring(text)
+    assert w["Write_replace"] == ["REPLACE_OUT"] and w["Plate"] == ["Dot_exr"] and w["Dot_exr"] == ["ReplaceEXR"]
+    assert w["Over_track"] == ["Plate", "Dot_track"]
+    assert "cleanup" not in text.lower().replace("/", " ").split("written by")[0]
+    assert "Cleanup" not in text and "CLEANUP" not in text
+    assert "CS Studio object replacement sh040" in text
+
+
 def test_dasgrain_is_set_up_without_analyze():
     toolset = Path(__file__).with_name("test_recomp.py").read_text().split('DASGRAIN = """')[1].split('"""')[0]
     curves = [[(0.01, 0.001), (0.5, 0.02)]] * 3
