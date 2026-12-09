@@ -1107,7 +1107,8 @@ def cmd_cost_fields(cfg: FlowConfig, flow: Flow) -> int:
             "sg_cs_result": "ok" if row.get("status") == "ok" else "failed",
         }
         n = notes[-1]
-        data = {k: v for k, v in data.items() if (flow.dry_run or flow.has("Note", k)) and n.get(k) != v}
+        # Flow gives a blank text field back as None
+        data = {k: v for k, v in data.items() if (flow.dry_run or flow.has("Note", k)) and (n.get(k) or "") != (v or "")}
         if data:
             filled += 1
             if not flow.dry_run:
