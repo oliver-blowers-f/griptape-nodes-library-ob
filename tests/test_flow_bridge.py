@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import os
+import types
 import json
 import sys
 from pathlib import Path
@@ -633,8 +635,10 @@ def test_task_without_nuke_script_gets_a_read_script(
     text = nk.read_text()
     assert f'file "{Path(frames).parent.as_posix()}/SH010_lens_distortion.%06d.exr"' in text
     assert "first 1001" in text and "last 1003" in text and 'colorspace "ACEScg"' in text
-    assert text.count("Read {") == 1 and text.count("Write {") == 1
-    assert f'file "{Path(frames).parent.parent.as_posix()}/v002/SH010_lens_distortion.%06d.exr"' in text
+    # every step gets an artist pick-up script: INPUT -> WORK -> Write (next version) + Griptape's result
+    assert text.count("Read {") == 2 and text.count("Write {") == 1
+    assert "name Read_INPUT" in text and "name Read_GRIPTAPE" in text and "ARTIST WORK HERE" in text
+    assert f'file "{Path(frames).parent.parent.as_posix()}/v003/SH010_lens_distortion.%06d.exr"' in text
 
 
 def test_read_script_can_be_turned_off(
@@ -956,3 +960,137 @@ def test_cost_fields_made_once_and_past_notes_filled_from_the_ledger(
     ((entity, _, data),) = sg.entity_updates
     assert entity == "Note" and data["sg_cs_run_cost"] == 0.12 and data["sg_cs_job"] == "Denoise"
     assert data["sg_cs_result"] == "ok" and data["sg_cs_shot"] == "SH010"
+
+
+# --------------------------------------------------------------------------- Kickoff autopilot
+
+
+def test_autopilot_finished_step_queues_next_but_look_waits(
+    cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str, coverage: list[tuple[str, str]]
+) -> None:
+    cfg.autopilot = True
+    chain[0]["sg_status_list"] = "rev"  # Denoise finished, nobody approved it
+    sg = FakeFlow(chain)
+    assert fb.queue_next(fb.Flow(sg, cfg), config) == [2]
+    assert coverage == []  # an autopilot pass is not an approval: no new mask baseline
+    # a Replacement Look that finished must still wait for a person
+    chain[1]["sg_status_list"] = "apr"
+    chain.append(task(4, "Replacement Look", 10, "SH010", plate, "boot: boot | black", status="rev", up=[2], down=[5]))
+    chain.append(task(5, "Object Replacement", 10, "SH010", plate, "boot: boot | black", status="wtg", up=[4]))
+    sg = FakeFlow(chain)
+    queued = fb.queue_next(fb.Flow(sg, cfg), config)
+    assert 5 not in queued
+    sg.tasks[3]["sg_status_list"] = "apr"
+    assert fb.queue_next(fb.Flow(sg, cfg), config) == [5]
+
+
+def test_autopilot_off_keeps_old_behaviour(cfg: fb.FlowConfig, config: rb.Config, chain: list) -> None:
+    chain[0]["sg_status_list"] = "rev"
+    assert fb.queue_next(fb.Flow(FakeFlow(chain), cfg), config) == []
+
+
+def test_output_template_and_publish(cfg: fb.FlowConfig, config: rb.Config, tmp_path: Path) -> None:
+    wd = tmp_path / "proj"
+    pub = wd / "publish" / "s010" / "plate" / "v001"
+    pub.mkdir(parents=True)
+    (pub / "s010_plate.1001.exr").write_bytes(b"x")
+    plate = str(pub / "s010_plate.####.exr")
+    cfg.output_template = "../../../../work/{shot}/{task}/v###/{shot}_{task}.####.exr"
+    flow = fb.Flow(FakeFlow([task(1, "Denoise", 10, "s010", plate, status="csq")]), cfg)
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert job.row["denoise_output"] == str(wd / "work" / "{shot}" / "{task}" / "v###" / "{shot}_{task}.####.exr")
+    # a finished work version is copied to publish, read-only, and Flow gets the publish path
+    out_dir = wd / "work" / "s010" / "denoise" / "v001"
+    out_dir.mkdir(parents=True)
+    (out_dir / "s010_denoise.1001.exr").write_bytes(b"y")
+    (out_dir / "s010_denoise.nk").write_text("nk")
+    got = fb.publish_output(str(out_dir / "s010_denoise.####.exr"))
+    assert got == str(wd / "publish" / "s010" / "denoise" / "v001" / "s010_denoise.####.exr")
+    assert (Path(got).parent / "s010_denoise.1001.exr").read_bytes() == b"y"
+    assert (Path(got).parent / "s010_denoise.nk").exists()
+    assert fb.publish_output("/elsewhere/x.####.exr") == "/elsewhere/x.####.exr"
+    from ob_tools.core.kickoff import workdir as kwd
+
+    kwd.make_writable(Path(got).parent)
+
+
+def test_spend_caps_stop_cloud_jobs(cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str) -> None:
+    ledger = Path(cfg.work_dir) / "costs.csv"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text("time,run,project,shot,flow_task_id,task,status,seconds,generations,credits,usd,models,log\n"
+                      f"t,r,{PROJECT['name']},SH010,9,cleanup,ok,1,1,10,4.00,m,l\n")
+    chain[1].update(sg_status_list="apr", sg_cs_output=plate)
+    chain[2]["sg_status_list"] = "csq"
+    flow = fb.Flow(FakeFlow(chain), cfg)
+    (job,) = fb.build_plan(flow, config, flow.queued_tasks()).jobs
+    assert fb.over_cap(flow, job) == ""
+    cfg.spend_cap_project = 5.0
+    assert fb.over_cap(flow, job) == ""
+    cfg.spend_cap_project = 3.0
+    assert "project spend cap" in fb.over_cap(flow, job)
+    denoise = fb.Job(1, "Denoise", "denoise", "SH010", {"type": "Shot", "id": 10}, PROJECT, {})
+    assert fb.over_cap(flow, denoise) == ""  # local steps are free
+
+
+def test_proxy_movie_in_read_only_publish_folder(tmp_path, monkeypatch):
+    """Kickoff publishes outputs read-only; the proxy movie is still written beside them, then locked."""
+    import stat as _stat
+
+    monkeypatch.undo()  # the real make_proxy_movie
+    folder = tmp_path / "publish" / "s" / "denoise" / "v001"
+    folder.mkdir(parents=True)
+    (folder / "s_denoise.0001.exr").write_bytes(b"x")
+    folder.chmod(0o555)
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["writable"] = bool(folder.stat().st_mode & _stat.S_IWUSR)
+        movie = folder / "s_denoise_proxy.mov"
+        movie.write_bytes(b"mov")
+        return types.SimpleNamespace(returncode=0, stdout=f'PROXY_RESULT {{"ok": true, "movie": "{movie}"}}\n', stderr="")
+
+    monkeypatch.setattr(fb.subprocess, "run", fake_run)
+    monkeypatch.setattr(fb, "proxy_python", lambda cfg: "/usr/bin/python3")
+    cfg = fb.FlowConfig(site="s", script_name="x")
+    movie = fb.make_proxy_movie(cfg, str(folder / "s_denoise.####.exr"))
+    assert seen["writable"] is True
+    assert movie.endswith("_proxy.mov")
+    assert not (folder.stat().st_mode & _stat.S_IWUSR)
+    assert not (Path(movie).stat().st_mode & _stat.S_IWUSR)
+    folder.chmod(0o755)
+
+
+def test_pickup_script_reads_the_input_and_writes_the_next_version(tmp_path):
+    """Denoise-style script: the plate (input) feeds the Write; Griptape's result is a reference only."""
+    plate_dir = tmp_path / "publish" / "s" / "plate" / "v001"
+    out_dir = tmp_path / "work" / "s" / "denoise" / "v001"
+    for d in (plate_dir, out_dir):
+        d.mkdir(parents=True)
+    for f in (1001, 1002):
+        (plate_dir / f"s_plate.{f:04d}.exr").write_bytes(b"x")
+        (out_dir / f"s_denoise.{f:04d}.exr").write_bytes(b"x")
+    out = str(out_dir / "s_denoise.####.exr")
+    nk = fb.write_pickup_script(out, str(plate_dir / "s_plate.####.exr"), "ACES2065-1", "Denoise",
+                                reference=fb.published_path(out))
+    text = Path(nk).read_text()
+    assert Path(nk) == out_dir / "s_denoise.nk"
+    assert f'file "{plate_dir.as_posix()}/s_plate.%04d.exr"' in text  # INPUT
+    assert f'file "{(tmp_path / "publish/s/denoise/v001").as_posix()}/s_denoise.%04d.exr"' in text  # reference
+    assert f'file "{(tmp_path / "work/s/denoise/v002").as_posix()}/s_denoise.%04d.exr"' in text  # Write
+    assert 'colorspace "ACES2065-1"' in text and "name Write_denoise" in text
+    wiring = fb.nks.wiring(text)
+    assert wiring["WORK"] == ["Read_INPUT"] and wiring["Write_denoise"] == ["WORK"]
+
+
+def test_version_backfill_adds_script_to_read_only_publish(tmp_path):
+    import stat as _stat
+
+    d = tmp_path / "publish" / "s" / "replace_look" / "v001"
+    d.mkdir(parents=True)
+    (d / "s_replace_look.001085.exr").write_bytes(b"x")
+    d.chmod(0o555)
+    with fb.writable(d):
+        nk = fb.write_pickup_script(str(d / "s_replace_look.######.exr"), "", "ACES2065-1", "Replacement Look")
+    assert nk and "first 1085" in Path(nk).read_text() and "last 1085" in Path(nk).read_text()
+    assert not d.stat().st_mode & _stat.S_IWUSR and not Path(nk).stat().st_mode & _stat.S_IWUSR
+    d.chmod(0o755)

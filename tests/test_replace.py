@@ -18,6 +18,8 @@ from ob_tools.core.cleanup import replace as rp
 from ob_tools.core.cleanup.objects import parse_objects
 from tests.test_cleanup_job import BG, FFMPEG, FFPROBE, H, N, W, _fake_sam, _rect, plate  # noqa: F401, F811 - fixture
 
+pytestmark = pytest.mark.skipif(not FFMPEG or not FFPROBE, reason="needs ffmpeg")
+
 # ------------------------------------------------------------------ limits
 
 

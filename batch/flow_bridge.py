@@ -29,10 +29,12 @@ import argparse
 import csv
 import json
 import os
+import stat
 import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -95,6 +97,13 @@ class FlowConfig:
     work_dir: str = "~/CSStudio/flow_runs"
     tasks_file: str = "tasks.json"
     batch_args: list[str] = field(default_factory=list)
+    # Kickoff (autopilot) projects. All off by default, so existing projects behave as before.
+    autopilot: bool = False  # a finished step (Pending Review) queues the next one without approval
+    autopilot_wait: list[str] = field(default_factory=lambda: ["replace_look"])  # batch tasks that still wait for approval
+    output_template: str = ""  # overrides tasks.json outputs; relative to the shot's plate folder
+    publish_outputs: bool = False  # copy each finished .../work/... version to .../publish/..., read-only; Flow points there
+    spend_cap_project: float = 0.0  # USD; 0 = no cap. Stops cloud steps once the ledger reaches it
+    spend_cap_field: str = "sg_cs_spend_cap"  # Shot field with a per-shot cap (USD); blank or 0 = none
 
     @property
     def work_path(self) -> Path:
@@ -311,9 +320,13 @@ class Flow:
         if self.dry_run or not path or not (self.cfg.create_versions or force):
             return "skipped"
         movie_field = "sg_uploaded_movie" if self.has("Version", "sg_uploaded_movie") else ""
+        nk_field = self.cfg.nuke_script_field if self.cfg.nuke_script_field and self.has(
+            "Version", self.cfg.nuke_script_field) else ""
         existing = self.sg.find_one("Version", [["entity", "is", shot], ["code", "is", code]],
-                                    ["id", *([movie_field] if movie_field else [])])
-        if existing:  # re-sending a report must not make a duplicate; just add a missing movie
+                                    ["id", *([movie_field] if movie_field else []), *([nk_field] if nk_field else [])])
+        if existing:  # re-sending a report must not make a duplicate; just add a missing movie / script
+            if nk_field and nuke_script and not existing.get(nk_field):
+                self.sg.update("Version", existing["id"], {nk_field: nuke_script})
             if movie_field and not existing.get(movie_field) and frames_on_disk(path)[2]:
                 self.last_proxy_problem = self.attach_proxy(existing["id"], path, colourspace)
             return "exists"
@@ -387,12 +400,34 @@ def mask_coverage(cfg: FlowConfig, command: str, output: str) -> dict[str, Any]:
     return json.loads(line[len("COVERAGE_RESULT "):])
 
 
+_NO_WRITE = ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+
+
+@contextmanager
+def writable(folder: Path):
+    """Open a read-only (published) folder for writing just for the block, then lock it again,
+    together with every file made in it meanwhile. A writable folder is left as it is."""
+    locked = folder.is_dir() and not folder.stat().st_mode & stat.S_IWUSR
+    before = set(folder.iterdir()) if locked else set()
+    if locked:
+        folder.chmod(folder.stat().st_mode | stat.S_IWUSR)
+    try:
+        yield
+    finally:
+        if locked:
+            for f in set(folder.iterdir()) - before:
+                if f.is_file():
+                    f.chmod(f.stat().st_mode & _NO_WRITE)
+            folder.chmod(folder.stat().st_mode & _NO_WRITE)
+
+
 def make_proxy_movie(cfg: FlowConfig, frames: str, colourspace: str = "") -> str:
     """Run make_proxy.py for an EXR sequence; returns the movie path."""
     cmd = [proxy_python(cfg), str(HERE / "make_proxy.py"), frames, "--fps", f"{cfg.proxy_fps:g}"]
     if colourspace and colourspace.lower() != "auto":
         cmd += ["--colourspace", colourspace]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4 * 3600)
+    with writable(Path(frames).parent):  # a read-only publish folder (Kickoff) is opened just for the movie
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4 * 3600)
     line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("PROXY_RESULT ")), "")
     if not line:
         raise BridgeError(f"make_proxy.py gave no result (exit {proc.returncode}): {proc.stderr.strip()[-300:]}")
@@ -442,6 +477,74 @@ def write_read_script(pattern: str, first: int, last: int, colourspace: str = ""
     except OSError:
         return ""
     return path
+
+
+def _nuke_seq(pattern: str) -> str:
+    """'####' / '%04d' / '@' sequence path in Nuke's %0Nd form."""
+    folder, base = os.path.split(pattern)
+    tokens = list(_FRAME_TOKEN.finditer(base))
+    if not tokens:
+        return pattern.replace(os.sep, "/")
+    m = tokens[-1]
+    pad = int(m.group(2)) if m.group(2) else len(m.group(1))
+    return os.path.join(folder, base[: m.start()] + f"%0{pad}d" + base[m.end():]).replace(os.sep, "/")
+
+
+def write_pickup_script(output: str, input_path: str, colourspace: str = "", label: str = "",
+                        reference: str = "") -> str:
+    """The artist pick-up script for a task whose workflow writes none (Denoise, Replacement Look):
+    the task's INPUT Read -> a WORK dot (the artist's own version goes here) -> a Write to the task's
+    next version folder, plus Griptape's result as a reference Read (`reference`, e.g. its publish
+    path). Written beside the output as <shot>_<task>.nk over the output's frame range, so an artist
+    can take the step over if Griptape's result isn't right; once their render is a Version approved
+    in Flow, the next step uses it. Returns the path, '' if it couldn't be made; an existing script
+    is left alone."""
+    first, last, count = frames_on_disk(output)
+    if not count:
+        return ""
+    folder, base = os.path.split(output)
+    m = list(_FRAME_TOKEN.finditer(base))
+    stem = (base[: m[-1].start()] if m else Path(base).stem).rstrip("._-") or "frames"
+    path = os.path.join(folder, f"{stem}.nk")
+    if os.path.exists(path):
+        return path
+    has_input = bool(input_path) and frames_on_disk(input_path)[2] > 0
+    cs = colourspace if colourspace and colourspace.lower() != "auto" else nks.exr_colorspace(
+        input_path if has_input else output)
+    s = nks.Script(first, last, *_display_size(input_path if has_input else output))
+    what = label or "this step"
+    out_nk = _nuke_seq(output)
+    write_to = nks.next_version(out_nk)
+    members = []
+    if has_input:
+        src = nks.read(s, "Read_INPUT", _nuke_seq(input_path), x=0, y=0, colorspace=cs or None,
+                       label="INPUT\n" + os.path.basename(os.path.dirname(input_path)))
+        members.append(src)
+    else:  # input gone: start from Griptape's result instead
+        src = nks.read(s, "Read_INPUT", reference or out_nk, x=0, y=0, colorspace=cs or None,
+                       label="INPUT (Griptape result)")
+        members.append(src)
+    work = nks.dot(s, "WORK", src, x=0, y=220, label="ARTIST WORK HERE")
+    wr = nks.write(s, f"Write_{tcl_task(stem)}", work, write_to, x=0, y=320, channels="all",
+                   colorspace=cs or None, label="renders to " + Path(write_to).parent.name)
+    s.backdrop(f"{what}: artist version", [*members, work, wr], nks.TEAL)
+    ref = nks.read(s, "Read_GRIPTAPE", _nuke_seq(reference or output), x=300, y=0, colorspace=cs or None,
+                   label="GRIPTAPE RESULT\n" + Path(reference or output).parent.name)
+    s.backdrop("Griptape result (reference)", [ref], nks.GREY)
+    s.sticky("README", f"{what}: Griptape's result is on the right for reference.\n"
+             "To do it by hand: put your work on the WORK dot, render the Write,\n"
+             "then publish the render as a Version in Flow and approve it.\n"
+             "The next step uses the approved Version.", x=600, y=0)
+    try:
+        Path(path).write_text(s.text(f"{what} pick-up"))
+    except OSError:
+        return ""
+    return path
+
+
+def tcl_task(stem: str) -> str:
+    """'pine01_001_0010_denoise' -> 'denoise' (the Write is named after the task)."""
+    return stem.rsplit("_", 1)[-1] if "_" in stem else stem
 
 
 def _display_size(pattern: str) -> tuple[int, int]:
@@ -664,7 +767,7 @@ def build_plan(flow: Flow, config: rb.Config, tasks: list[dict[str, Any]]) -> Pl
             "task_description": (t.get(cfg.task_description_field) or "").strip(),
             "notes": f"Flow task {t['id']}",
             "upstream_outputs": ";".join(elements),
-            f"{tid}_output": absolute_output(config.output_template(tid), shot_plate),
+            f"{tid}_output": absolute_output(cfg.output_template or config.output_template(tid), shot_plate),
         }
         jobs.append(Job(t["id"], t.get("content") or "", tid, shot, shot_entity, t["project"], row, remarks))
     return Plan(jobs, rejected, ignored)
@@ -696,6 +799,22 @@ def _needs_notes(config: rb.Config | None, task: dict[str, Any]) -> bool:
     return bool(tid) and "{task_description}" in json.dumps(config.tasks[tid].inputs)
 
 
+def _autopilot_waits(cfg: FlowConfig, config: rb.Config | None, task: dict[str, Any]) -> bool:
+    """Whether an autopilot project still needs a person's approval on this task (Replacement Look)."""
+    if config is None:
+        return True
+    tid = map_task(task, cfg, config)
+    return tid is None or tid in cfg.autopilot_wait
+
+
+def _passed(cfg: FlowConfig, config: rb.Config | None, task: dict[str, Any]) -> bool:
+    """An upstream task lets its downstream run: approved, skipped, or (autopilot) finished."""
+    status = task.get("sg_status_list")
+    if status in (*cfg.approved_statuses, *cfg.skip_statuses):
+        return True
+    return cfg.autopilot and status == cfg.statuses["done"] and not _autopilot_waits(cfg, config, task)
+
+
 def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
     """A task that has just been approved unlocks its downstream tasks: each one still waiting (wtg)
     whose upstream tasks are all approved is set to "queued". Returns the task ids queued.
@@ -710,6 +829,8 @@ def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
     approved: list[dict[str, Any]] = []
     for status in cfg.approved_statuses:
         approved += flow.tasks_with_status(status)
+    if cfg.autopilot:  # a finished step counts as passed, except the ones that must wait for a person
+        approved += [t for t in flow.tasks_with_status(cfg.statuses["done"]) if not _autopilot_waits(cfg, config, t)]
     seen_path = cfg.work_path / APPROVED_SEEN
     try:
         seen = set(json.loads(seen_path.read_text()))
@@ -721,6 +842,8 @@ def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
         seen_path.write_text(json.dumps(sorted(t["id"] for t in approved)))
     if not flow.dry_run:  # an approved run's masks become the coverage baseline for later runs
         for t in fresh:
+            if t.get("sg_status_list") not in cfg.approved_statuses:
+                continue  # autopilot pass, not a person's approval
             out = local_path(t.get(cfg.output_field))
             if out:
                 mask_coverage(cfg, "approve", out)
@@ -732,8 +855,7 @@ def queue_next(flow: Flow, config: rb.Config | None = None) -> list[int]:
     for did, d in down.items():
         if d.get("sg_status_list") != "wtg":
             continue
-        if not all(ups.get(u["id"], {}).get("sg_status_list") in (*cfg.approved_statuses, *cfg.skip_statuses)
-                   for u in d.get("upstream_tasks") or []):
+        if not all(_passed(cfg, config, ups.get(u["id"], {})) for u in d.get("upstream_tasks") or []):
             continue
         if _needs_notes(config, d) and not (d.get(cfg.task_description_field) or "").strip():
             print(f"Approved upstream, but {d.get('content')} (task {did}) has no Description (client notes): left waiting")
@@ -870,6 +992,13 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
             flow.warn(f"Task field '{cfg.cost_field}' doesn't exist; the cloud cost is only in the note and ledger")
     if r and r["status"] == "ok":
         out = r.get("output") or r.get("output_file", "")
+        nuke = nuke_script_of(r.get("files", ""))
+        if not nuke and cfg.write_nuke_script and not flow.dry_run:  # every step gets a pick-up script
+            nuke = write_pickup_script(out, job.row.get("plate_path", ""), job.row.get("colourspace", ""), label,
+                                       reference=published_path(out) if cfg.publish_outputs else out)
+        if cfg.publish_outputs and not flow.dry_run:
+            out = publish_output(out)
+            nuke = published_path(nuke) if nuke else nuke
         if not flow.dry_run:
             masks = mask_coverage(cfg, "record", out).get("summary")
             if masks:
@@ -880,7 +1009,7 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
         extra = {job.flow_task_id: fields} if fields else None
         flow.version(job.project, job.shot_entity, job.flow_task_id,
                      version_code(job.shot, job.batch_task, out, run_dir.name), out, body,
-                     nuke_script=nuke_script_of(r.get("files", "")), colourspace=job.row.get("colourspace", ""))
+                     nuke_script=nuke, colourspace=job.row.get("colourspace", ""))
         if flow.last_proxy_problem:
             body += f"\n\n{flow.last_proxy_problem}"
         flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} ready for review ({job.shot})", body,
@@ -890,6 +1019,77 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
     flow.note(job.project, job.shot_entity, job.flow_task_id, f"CS Studio: {label} failed ({job.shot})", body, run_cost)
     flow.set_status([job.flow_task_id], cfg.statuses["failed"], {job.flow_task_id: cost_extra} if cost_extra else None)
     return "failed"
+
+
+def _publish_target(out: str) -> tuple[Path, Path, Path] | None:
+    """(work version folder, publish version folder, path inside it) for a .../work/<shot>/<task>/v###/
+    path; None outside a work/ folder."""
+    if not out:
+        return None
+    path = Path(out)
+    parts = list(path.parts)
+    if "work" not in parts:
+        return None
+    i = len(parts) - 1 - parts[::-1].index("work")
+    version_dir = Path(*parts[: i + 4]) if len(parts) > i + 3 else path.parent
+    publish_dir = Path(*parts[:i], "publish", *parts[i + 1: i + 4])
+    return version_dir, publish_dir, path.relative_to(version_dir)
+
+
+def published_path(out: str) -> str:
+    """Where a work/ path lands once published (unchanged outside work/). Copies nothing."""
+    t = _publish_target(out)
+    return str(t[1] / t[2]) if t else out
+
+
+def publish_output(out: str) -> str:
+    """Copy a finished .../work/<shot>/<task>/v###/ folder to .../publish/<shot>/<task>/v###/, read-only,
+    and return the output path inside the publish copy (what Flow and downstream tasks then use).
+    Paths outside a work/ folder are returned unchanged."""
+    t = _publish_target(out)
+    if not t:
+        return out
+    version_dir, publish_dir, rel = t
+    from ob_tools.core.kickoff import workdir as kwd  # stdlib only
+
+    kwd.publish_version(version_dir, publish_dir)
+    return str(publish_dir / rel)
+
+
+def spent_usd(cfg: FlowConfig, project: str, shot: str | None = None) -> float:
+    """Ledger total for a project (and shot), in USD."""
+    path = cfg.work_path / cfg.cost_ledger if cfg.cost_ledger else None
+    if not path or not path.is_file():
+        return 0.0
+    total = 0.0
+    with path.open(newline="") as f:
+        for row in csv.DictReader(f):
+            if str(row.get("project")) != str(project) or (shot and row.get("shot") != shot):
+                continue
+            try:
+                total += float(row.get("usd") or 0)
+            except ValueError:
+                pass
+    return round(total, 4)
+
+
+CLOUD_TASKS = ("cleanup", "replace_look", "replace")  # batch tasks that spend Griptape Cloud credits
+
+
+def over_cap(flow: Flow, job: "Job") -> str:
+    """Why a cloud job must not start because a spend cap is reached; '' when it may."""
+    cfg = flow.cfg
+    if job.batch_task not in CLOUD_TASKS:
+        return ""
+    project = job.project.get("name", job.project.get("id", ""))
+    if cfg.spend_cap_project and spent_usd(cfg, project) >= cfg.spend_cap_project:
+        return f"project spend cap ${cfg.spend_cap_project:.2f} reached (${spent_usd(cfg, project):.2f} spent)"
+    if cfg.spend_cap_field and flow.has("Shot", cfg.spend_cap_field):
+        shot = flow.sg.find_one("Shot", [["id", "is", job.shot_entity["id"]]], [cfg.spend_cap_field]) or {}
+        cap = float(shot.get(cfg.spend_cap_field) or 0)
+        if cap and spent_usd(cfg, project, job.shot) >= cap:
+            return f"shot spend cap ${cap:.2f} reached (${spent_usd(cfg, project, job.shot):.2f} spent)"
+    return ""
 
 
 # --------------------------------------------------------------------------- commands
@@ -948,6 +1148,11 @@ def cmd_run(cfg: FlowConfig, flow: Flow, extra_args: list[str]) -> int:
         print("Nothing queued.")
         return 0
     plan = build_plan(flow, config, tasks)
+    capped = [(j, why) for j in plan.jobs if (why := over_cap(flow, j))]
+    for j, why in capped:
+        plan.jobs.remove(j)
+        t = next(x for x in tasks if x["id"] == j.flow_task_id)
+        plan.rejected.append((t, f"not started: {why}"))
     for t, why in plan.ignored:
         print(f"ignoring {t.get('entity.Shot.code')} / {t.get('content')}: {why}")
     for t, why in plan.rejected:
@@ -1035,9 +1240,15 @@ def cmd_version(cfg: FlowConfig, flow: Flow, works: list[Path]) -> int:
         out = r.get("output") or r.get("output_file", "")
         label = config.tasks[job.batch_task].label
         code = version_code(job.shot, job.batch_task, out, run_dir.name)
+        nuke = nuke_script_of(r.get("files", ""))
+        if cfg.publish_outputs and frames_on_disk(published_path(out))[2]:  # Flow points at the publish copy
+            out, nuke = published_path(out), published_path(nuke) if nuke else nuke
+        if not nuke and cfg.write_nuke_script and not flow.dry_run:
+            with writable(Path(out).parent):
+                nuke = write_pickup_script(out, job.row.get("plate_path", ""), job.row.get("colourspace", ""), label)
         what = flow.version(job.project, job.shot_entity, job.flow_task_id, code, out,
                             f"CS Studio run {run_dir.name}\n\n{describe(r, label)}",
-                            nuke_script=nuke_script_of(r.get("files", "")), force=True,
+                            nuke_script=nuke, force=True,
                             colourspace=job.row.get("colourspace", ""))
         print(f"{job.shot} / {job.flow_task_name}: Version {code} {what if not flow.dry_run else '(dry run)'}")
         if flow.last_proxy_problem:

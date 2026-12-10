@@ -245,6 +245,13 @@ def read_reply(text: str) -> tuple[str, list[str]]:
         name = re.sub(r"[^a-z0-9]+", "_", m[1].strip().lower()).strip("_")
         prompt = m[2].strip().strip("\"'").rstrip(".").strip()
         if name and prompt:
+            line_out = f"{name}: {prompt}"
+            if line_out in objects:
+                continue  # the agent repeated itself
+            base, n = name, 2
+            while any(o.split(":", 1)[0] == name for o in objects):
+                name = f"{base}_{n}"  # the agent gave two objects one name: keep both
+                n += 1
             objects.append(f"{name}: {prompt}")
     if not objects:
         why = f" It skipped: {'; '.join(skipped)}." if skipped else ""

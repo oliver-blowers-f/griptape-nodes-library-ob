@@ -1,0 +1,163 @@
+"""Build a Kickoff project in Flow: Project (copied from a template), Sequences, Shots, Tasks.
+
+Every step finds before it creates, so running it again only adds what is missing. `dry_run`
+lists what would be made and changes nothing. Works with a shotgun_api3.Shotgun connection (or a
+test fake with find / find_one / create / update).
+
+The new Project copies its pages, task templates, statuses and field layout from the template
+project (`layout_project`). The Flow API can't lay out pages, so the pages Oliver wants on every
+project (CS Studio Shots, Review, CS Studio Costs) live on the template.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from ob_tools.core.kickoff import plan as kp
+
+SHOT_FIELDS = {
+    "plate": "sg_cs_plate_path",
+    "colourspace": "sg_cs_colourspace",
+    "first": "sg_head_in",
+    "last": "sg_tail_out",
+    "cap": "sg_cs_spend_cap",
+}
+
+
+class ProvisionError(RuntimeError):
+    pass
+
+
+@dataclass
+class Provisioner:
+    sg: Any
+    dry_run: bool = False
+    actions: list[str] = field(default_factory=list)
+    _fields: dict[str, set[str]] = field(default_factory=dict)
+    _steps: dict[str, dict[str, Any]] | None = None
+    _next_fake_id: int = -1
+
+    # ---- helpers
+    def has(self, entity: str, name: str) -> bool:
+        if entity not in self._fields:
+            self._fields[entity] = set(self.sg.schema_field_read(entity))
+        return name in self._fields[entity]
+
+    def _create(self, entity: str, data: dict[str, Any], label: str) -> dict[str, Any]:
+        self.actions.append(f"create {entity} {label}")
+        if self.dry_run:
+            self._next_fake_id -= 1
+            return {"type": entity, "id": self._next_fake_id, **data}
+        made = self.sg.create(entity, data)
+        return {"type": entity, "id": made["id"]}
+
+    def _update(self, entity: str, eid: int, data: dict[str, Any], label: str) -> None:
+        if not data:
+            return
+        self.actions.append(f"update {entity} {label}: {', '.join(sorted(data))}")
+        if not self.dry_run and eid > 0:
+            self.sg.update(entity, eid, data)
+
+    def steps(self) -> dict[str, dict[str, Any]]:
+        if self._steps is None:
+            found = self.sg.find("Step", [["entity_type", "is", "Shot"]], ["code", "short_name"])
+            self._steps = {}
+            for s in found:
+                for key in (s.get("code"), s.get("short_name")):
+                    if key:
+                        self._steps[key.lower()] = {"type": "Step", "id": s["id"]}
+        return self._steps
+
+    # ---- project
+    def project(self, name: str, template: str = "") -> dict[str, Any]:
+        """Find the project by name, or create it from the template project."""
+        found = self.sg.find_one("Project", [["name", "is", name]], ["name"])
+        if found:
+            self.actions.append(f"found Project {name}")
+            return {"type": "Project", "id": found["id"], "name": name}
+        data: dict[str, Any] = {"name": name}
+        if template:
+            tpl = self.sg.find_one("Project", [["name", "is", template]], ["name"])
+            if not tpl:
+                raise ProvisionError(f"template project '{template}' not found in Flow")
+            data["layout_project"] = {"type": "Project", "id": tpl["id"]}
+        made = self._create("Project", data, f"{name}" + (f" (from {template})" if template else ""))
+        return {"type": "Project", "id": made["id"], "name": name}
+
+    def sequence(self, project: dict[str, Any], code: str, description: str = "") -> dict[str, Any]:
+        found = self.sg.find_one("Sequence", [["project", "is", _ref(project)], ["code", "is", code]], ["code"])
+        if found:
+            return {"type": "Sequence", "id": found["id"]}
+        return self._create("Sequence", {"project": _ref(project), "code": code, "description": description}, code)
+
+    def shot(self, project: dict[str, Any], sequence: dict[str, Any], code: str, values: dict[str, Any],
+             description: str = "") -> dict[str, Any]:
+        """Find or create the Shot and set its CS Studio fields (only fields the site has)."""
+        data = {SHOT_FIELDS[k]: v for k, v in values.items() if v not in (None, "") and self.has("Shot", SHOT_FIELDS[k])}
+        found = self.sg.find_one("Shot", [["project", "is", _ref(project)], ["code", "is", code]], ["code"])
+        if found:
+            self._update("Shot", found["id"], data, code)
+            return {"type": "Shot", "id": found["id"], "code": code}
+        base = {"project": _ref(project), "code": code, "sg_sequence": _ref(sequence), "description": description}
+        made = self._create("Shot", {**base, **data}, code)
+        return {"type": "Shot", "id": made["id"], "code": code}
+
+    def tasks(self, project: dict[str, Any], shot: dict[str, Any], wanted: list[dict[str, Any]],
+              description_field: str = "sg_description") -> dict[str, dict[str, Any]]:
+        """Find or create the shot's tasks, then link each to its upstream tasks. Returns name -> Task."""
+        existing = {t["content"]: t for t in self.sg.find(
+            "Task", [["entity", "is", _ref(shot)]], ["content", "upstream_tasks", "sg_status_list"])} if shot["id"] > 0 else {}
+        made: dict[str, dict[str, Any]] = {}
+        steps = self.steps()
+        for w in wanted:
+            name = w["name"]
+            if name in existing:
+                made[name] = {"type": "Task", "id": existing[name]["id"]}
+                continue
+            data: dict[str, Any] = {"project": _ref(project), "entity": _ref(shot), "content": name,
+                                    "sg_status_list": w.get("status", "wtg")}
+            step = steps.get((w.get("step") or "").lower())
+            if step:
+                data["step"] = step
+            elif w.get("step"):
+                self.actions.append(f"note: no Flow pipeline step '{w['step']}' (task {name} made without one)")
+            desc = w.get(description_field, "")
+            if desc and self.has("Task", description_field):
+                data[description_field] = desc
+            made[name] = self._create("Task", data, f"{shot.get('code', '')} / {name}")
+        for w in wanted:
+            ups = [made[u] for u in w.get("upstream", []) if u in made]
+            if ups and w["name"] not in existing:
+                self._update("Task", made[w["name"]]["id"], {"upstream_tasks": [_ref(u) for u in ups]},
+                             f"{shot.get('code', '')} / {w['name']} after {', '.join(w.get('upstream', []))}")
+        return made
+
+
+def _ref(e: dict[str, Any]) -> dict[str, Any]:
+    return {"type": e["type"], "id": e["id"]}
+
+
+def provision(sg: Any, project_name: str, template: str, shots: list[dict[str, Any]], plans: dict[str, kp.Plan],
+              dry_run: bool = False, description_field: str = "sg_description") -> tuple[dict[str, Any], list[str]]:
+    """Make the whole project. `shots` are project.json shot records (shot, scene, plate, first/last,
+    colourspace, brief, spend_cap_shot). Only shots with an approved plan get tasks.
+    Returns (project, actions)."""
+    p = Provisioner(sg, dry_run=dry_run)
+    project = p.project(project_name, template)
+    seqs: dict[str, dict[str, Any]] = {}
+    for s in shots:
+        plan = plans.get(s["shot"])
+        if plan is None or not plan.approved:
+            p.actions.append(f"skip {s['shot']}: plan not approved")
+            continue
+        scene = s.get("scene") or "001"
+        seq_code = s["shot"].rsplit("_", 1)[0]
+        if seq_code not in seqs:
+            seqs[seq_code] = p.sequence(project, seq_code, f"Scene {scene}")
+        shot = p.shot(project, seqs[seq_code], s["shot"], {
+            "plate": s.get("plate"), "colourspace": s.get("colourspace") or "auto",
+            "first": s.get("first_frame"), "last": s.get("last_frame"), "cap": s.get("spend_cap_shot"),
+        }, description=s.get("brief", ""))
+        p.tasks(project, shot, kp.flow_tasks(plan, description_field), description_field)
+    return project, p.actions

@@ -4,7 +4,7 @@
   "metadata": {
     "author": "Oliver",
     "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML, and automated multi-object cleanup (text-prompted video masks + a video edit model) to a layered EXR and Nuke script",
-    "library_version": "0.8.1",
+    "library_version": "0.9.1",
     "engine_version": "0.106.0",
     "tags": [
       "EXR",
@@ -278,6 +278,94 @@
         "icon": "layers",
         "group": "cleanup"
       }
+    },
+    {
+      "class_name": "KickoffProject",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Read the shot CSV, set up the working directory (publish/work), copy the plates in (10 test frames by default) and seed the memory",
+        "display_name": "Kickoff Project",
+        "icon": "folder-plus",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffShotBrief",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "For one shot: a contact sheet of the plate and the planner's prompt (brief, elements, studio and show memory)",
+        "display_name": "Kickoff Shot Brief",
+        "icon": "clapperboard",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffWritePlan",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Check the planner's reply and save the shot's plan (tasks, object lines, missing workflows)",
+        "display_name": "Kickoff Write Plan",
+        "icon": "list-checks",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffReviewPlans",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "All shot plans as one table; tick approve to release them to Flow. Writes build specs for missing workflows",
+        "display_name": "Kickoff Review Plans",
+        "icon": "clipboard-check",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffProvisionFlow",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Make the Flow project from the CS Studio Template (pages included), sequences, shots and each approved plan's tasks",
+        "display_name": "Kickoff Provision Flow",
+        "icon": "cloud-upload",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffStartBridge",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Start or stop the project's Flow bridge, which runs Denoise, Lens, task(s) and Compositing per shot on autopilot",
+        "display_name": "Kickoff Start Bridge",
+        "icon": "play",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffProgress",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Task status per shot from Flow, and the cost so far",
+        "display_name": "Kickoff Progress",
+        "icon": "activity",
+        "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "KickoffObserve",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Add one observation to the show's or the studio's memory",
+        "display_name": "Kickoff Observe",
+        "icon": "notebook-pen",
+        "group": "kickoff"
+      }
     }
   ],
   "workflows": [
@@ -294,6 +382,16 @@
       "name": "ShuffleWidget",
       "path": "widgets/ShuffleWidget.js",
       "description": "Nuke Shuffle2-style channel wiring editor for EXR Shuffle"
+    },
+    {
+      "name": "KickoffPlansWidget",
+      "path": "widgets/KickoffPlansWidget.js",
+      "description": "Plan review cards for Kickoff Review Plans: tasks per shot, object lines, approvals"
+    },
+    {
+      "name": "ShotCsvWidget",
+      "path": "widgets/ShotCsvWidget.js",
+      "description": "Shot CSV table editor for Kickoff Project, with live shot names and plate checks"
     }
   ]
 }
