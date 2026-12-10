@@ -33,6 +33,8 @@ import OpenEXR
 
 from ob_tools.core import nukescript as nks
 from ob_tools.core import regrain as rg
+from ob_tools.core.cleanup import masks as mk
+from ob_tools.core.cleanup import media
 from ob_tools.core.cleanup.combine import ELEMENTS_ATTR, PREMULT_ATTR, element_names
 from ob_tools.core.paths import frame_path
 from ob_tools.core.reference import frames_on_disk
@@ -65,6 +67,43 @@ class Plan:
     @property
     def stmap(self) -> str:
         return self.frames[0].stmap if self.frames else ""
+
+
+@dataclass
+class LimitMask:
+    """A mask video that limits the comp to where it is white (e.g. SAM 3's masks): outside it the
+    result is the denoised plate, so the regrain keeps the original plate there. Frame i of the video
+    goes with the i-th frame of the comp; past its end the last frame is used."""
+
+    path: str = ""
+    ffmpeg: str = ""
+    grow: int = 0  # pixels
+    softness: int = 0  # pixels
+    frames: np.ndarray | None = None  # (n, h, w) uint8; read from `path` at the plate's size on first use
+
+    def frame(self, index: int, shape: tuple[int, int]) -> np.ndarray:
+        """The (grown, softened) mask for the index-th comp frame, 0-1 float at `shape` (h, w)."""
+        if self.frames is None or self.frames.shape[1:] != tuple(shape):
+            if not (self.path and self.ffmpeg):
+                raise CompError("The mask has no frames at the plate's size and no video to read them from.")
+            h, w = shape
+            got = [
+                (np.clip(f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+                for f in media.read_frames(self.ffmpeg, self.path, w, h, gray=True)
+            ]
+            if not got:
+                raise CompError(f"No frames in the mask video {Path(self.path).name}.")
+            self.frames = np.stack(got)
+        m = self.frames[min(index, len(self.frames) - 1)].astype(np.float32) / 255.0
+        if self.grow > 0:
+            m = mk.dilate_round(m, self.grow).astype(np.float32)
+        if self.softness > 0:
+            m = mk.feather(m, self.softness)
+        return m
+
+    @property
+    def count(self) -> int:
+        return 0 if self.frames is None else len(self.frames)
 
 
 def _header(path: str) -> dict:
@@ -290,6 +329,7 @@ def run(  # noqa: PLR0913, PLR0915
     box_override: str = "",
     cell_size: int = rg.CELL_SIZE,
     keep_plate: bool = True,
+    limit: LimitMask | None = None,
     pixel_type: str = "HALF",
     progress=None,  # noqa: ANN001 - callable(done, total, text) or None
 ) -> Result:
@@ -299,13 +339,24 @@ def run(  # noqa: PLR0913, PLR0915
     notes: list[str] = []
     n = len(p.frames)
     grain = all(f.degrained for f in p.frames)
+    index = {fs.number: i for i, fs in enumerate(p.frames)}
+
+    def comp_of(fs: FrameSources) -> tuple[dict, np.ndarray, dict[str, np.ndarray], np.ndarray | None]:
+        """(plate header, comp RGB, element layers, limit mask or None), the comp limited to the mask."""
+        plate_h, image, _, layers = comp_frame(fs, p, redistort)
+        if limit is None:
+            return plate_h, image, layers, None
+        m = limit.frame(index[fs.number], image.shape[:2])
+        base = rgb(read_exr(fs.degrained or fs.plate)[1])
+        return plate_h, (image * m[..., None] + base * (1.0 - m[..., None])).astype(np.float32), layers, m
+
     response, box, sample_frame, sample_grain, curves = None, None, None, None, None
     if grain:
         picks = rg.sample_frames(n)
         plates, degr, masks, numbers = [], [], [], []
         for k, idx in enumerate(picks):
             fs = p.frames[idx]
-            _, comp, _, _ = comp_frame(fs, p, redistort)
+            _, comp, _, _ = comp_of(fs)
             d = rgb(read_exr(fs.degrained)[1])
             plates.append(rgb(read_exr(fs.plate)[1]))
             degr.append(d)
@@ -314,7 +365,17 @@ def run(  # noqa: PLR0913, PLR0915
             if progress:
                 progress(k + 1, len(picks) + n, f"analysing grain, frame {fs.number}")
         steps = len(picks)
-        response = rg.analyse(plates, degr, masks)
+        clean = float(np.mean([(m < 0.01).mean() for m in masks]))  # noqa: PLR2004
+        try:
+            response = rg.analyse(plates, degr, masks)
+        except rg.RegrainError:
+            # The comp changes (almost) the whole frame, e.g. a regenerated or regraded plate. The
+            # grain is a property of the plate (plate - degrained), so measure it everywhere instead.
+            response = rg.analyse(plates, degr, None)
+            notes.append(
+                f"the comp changes almost the whole frame ({100 * clean:.1f}% untouched), so the grain was "
+                "measured on the whole plate and scattered grain is laid over all of it"
+            )
         notes.append(response.describe() + f" (from {len(picks)} frames)")
         curves = _dasgrain_curves(plates, degr, p.frames[0].plate)
         height = degr[0].shape[0]
@@ -325,7 +386,12 @@ def run(  # noqa: PLR0913, PLR0915
             sample_frame = f_ if f_ in [f.number for f in p.frames] else numbers[len(numbers) // 2]
             notes.append(f"grain sample box {x} {y} {r} {t} (Nuke) at frame {sample_frame}, from the task description")
         else:
-            box, sample_frame, score = rg.find_sample_box(degr, masks, numbers)
+            try:
+                box, sample_frame, score = rg.find_sample_box(degr, masks, numbers)
+            except rg.RegrainError:
+                # No box clear of the changes: the plate's own grain is still clean, so take the flattest box anywhere.
+                box, sample_frame, score = rg.find_sample_box(degr, [np.zeros_like(m) for m in masks], numbers)
+                notes.append("no sample box clear of the changes, so the flattest area of the plate was used")
             x0, y0, x1, y1 = box
             notes.append(
                 f"grain sample box {x0} {height - y1} {x1} {height - y0} (Nuke, y up) at frame {sample_frame}, "
@@ -342,7 +408,7 @@ def run(  # noqa: PLR0913, PLR0915
         notes.append("no denoised plate, so no grain was taken out and none is put back")
     changed = 0.0
     for k, fs in enumerate(p.frames):
-        plate_h, comp, _, layers = comp_frame(fs, p, redistort)
+        plate_h, comp, layers, limit_mask = comp_of(fs)
         plate_rgb = rgb(read_exr(fs.plate)[1])
         if grain:
             d = rgb(read_exr(fs.degrained)[1])
@@ -359,6 +425,8 @@ def run(  # noqa: PLR0913, PLR0915
         ch |= {f"PLATE.{c}": plate_rgb[..., i] for i, c in enumerate("RGB")}
         ch |= {f"GRAIN.{c}": added[..., i] for i, c in enumerate("RGB")}
         ch["REGRAIN.mask"] = mask
+        if limit_mask is not None:
+            ch["LIMIT.mask"] = limit_mask
         for label, rgba in layers.items():
             ch |= {f"{label}.{c}": rgba[..., i] for i, c in enumerate("RGBA")}
         hdr = dict(_header(fs.plate))
@@ -370,10 +438,16 @@ def run(  # noqa: PLR0913, PLR0915
         _write(Path(frame_path(output_pattern, fs.number)), hdr, ch, pixel_type)
         if progress:
             progress(steps + k + 1, steps + n, f"frame {fs.number}")
+    if limit is not None:
+        notes.append(
+            f"limited to the mask {Path(limit.path).name or '(given)'} (grown {limit.grow}px, softened "
+            f"{limit.softness}px; {limit.count} mask frames for {n} comp frames)"
+        )
     notes.append(f"{n} frames; the comp changed up to {100 * changed:.1f}% of a frame")
     script = write_nuke_script(
-        p, output_pattern, shot=shot, box=box, sample_frame=sample_frame, curves=curves, cell_size=cell_size
-    )
+        p, output_pattern, shot=shot, box=box, sample_frame=sample_frame, curves=curves, cell_size=cell_size,
+        limit=limit,
+    )  # fmt: skip
     record = {"plan": asdict(p), "output": output_pattern, "notes": notes, "box": box, "sample_frame": sample_frame}
     (Path(output_pattern).parent / "comp.json").write_text(json.dumps(record, indent=2, default=str))
     nuke_box = ""
@@ -414,6 +488,7 @@ def write_nuke_script(  # noqa: PLR0913, PLR0915
     curves: list[list[tuple[float, float]]] | None = None,
     cell_size: int = rg.CELL_SIZE,
     dasgrain: str | None = None,
+    limit: LimitMask | None = None,
 ) -> str:
     """The comp as a Nuke script, laid out as a compositor's recomp: each element Shuffled out,
     Premulted and merged (A over B), redistorted, over the denoised plate (elements as A), the
@@ -487,6 +562,21 @@ def write_nuke_script(  # noqa: PLR0913, PLR0915
         a = nks.dot(s, "Dot_elements_out", comp_in, x=0, y=ym + 7, label="ELEMENTS")
         comp = nks.merge_over(s, "Elements_over_Denoised", den_dot, a, x=xd, y=ym, label="elements over the denoised plate")
         merge_nodes = [a, comp]
+    if limit is not None:  # the comp only where the mask is white, the denoised plate elsewhere
+        mask_knobs: dict[str, object] = {"file": nks.q(nks.nuke_path(limit.path)), "raw": True,
+                                         "frame_mode": nks.q("start at"), "frame": first}  # fmt: skip
+        if limit.count:
+            mask_knobs |= {"first": 1, "last": limit.count, "origfirst": 1, "origlast": limit.count, "origset": True}
+        mread = s.node("Read", "Mask", [], x=xd - col, y=ym - 60, label="limit mask (white = keep the comp)",
+                       **mask_knobs)  # fmt: skip
+        mnode = mread
+        if limit.grow > 0:
+            mnode = s.node("Dilate", "Mask_grow", [mnode], x=xd - col, y=ym + 20, channels="rgb", size=limit.grow)
+        if limit.softness > 0:
+            mnode = s.node("Blur", "Mask_soften", [mnode], x=xd - col, y=ym + 60, channels="rgb", size=limit.softness)
+        comp = s.node("Keymix", "Limit_to_mask", [den_dot, comp, mnode], x=xd, y=ym + 100,
+                      maskChannel="rgba.red", label="comp only inside the mask")  # fmt: skip
+        merge_nodes += [m for m in (mread, mnode, comp) if m not in merge_nodes]
     reg_nodes, notes = [], []
     if fs0.degrained:
         den_dot2 = nks.dot(s, "Dot_denoised_mask", den_dot, x=xm, y=ym - 120)

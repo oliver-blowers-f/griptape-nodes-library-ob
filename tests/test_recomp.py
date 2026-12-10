@@ -221,6 +221,77 @@ def test_finished_comp_is_regrained_from_separate_plate_and_denoise(tmp_path: Pa
         recomp.plan([], comp=str(tmp_path / "nuke" / "sh_comp.####.exr"))
 
 
+def test_a_comp_that_changes_the_whole_frame_is_regrained_all_over(tmp_path: Path):
+    """A regraded or regenerated plate leaves nothing untouched: the grain is measured on the whole
+    plate instead and scattered grain is laid over the whole frame, rather than failing."""
+    _, plates, degrs = _shot(tmp_path, lens=False)
+    for n in FRAMES:
+        _write(tmp_path / "graded" / f"sh_comp.{n}.exr", _rgb("", degrs[n] * 1.25 + 0.02))
+    out = str(tmp_path / "regrain" / "sh_regrain.####.exr")
+    res = recomp.run(
+        [],
+        out,
+        plate=str(tmp_path / "plate" / "sh.####.exr"),
+        denoised=str(tmp_path / "denoise" / "sh_denoise.####.exr"),
+        comp=str(tmp_path / "graded" / "sh_comp.####.exr"),
+        pixel_type="FLOAT",
+    )
+    assert res.frames == len(FRAMES) and res.grain_box
+    assert any("whole plate" in note for note in res.notes)
+    for n in FRAMES:
+        ch = _read(out.replace("####", str(n)))
+        comp = degrs[n] * 1.25 + 0.02
+        assert (ch["REGRAIN.mask"] > 0.99).mean() > 0.95
+        added = np.abs(recomp.rgb(ch) - comp).mean()
+        plate_grain = np.abs(plates[n] - degrs[n]).mean()
+        assert plate_grain < added < 2 * plate_grain  # plate-strength grain, a little stronger on the brighter comp
+
+
+def test_a_mask_limits_a_finished_comp_to_where_it_is_white(tmp_path: Path):
+    """A comp that changed the whole frame (e.g. a video edit model), limited by a SAM mask: outside the
+    mask the result is the original plate exactly, inside it the comp (regrained)."""
+    _, plates, degrs = _shot(tmp_path, lens=False)
+    for n in FRAMES:
+        _write(tmp_path / "edit" / f"sh_edit.{n}.exr", _rgb("", degrs[n] * 1.25 + 0.02))
+    mask = np.zeros((len(FRAMES), H, W), np.uint8)
+    mask[:, BOX[0], BOX[1]] = 255
+    out = str(tmp_path / "limited" / "sh_limited.####.exr")
+    res = recomp.run(
+        [],
+        out,
+        plate=str(tmp_path / "plate" / "sh.####.exr"),
+        denoised=str(tmp_path / "denoise" / "sh_denoise.####.exr"),
+        comp=str(tmp_path / "edit" / "sh_edit.####.exr"),
+        pixel_type="FLOAT",
+        limit=recomp.LimitMask(path=str(tmp_path / "mask.mp4"), frames=mask),
+    )
+    assert res.frames == len(FRAMES)
+    assert not any("whole plate" in note for note in res.notes)  # the grain is measured outside the mask
+    assert any("limited to the mask" in note for note in res.notes)
+    for n in FRAMES:
+        ch = _read(out.replace("####", str(n)))
+        img, inside = recomp.rgb(ch), np.zeros((H, W), bool)
+        inside[BOX] = True
+        far = ch["REGRAIN.mask"] == 0  # the regrain blends a few pixels past the mask's edge
+        assert far.mean() > 0.9 and not far[BOX].any()
+        assert np.array_equal(img[far], plates[n][far])
+        edit = degrs[n] * 1.25 + 0.02
+        assert np.abs(img[BOX][10:-10, 10:-10] - edit[BOX][10:-10, 10:-10]).mean() < 0.1
+        assert np.array_equal(ch["LIMIT.mask"] > 0.5, inside)
+    script = Path(res.nuke_script).read_text()
+    assert "Keymix" in script and "mask.mp4" in script
+
+
+def test_a_mask_is_grown_and_softened(tmp_path: Path):
+    m = np.zeros((1, 64, 64), np.uint8)
+    m[0, 30:34, 30:34] = 255
+    lm = recomp.LimitMask(frames=m, grow=4, softness=4)
+    got = lm.frame(0, (64, 64))
+    assert got[32, 32] == pytest.approx(1.0) and got[32, 26] > 0.3 and got[32, 10] == 0
+    assert 0 < got[32, 25] < 1  # a soft edge
+    assert lm.frame(5, (64, 64)).shape == (64, 64)  # past the end: the last frame
+
+
 def test_plate_and_denoise_inputs_override_the_headers(tmp_path: Path):
     pattern, _, _ = _shot(tmp_path, lens=False)
     other = tmp_path / "denoise_v2"

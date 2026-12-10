@@ -14,16 +14,18 @@ import logging
 import re
 from typing import Any
 
+from griptape_nodes.exe_types.core_types import ParameterGroup, ParameterMode
 from griptape_nodes.exe_types.param_types.parameter_bool import ParameterBool
 from griptape_nodes.exe_types.param_types.parameter_int import ParameterInt
 from griptape_nodes.exe_types.param_types.parameter_string import ParameterString
+from griptape_nodes.exe_types.param_types.parameter_video import ParameterVideo
 from griptape_nodes.traits.options import Options
 from griptape_nodes.utils.async_utils import to_thread
 
 from ob_tools.core import recomp
 from ob_tools.core import regrain as rg
 from ob_tools.core.paths import coerce_path
-from ob_tools.nodes.cleanup import _IN, _OUT, _CleanupNode
+from ob_tools.nodes.cleanup import _IN, _OUT, _CleanupNode, _ffmpeg, _local_file
 
 logger = logging.getLogger("griptape_nodes")
 
@@ -99,6 +101,33 @@ class CompRegrain(_CleanupNode):
             )
         )
         self.add_parameter(
+            ParameterVideo(
+                name="mask",
+                tooltip="Optional: a mask video (white = change, e.g. Video Mask (SAM 3)'s masks) that limits the comp "
+                "to where it is white. Outside it the original plate is kept. Frame 1 of the mask is the comp's "
+                "first frame.",
+                allowed_modes={ParameterMode.INPUT},
+            )
+        )
+        with ParameterGroup(name="Mask", ui_options={"collapsed": True}) as group:
+            ParameterInt(
+                name="mask_grow",
+                default_value=8,
+                min_val=0,
+                max_val=200,
+                tooltip="Grow the mask by this many pixels, so the change covers the object's edge.",
+                allowed_modes=_IN,
+            )
+            ParameterInt(
+                name="mask_softness",
+                default_value=12,
+                min_val=0,
+                max_val=200,
+                tooltip="Soften the mask's edge over about this many pixels.",
+                allowed_modes=_IN,
+            )
+        self.add_node_element(group)
+        self.add_parameter(
             ParameterString(
                 name="pixel_type",
                 default_value="HALF",
@@ -135,6 +164,17 @@ class CompRegrain(_CleanupNode):
         try:
             if not out:
                 raise recomp.CompError("No output_file. Give an EXR #### pattern to write the comp to.")
+            limit = None
+            mask_value = self.get_parameter_value("mask")
+            if mask_value:
+                mask_path = await to_thread(_local_file, mask_value)
+                ffmpeg, _ = await to_thread(_ffmpeg)
+                limit = recomp.LimitMask(
+                    path=mask_path,
+                    ffmpeg=ffmpeg,
+                    grow=int(self.get_parameter_value("mask_grow") or 0),
+                    softness=int(self.get_parameter_value("mask_softness") or 0),
+                )
             result = await to_thread(
                 recomp.run,
                 elements,
@@ -146,6 +186,7 @@ class CompRegrain(_CleanupNode):
                 box_override=self._str("task_description"),
                 cell_size=int(self.get_parameter_value("cell_size") or rg.CELL_SIZE),
                 keep_plate=bool(self.get_parameter_value("keep_plate")),
+                limit=limit,
                 pixel_type=self._str("pixel_type") or "HALF",
                 progress=progress,
             )
