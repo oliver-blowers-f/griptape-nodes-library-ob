@@ -192,8 +192,8 @@ def test_read_plan_missing_workflows_and_moderation():
     assert p.confidence == "medium"
     ft = kp.flow_tasks(p)
     names = [t["name"] for t in ft]
-    assert names[:4] == ["Denoise", "Lens", "Cleanup", "Compositing"]
-    assert ft[3]["upstream"] == ["Cleanup"] and ft[0]["status"] == "csq"
+    assert names[:5] == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
+    assert ft[4]["upstream"] == ["Cleanup Paint"] and ft[0]["status"] == "csq"
     assert {"Key", "Sky Replace"} <= set(names)
 
 
@@ -284,10 +284,10 @@ def test_provision_builds_project_from_template_and_reruns_cleanly():
     shot = sg.db["Shot"][0]
     assert shot["sg_cs_plate_path"] == "/w/publish/p.####.exr" and shot["sg_head_in"] == 1001
     tasks = {t["content"]: t for t in sg.db["Task"]}
-    assert list(tasks) == ["Denoise", "Lens", "Cleanup", "Compositing"]
+    assert list(tasks) == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
     assert tasks["Denoise"]["sg_status_list"] == "csq" and tasks["Lens"]["sg_status_list"] == "wtg"
-    assert tasks["Cleanup"]["sg_description"] == "sign: red sign"
-    assert tasks["Compositing"]["upstream_tasks"] == [{"type": "Task", "id": tasks["Cleanup"]["id"]}]
+    assert tasks["Cleanup Look"]["sg_description"].startswith("sign: red sign | remove the red sign")
+    assert tasks["Compositing"]["upstream_tasks"] == [{"type": "Task", "id": tasks["Cleanup Paint"]["id"]}]
     assert "step" not in tasks["Compositing"] or tasks["Compositing"]["step"]["id"] == 4
     before = (len(sg.db["Task"]), len(sg.db["Shot"]), len(sg.db["Project"]))
     _, again = kpv.provision(sg, "Demo", "CS Studio Template", shots, plans)
@@ -379,7 +379,7 @@ def test_kickoff_flow_provision_needs_approval_then_builds(tmp_path, capsys):
     assert kf.main(["--config", str(base), "provision", "--workdir", str(wd.root)], sg=sg) == 0
     reply = json.loads(capsys.readouterr().out)
     assert reply["ok"] and reply["project"]["name"] == "Demo"
-    assert [t["content"] for t in sg.db["Task"]] == ["Denoise", "Lens", "Cleanup", "Compositing"]
+    assert [t["content"] for t in sg.db["Task"]] == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
     assert wd.read_project()["flow_project_id"] == reply["project"]["id"]
     assert (wd.root / "flow_config.json").is_file()
 
@@ -460,3 +460,195 @@ def test_prep_only_plan_has_no_comp():
     p = kp.read_plan(json.dumps({"summary": "prep only", "tasks": []}), "s", AVAILABLE)
     assert p.tasks == ["denoise", "lens_distortion"]
     assert [t["name"] for t in kp.flow_tasks(p)] == ["Denoise", "Lens"]
+
+
+def test_cleanup_runs_on_the_ltx_pair_without_a_wait():
+    reply = json.dumps({"tasks": ["cleanup"], "cleanup": ["bug: small dark beetle"]})
+    plan = kp.read_plan(reply, "s010", {"denoise", "lens_distortion", "cleanup", "replace_look", "replace", "comp"},
+                        frame_count=145)
+    tasks = kp.flow_tasks(plan)
+    names = [t["name"] for t in tasks]
+    assert names == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
+    look, paint, comp = tasks[2], tasks[3], tasks[4]
+    assert look["upstream"] == ["Lens"] and paint["upstream"] == ["Cleanup Look"] and comp["upstream"] == ["Cleanup Paint"]
+    assert look["sg_description"] == "bug: small dark beetle | remove the small dark beetle and fill in the background where it was"
+    assert look["batch_task"] == "cleanup_look" and look["batch_task"] not in ["replace_look"]  # autopilot_wait default
+
+
+def test_cleanup_joins_a_replacement_in_the_same_shot():
+    reply = json.dumps({"tasks": ["cleanup", "replace_look", "replace"], "cleanup": ["bug: small dark beetle"],
+                        "replace": ["stain: red stain on hand | make the stain faint"]})
+    plan = kp.read_plan(reply, "s010", {"denoise", "lens_distortion", "cleanup", "replace_look", "replace", "comp"},
+                        frame_count=145)
+    tasks = kp.flow_tasks(plan)
+    assert [t["name"] for t in tasks] == ["Denoise", "Lens", "Replacement Look", "Object Replacement", "Compositing"]
+    assert tasks[2]["sg_description"].splitlines() == [
+        "bug: small dark beetle | remove the small dark beetle and fill in the background where it was",
+        "stain: red stain on hand | make the stain faint"]
+
+
+def test_long_shot_cleanup_keeps_the_flux_workflow():
+    reply = json.dumps({"tasks": ["cleanup"], "cleanup": ["bug: small dark beetle"]})
+    plan = kp.read_plan(reply, "s010", {"denoise", "lens_distortion", "cleanup", "comp"}, frame_count=400)
+    assert [t["name"] for t in kp.flow_tasks(plan)] == ["Denoise", "Lens", "Cleanup", "Compositing"]
+
+
+def test_adding_shots_to_an_existing_show(tmp_path):
+    a = _seq(tmp_path / "A", "clipA", 1, 2)
+    b = _seq(tmp_path / "B", "clipB", 1, 2)
+    c = _seq(tmp_path / "C", "sc01_sh020_bg", 1, 2)
+    existing = [{"shot": "pine_001_0010", "source_plate": a}, {"shot": "pine_001_0020", "source_plate": "/old/x.####.exr"}]
+    rows = ks.read_shot_csv(_csv(tmp_path / "s.csv", [{"plate_path": a, "brief": "x"}, {"plate_path": b, "brief": "y"},
+                                                     {"plate_path": c, "brief": "z"}]), "pine", existing=existing)
+    assert [r.shot for r in rows] == ["pine_001_0010", "pine_001_0030", "pine_001_0020"]
+    assert rows[0].shot_source == "existing"  # same plate = the same shot, kept
+    assert rows[1].shot_source == "counter"  # counter carries on after the show's highest shot
+    assert rows[2].shot_source == "new_plate"  # plate named sh020, 0020 exists with another plate
+
+
+def test_new_plate_is_ingested_as_the_next_plate_version(tmp_path):
+    wd = kw.Workdir.at(tmp_path / "wd")
+    a = _seq(tmp_path / "A", "sh010_v1", 1, 2)
+    b = _seq(tmp_path / "B", "sh010_v2", 1, 2)
+    rows = ks.read_shot_csv(_csv(tmp_path / "s.csv", [{"plate_path": a, "brief": "x"}]), "pine")
+    ki.ingest(wd, rows, test_frames=None)
+    rows2 = ks.read_shot_csv(_csv(tmp_path / "t.csv", [{"plate_path": b, "brief": "x"}]), "pine",
+                             existing=wd.read_project()["shots"])
+    assert rows2[0].shot == rows[0].shot and rows2[0].shot_source == "new_plate"
+    ki.ingest(wd, rows2, test_frames=None)
+    rec = wd.read_project()["shots"][0]
+    assert "/plate/v002/" in rec["plate"] and "/plate/v001/" in rec["plate_history"][0]
+    assert (wd.root / "publish" / rows[0].shot / "plate" / "v001").is_dir()  # the old plate stays
+
+
+def test_show_registry_and_brief_append(tmp_path):
+    reg = tmp_path / "shows.json"
+    assert kw.registered_show(reg, "Pine 01") == ""
+    kw.register_show(reg, "Pine 01", tmp_path / "pine01")
+    assert kw.registered_show(reg, "pine_01") == str(tmp_path / "pine01")
+    show = tmp_path / "mem"
+    km.write_show_brief(show, "Pine", "Client hates flares.")
+    km.write_show_brief(show, "Pine", "Keep the sky blue.")
+    km.write_show_brief(show, "Pine", "Keep the sky blue.")
+    text = (show / "rules" / "show-brief.md").read_text()
+    assert "hates flares" in text and text.count("Keep the sky blue.") == 1
+
+
+def test_provision_existing_shots_and_new_plate_version():
+    sg = FakeSG()
+    plans = {"demo_001_0010": _approved_plan("demo_001_0010"), "demo_001_0020": _approved_plan("demo_001_0020")}
+    kpv.provision(sg, "Demo", "CS Studio Template", [
+        {"shot": "demo_001_0010", "scene": "001", "plate": "/w/p.####.exr", "first_frame": 1001, "brief": "a"}], plans)
+    sg.db["Shot"][0]["sg_head_in"] = 1005  # changed by hand in Flow
+    sg.updates.clear()
+    _, actions = kpv.provision(sg, "Demo", "CS Studio Template", [
+        {"shot": "demo_001_0010", "scene": "001", "plate": "/w/OTHER.####.exr", "first_frame": 1001, "brief": "a"},
+        {"shot": "demo_001_0020", "scene": "001", "plate": "/w/q.####.exr", "brief": "b"}], plans)
+    first = sg.db["Shot"][0]
+    assert first["sg_cs_plate_path"] == "/w/OTHER.####.exr"  # new plate version
+    assert [s["code"] for s in sg.db["Shot"]] == ["demo_001_0010", "demo_001_0020"]
+    tasks = {t["content"]: t["sg_status_list"] for t in sg.db["Task"] if t["entity"]["id"] == first["id"]}
+    assert tasks["Denoise"] == "csq" and set(v for k, v in tasks.items() if k != "Denoise") == {"wtg"}
+    # same plate again: nothing changes
+    sg.updates.clear()
+    kpv.provision(sg, "Demo", "CS Studio Template", [
+        {"shot": "demo_001_0010", "scene": "001", "plate": "/w/OTHER.####.exr", "first_frame": 1001, "brief": "a"}], plans)
+    assert not [u for u in sg.updates if u[0] == "Shot"] and not [u for u in sg.updates if u[0] == "Task"]
+
+
+def test_empty_alias_column_does_not_wipe_brief(tmp_path):
+    """Old batch CSVs have task_description AND notes; an empty notes column must not erase the brief."""
+    plate = tmp_path / "p.0001.exr"
+    plate.write_bytes(b"x")
+    csv_file = tmp_path / "s.csv"
+    csv_file.write_text(
+        "shot,plate_path,task_description,notes\r\n"
+        f"a,{plate},Cleanup: remove the buoys,\r\n"
+        f"b,{plate},remove the bug,keep it subtle\r\n"
+    )
+    from ob_tools.core.kickoff.shots import read_rows
+    rows = read_rows(csv_file)
+    assert rows[0].brief == "Cleanup: remove the buoys"
+    assert rows[1].brief == "remove the bug\nkeep it subtle"
+
+
+def test_existing_shot_takes_a_new_brief_and_is_replanned(tmp_path):
+    """A show first kicked off with no briefs: re-running with a CSV that has them must re-plan, not keep 'prep only'."""
+    wd = kw.Workdir.at(tmp_path / "wd")
+    a = _seq(tmp_path / "A", "sh010_v1", 1, 2)
+    rows = ks.read_shot_csv(_csv(tmp_path / "s.csv", [{"plate_path": a, "brief": ""}]), "pine")
+    ki.ingest(wd, rows, test_frames=None)
+    shot = rows[0].shot
+    wd.plan_file(shot).parent.mkdir(parents=True, exist_ok=True)
+    wd.plan_file(shot).write_text('{"tasks": ["denoise", "lens_distortion"]}')
+    plate = wd.read_project()["shots"][0]["plate"]
+
+    again = ks.read_shot_csv(_csv(tmp_path / "t.csv", [{"plate_path": a, "brief": "remove the buoys"}]), "pine",
+                             existing=wd.read_project()["shots"])
+    assert again[0].shot_source == "existing"
+    notes = ki.update_briefs(wd, again)
+    rec = wd.read_project()["shots"][0]
+    assert rec["brief"] == "remove the buoys" and rec["plate"] == plate  # brief taken, plate untouched
+    assert not any(w.startswith("no brief") for w in rec.get("warnings", []))
+    assert not wd.plan_file(shot).exists() and wd.plan_file(shot).with_name(f"{shot}.plan.v001.json").is_file()
+    assert notes and "re-planned" in notes[0]
+
+    # same brief again: nothing changes; blank brief never wipes a stored one
+    assert ki.update_briefs(wd, again) == []
+    blank = ks.read_shot_csv(_csv(tmp_path / "u.csv", [{"plate_path": a, "brief": ""}]), "pine",
+                             existing=wd.read_project()["shots"])
+    assert ki.update_briefs(wd, blank) == [] and wd.read_project()["shots"][0]["brief"] == "remove the buoys"
+
+
+def test_provision_client_changes_the_brief():
+    """A new brief on a shot already in Flow: new instructions on its tasks, they run again, later tasks wait."""
+    sg = FakeSG()
+    shots = [{"shot": "demo_001_0010", "scene": "001", "plate": "/w/p.####.exr", "brief": "remove the sign"}]
+    kpv.provision(sg, "Demo", "CS Studio Template", shots, {"demo_001_0010": _approved_plan("demo_001_0010")})
+    tasks = {t["content"]: t for t in sg.db["Task"]}
+    for t in tasks.values():
+        t["sg_status_list"] = "apr"  # the whole chain was approved
+    plan = kp.read_plan(json.dumps({"tasks": ["cleanup"], "cleanup": ["sign: blue sign"]}), "demo_001_0010", AVAILABLE)
+    plan.approved = True
+    sg.updates.clear()
+    _, actions = kpv.provision(sg, "Demo", "CS Studio Template", [{**shots[0], "brief": "remove the blue sign"}],
+                               {"demo_001_0010": plan})
+    assert sg.db["Shot"][0]["description"] == "remove the blue sign"
+    status = {t["content"]: t["sg_status_list"] for t in sg.db["Task"]}
+    changed = [n for n, t in tasks.items() if "blue sign" in (t.get("sg_description") or "")]
+    assert changed and all(status[n] in ("csq", "wtg") for n in changed)
+    assert status["Denoise"] == "apr" and status["Lens"] == "apr"  # untouched upstream work stays approved
+    first = [n for n in changed if all(u["id"] not in {tasks[c]["id"] for c in changed}
+                                       for u in tasks[n].get("upstream_tasks") or [])]
+    assert all(status[n] == "csq" for n in first)
+    if "Compositing" in status:
+        assert status["Compositing"] == "wtg"  # waits for the new approval
+    # the same brief again changes nothing
+    sg.updates.clear()
+    kpv.provision(sg, "Demo", "CS Studio Template", [{**shots[0], "brief": "remove the blue sign"}],
+                  {"demo_001_0010": plan})
+    assert not sg.updates
+
+
+def test_rebrief_queues_after_a_finished_autopilot_step_and_ignores_reordering():
+    sg = FakeSG()
+    shots = [{"shot": "demo_001_0010", "scene": "001", "plate": "/w/p.####.exr", "brief": "remove the sign"}]
+    kpv.provision(sg, "Demo", "CS Studio Template", shots, {"demo_001_0010": _approved_plan("demo_001_0010")})
+    for t in sg.db["Task"]:
+        t["sg_status_list"] = "rev"  # autopilot: finished steps sit at Pending Review
+    two = kp.read_plan(json.dumps({"tasks": ["cleanup"], "cleanup": ["sign: red sign", "pole: grey pole"]}),
+                       "demo_001_0010", AVAILABLE)
+    two.approved = True
+    kpv.provision(sg, "Demo", "CS Studio Template", [{**shots[0], "brief": "remove the sign and pole"}],
+                  {"demo_001_0010": two})
+    status = {t["content"]: t["sg_status_list"] for t in sg.db["Task"]}
+    assert status["Cleanup Look"] == "csq" and status["Lens"] == "rev"
+    for t in sg.db["Task"]:
+        t["sg_status_list"] = "rev"
+    swapped = kp.read_plan(json.dumps({"tasks": ["cleanup"], "cleanup": ["pole: grey pole", "sign: red sign"]}),
+                           "demo_001_0010", AVAILABLE)
+    swapped.approved = True
+    sg.updates.clear()
+    kpv.provision(sg, "Demo", "CS Studio Template", [{**shots[0], "brief": "paint out the sign and the pole"}],
+                  {"demo_001_0010": swapped})
+    assert not [u for u in sg.updates if u[0] == "Task"]  # same objects, other order: nothing re-runs

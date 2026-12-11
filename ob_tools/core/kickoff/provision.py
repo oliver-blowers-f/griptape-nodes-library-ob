@@ -95,10 +95,28 @@ class Provisioner:
              description: str = "") -> dict[str, Any]:
         """Find or create the Shot and set its CS Studio fields (only fields the site has)."""
         data = {SHOT_FIELDS[k]: v for k, v in values.items() if v not in (None, "") and self.has("Shot", SHOT_FIELDS[k])}
-        found = self.sg.find_one("Shot", [["project", "is", _ref(project)], ["code", "is", code]], ["code"])
-        if found:
-            self._update("Shot", found["id"], data, code)
-            return {"type": "Shot", "id": found["id"], "code": code}
+        found = self.sg.find_one("Shot", [["project", "is", _ref(project)], ["code", "is", code]],
+                                 ["code", "description", *data])
+        rebrief = False
+        if found and description and (found.get("description") or "") != description:
+            # the client changed the brief (or the shot had none): the Shot shows the new one
+            rebrief = bool(found.get("description"))
+            self._update("Shot", found["id"], {"description": description},
+                         f"{code} {'new' if rebrief else 'filled'} brief")
+        if found:  # an existing shot keeps what it has: only empty fields are filled in
+            plate = SHOT_FIELDS["plate"]
+            if found.get(plate) and data.get(plate) and found[plate] != data[plate]:
+                # a new plate version (Kickoff published it beside the old one): point the shot at it
+                new = {k: v for k, v in data.items() if k in (plate, SHOT_FIELDS["first"], SHOT_FIELDS["last"])
+                       or found.get(k) in (None, "")}
+                self._update("Shot", found["id"], new, f"{code} new plate {data[plate]}")
+                return {"type": "Shot", "id": found["id"], "code": code, "new_plate": True, "new_brief": rebrief}
+            fill = {k: v for k, v in data.items() if found.get(k) in (None, "")}
+            if fill:
+                self._update("Shot", found["id"], fill, code)
+            else:
+                self.actions.append(f"found Shot {code}")
+            return {"type": "Shot", "id": found["id"], "code": code, "new_brief": rebrief}
         base = {"project": _ref(project), "code": code, "sg_sequence": _ref(sequence), "description": description}
         made = self._create("Shot", {**base, **data}, code)
         return {"type": "Shot", "id": made["id"], "code": code}
@@ -107,13 +125,22 @@ class Provisioner:
               description_field: str = "sg_description") -> dict[str, dict[str, Any]]:
         """Find or create the shot's tasks, then link each to its upstream tasks. Returns name -> Task."""
         existing = {t["content"]: t for t in self.sg.find(
-            "Task", [["entity", "is", _ref(shot)]], ["content", "upstream_tasks", "sg_status_list"])} if shot["id"] > 0 else {}
+            "Task", [["entity", "is", _ref(shot)]], ["content", "upstream_tasks", "sg_status_list", description_field]
+        )} if shot["id"] > 0 else {}
         made: dict[str, dict[str, Any]] = {}
+        self.rebriefed: list[str] = []
         steps = self.steps()
         for w in wanted:
             name = w["name"]
             if name in existing:
                 made[name] = {"type": "Task", "id": existing[name]["id"]}
+                desc = w.get(description_field, "")
+                old = existing[name].get(description_field) or ""
+                if desc and self.has("Task", description_field) and _lines(old) != _lines(desc):
+                    # a changed brief gives this task new instructions: it runs again (see rebrief)
+                    self._update("Task", existing[name]["id"], {description_field: desc},
+                                 f"{shot.get('code', '')} / {name} new description")
+                    self.rebriefed.append(name)
                 continue
             data: dict[str, Any] = {"project": _ref(project), "entity": _ref(shot), "content": name,
                                     "sg_status_list": w.get("status", "wtg")}
@@ -132,6 +159,55 @@ class Provisioner:
                 self._update("Task", made[w["name"]]["id"], {"upstream_tasks": [_ref(u) for u in ups]},
                              f"{shot.get('code', '')} / {w['name']} after {', '.join(w.get('upstream', []))}")
         return made
+
+    def rerun(self, shot: dict[str, Any], tasks: dict[str, dict[str, Any]]) -> None:
+        """A new plate version: run the shot's chain again. The first task is queued, the rest wait
+        and follow it; every run writes the next version, so nothing earlier is overwritten. Old
+        approvals stay in Flow, but the bridge ignores approved Versions older than the plate."""
+        rows = self.sg.find("Task", [["entity", "is", _ref(shot)]], ["content", "sg_status_list", "upstream_tasks"])
+        busy = [t["content"] for t in rows if t.get("sg_status_list") == "csr"]
+        if busy:
+            self.actions.append(f"note: {shot.get('code')}: {', '.join(busy)} still running on the old plate; "
+                                "re-queue it by hand when it finishes")
+        for t in rows:
+            if t.get("sg_status_list") == "csr" or t["content"] not in tasks:
+                continue
+            status = "wtg" if t.get("upstream_tasks") else "csq"
+            if t.get("sg_status_list") != status:
+                self._update("Task", t["id"], {"sg_status_list": status},
+                             f"{shot.get('code', '')} / {t['content']} -> {status} (new plate)")
+
+
+    def rebrief(self, shot: dict[str, Any], changed: list[str]) -> None:
+        """The client changed the brief: the tasks whose instructions changed run again into new versions,
+        and every task after them waits for their new approval. Tasks no longer in the plan are left
+        as they are (listed, never deleted); a running task is left alone and reported."""
+        rows = self.sg.find("Task", [["entity", "is", _ref(shot)]], ["content", "sg_status_list", "upstream_tasks"])
+        by_id = {t["id"]: t for t in rows}
+        redo = {t["id"] for t in rows if t["content"] in changed}
+        grew = True
+        while grew:  # everything downstream of a changed task
+            more = {t["id"] for t in rows if t["id"] not in redo
+                    and any(u.get("id") in redo for u in t.get("upstream_tasks") or [])}
+            grew, redo = bool(more), redo | more
+        for tid in sorted(redo, key=lambda i: by_id[i]["content"]):
+            t = by_id[tid]
+            if t.get("sg_status_list") == "csr":
+                self.actions.append(f"note: {shot.get('code')}: {t['content']} is running on the old brief; "
+                                    "re-queue it by hand when it finishes")
+                continue
+            ups = [by_id.get(u.get("id"), {}) for u in t.get("upstream_tasks") or []]
+            # Kickoff projects run on autopilot: a finished upstream step (Pending Review) counts as passed
+            ready = all(u.get("sg_status_list") in ("apr", "fin", "rev") and u.get("id") not in redo for u in ups)
+            status = "csq" if ready else "wtg"
+            if t.get("sg_status_list") != status:
+                self._update("Task", tid, {"sg_status_list": status},
+                             f"{shot.get('code', '')} / {t['content']} -> {status} (new brief)")
+
+
+def _lines(text: str) -> set[str]:
+    """A Description as a set of object lines: the same objects in another order is not a change."""
+    return {" ".join(line.split()).lower() for line in (text or "").splitlines() if line.strip()}
 
 
 def _ref(e: dict[str, Any]) -> dict[str, Any]:
@@ -159,5 +235,9 @@ def provision(sg: Any, project_name: str, template: str, shots: list[dict[str, A
             "plate": s.get("plate"), "colourspace": s.get("colourspace") or "auto",
             "first": s.get("first_frame"), "last": s.get("last_frame"), "cap": s.get("spend_cap_shot"),
         }, description=s.get("brief", ""))
-        p.tasks(project, shot, kp.flow_tasks(plan, description_field), description_field)
+        tasks = p.tasks(project, shot, kp.flow_tasks(plan, description_field), description_field)
+        if shot.get("new_plate"):
+            p.rerun(shot, tasks)
+        elif p.rebriefed:
+            p.rebrief(shot, p.rebriefed)
     return project, p.actions

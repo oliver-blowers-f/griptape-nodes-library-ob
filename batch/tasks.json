@@ -185,6 +185,92 @@
         "replace_missing": "End Flow.missing"
       }
     },
+    "cleanup_look": {
+      "label": "Cleanup Look",
+      "aliases": [
+        "cleanup look",
+        "clean up look"
+      ],
+      "after": [
+        "denoise",
+        "lens_distortion"
+      ],
+      "workflow": "../workflows/replace-look-workflow-v001.py",
+      "_help": "Cleanup, step 1 (Kickoff projects). Same workflow as Replacement Look, with removal lines ('name: prompt | remove the ... and fill in the background'): Nano Banana Pro removes each object on one hero still. Not creative, so autopilot runs Cleanup Paint straight after it without waiting for approval.",
+      "inputs": {
+        "Start Flow": {
+          "plate": "{plate}",
+          "task_description": "{task_description}",
+          "shot": "{shot}",
+          "output_file": "{output}"
+        }
+      },
+      "set": {
+        "Cleanup Brief": {
+          "input_colorspace": "{colourspace}",
+          "start_frame": {
+            "$frame_index": "{plate}",
+            "first": "{first_frame}"
+          },
+          "max_frames": {
+            "$frame_count": "{plate}",
+            "first": "{first_frame}",
+            "last": "{last_frame}"
+          }
+        },
+        "Cleanup Prep": {
+          "input_colorspace": "{colourspace}",
+          "redistort_stmap": "{redistort_stmap}",
+          "start_frame": {
+            "$frame_index": "{plate}",
+            "first": "{first_frame}"
+          },
+          "max_frames": {
+            "$frame_count": "{plate}",
+            "first": "{first_frame}",
+            "last": "{last_frame}"
+          }
+        }
+      },
+      "publish": {
+        "replace_look_exr": "End Flow.output_path",
+        "replace_look_elements": "End Flow.elements",
+        "replace_look_missing": "End Flow.missing",
+        "replace_look_objects": "End Flow.objects",
+        "replace_look_skipped": "End Flow.skipped"
+      }
+    },
+    "cleanup_paint": {
+      "label": "Cleanup Paint",
+      "aliases": [
+        "cleanup paint",
+        "clean up paint"
+      ],
+      "after": [
+        "denoise",
+        "lens_distortion",
+        "cleanup_look"
+      ],
+      "workflow": "../workflows/replace-workflow-v001.py",
+      "chain": {
+        "look_task": "cleanup_look",
+        "_help": "Objects whose areas overlap are edited in stages: later ones get a new look made on the earlier result (one more Nano Banana still per later stage) and are edited on it, then everything is combined into one EXR. Remove this to edit every object on the original plate."
+      },
+      "_help": "Cleanup, step 2 (Kickoff projects). Same workflow as Object Replacement: LTX Shot Edit carries the Cleanup Look still through the shot. Replaces the older FLUX cleanup workflow for shots of at most 241 frames; longer shots still use Cleanup.",
+      "inputs": {
+        "Start Flow": {
+          "plate": "{plate}",
+          "shot": "{shot}",
+          "output_file": "{output}"
+        }
+      },
+      "publish": {
+        "replace_exr": "End Flow.output_path",
+        "replace_nuke_script": "End Flow.nuke_script",
+        "replace_elements": "End Flow.elements",
+        "replace_missing": "End Flow.missing"
+      }
+    },
     "key": {
       "label": "Key",
       "aliases": [

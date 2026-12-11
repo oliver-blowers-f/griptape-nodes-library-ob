@@ -55,6 +55,10 @@ tags: [pipeline, flow]
 - Objects whose masks overlap are chained: removals first, nearer first, each made from the previous comp.
 - Object replacement (LTX) takes at most 241 frames and 1920x1080; refuse longer shots up front.
 - Every step that makes an output also writes a Nuke script beside it (see nuke-script-rules).
+- Everything is versioned; nothing is overwritten. A new plate for a shot already in the show is
+  published as the next plate version (plate v002), and every step after it runs again into its next
+  version (Denoise v002, Lens v002 ...). Old versions and old approvals stay; approvals made on an
+  earlier plate never feed the new chain. Adding shots to an existing show never touches its other shots.
 - A fix for one shot must not break others: check earlier shots before re-running paid steps.
 """,
     "nuke-script-rules.md": """\
@@ -149,5 +153,11 @@ def write_show_brief(show: Path, project: str, notes: str) -> Path:
     """The show's own rules file from the producer's project notes (e.g. client look preferences)."""
     ensure(show)
     p = show / "rules" / "show-brief.md"
+    if p.is_file():  # an existing show: new notes are added under the old ones, never replace them
+        text = p.read_text()
+        if notes.strip() in text:
+            return p
+        p.write_text(text.rstrip("\n") + f"\n\n## Added {time.strftime('%Y-%m-%d')}\n\n{notes.strip()}\n")
+        return p
     p.write_text(f"---\ntitle: {project} show brief\ntype: rules\n---\n\n# {project}\n\n{notes.strip()}\n")
     return p

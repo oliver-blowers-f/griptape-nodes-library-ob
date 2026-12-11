@@ -27,11 +27,14 @@ FLOW_TASKS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "cleanup": ("Cleanup", "Cleanup", ("lens_distortion",)),
     "replace_look": ("Replacement Look", "Replacement Look", ("lens_distortion",)),
     "replace": ("Object Replacement", "Object Replacement", ("replace_look",)),
+    # Cleanup runs on the replacement workflows (Nano Banana still -> LTX); not creative, so no wait
+    "cleanup_look": ("Cleanup Look", "Cleanup", ("lens_distortion",)),
+    "cleanup_paint": ("Cleanup Paint", "Cleanup", ("cleanup_look",)),
     "key": ("Key", "Key", ("lens_distortion",)),
     "roto": ("Roto", "Roto", ("lens_distortion",)),
     "comp": ("Compositing", "Comp", ()),  # upstream = every element task in the plan
 }
-ELEMENT_TASKS = ("cleanup", "replace", "key", "roto")
+ELEMENT_TASKS = ("cleanup", "cleanup_paint", "replace", "key", "roto")
 LTX_MAX_FRAMES = 241
 MODERATION_SWAPS = {
     r"\bblood(y)?\b": "red stain", r"\bgore\b": "red stain", r"\bwound\b": "mark", r"\bcorpse\b": "figure",
@@ -57,8 +60,8 @@ references, witness cameras):
 TASKS available (id: what it does):
 - denoise: always run first. Removes grain for the later steps.
 - lens_distortion: always run. Undistorts the plate; Compositing redistorts at the end.
-- cleanup: REMOVES objects and fills in behind them (segmentation, FLUX hero frame, video inpaint). \
-Lines: "name: prompt".
+- cleanup: REMOVES objects and fills in behind them (a hero still with the objects removed, carried \
+through the shot by LTX; no approval needed). Lines: "name: prompt".
 - replace_look: first half of object REPLACEMENT: changes an object's look on one hero still, for \
 approval. Lines: "name: prompt | change". Always paired with replace.
 - replace: second half of object replacement: carries the approved look through the shot \
@@ -78,7 +81,9 @@ plus left/right/top/bottom when there are several alike. Never describe one obje
 never mention its surroundings ("in the water"), no verbs.
 - One connected structure is one object, named as the whole thing ("railway track", "light stand").
 - Never use violent or graphic words (blood, gore, weapon): describe by look ("red stain", "prop").
-- change (replace lines only): one short instruction, e.g. "black leather boot instead of brown".
+- change (replace lines only): one sentence describing the result as a photographer would: the \
+material, colour, finish and surface detail the brief implies (worn, matte, glossy, natural creases), \
+so it reads as real, not plastic. Stay inside the brief: add nothing it didn't ask for.
 - Use an element when the brief points to it: say how in "elements" (e.g. "sky_v002.exr: \
 replacement sky for the comp"). An element you can't place goes in "questions".
 
@@ -119,6 +124,7 @@ class Plan:
     questions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     approved: bool = False
+    frame_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -200,7 +206,7 @@ def read_plan(text: str, shot: str, available: set[str], frame_count: int | None
     """
     data = _json_block(text)
     warnings: list[str] = []
-    plan = Plan(shot=shot)
+    plan = Plan(shot=shot, frame_count=frame_count)
     plan.summary = str(data.get("summary") or "").strip()
     plan.cleanup = _lines(data.get("cleanup"), False, "cleanup", warnings)
     plan.replace = _lines(data.get("replace"), True, "replace", warnings)
@@ -245,10 +251,40 @@ def read_plan(text: str, shot: str, available: set[str], frame_count: int | None
     return plan
 
 
+def removal_line(line: str) -> str:
+    """A cleanup line ('bug: small dark beetle') as a replacement line that removes the object."""
+    name, _, prompt = line.partition(":")
+    prompt = prompt.split("|")[0].strip()
+    return f"{name.strip()}: {prompt} | remove the {prompt} and fill in the background where it was"
+
+
+def cleanup_on_ltx(plan: Plan) -> bool:
+    """Cleanup runs on the replacement workflows (Cleanup Look -> Cleanup Paint) when LTX can take
+    the shot; longer shots keep the older FLUX Cleanup workflow."""
+    return not plan.frame_count or plan.frame_count <= LTX_MAX_FRAMES
+
+
+def run_tasks(plan: Plan) -> list[str]:
+    """The plan's batch tasks as they run in Flow. Cleanup becomes Cleanup Look -> Cleanup Paint (no
+    approval wait); with a replacement in the same shot the removals join the replacement instead,
+    so one LTX pass (chained, removals first) does both and the look is approved once."""
+    planned = [t for t in plan.tasks if t in FLOW_TASKS]
+    if "cleanup" not in planned or not cleanup_on_ltx(plan):
+        return planned
+    out: list[str] = []
+    for t in planned:
+        if t != "cleanup":
+            out.append(t)
+        elif "replace" not in planned:
+            out += ["cleanup_look", "cleanup_paint"]
+    return out
+
+
 def flow_tasks(plan: Plan, descriptions_field: str = "sg_description") -> list[dict[str, Any]]:
     """The Flow tasks for a plan, in run order: name, step, upstream names, description, first status."""
     out: list[dict[str, Any]] = []
-    planned = [t for t in plan.tasks if t in FLOW_TASKS]
+    planned = run_tasks(plan)
+    folded = "cleanup" in plan.tasks and "cleanup" not in planned and "replace" in planned
     for t in planned:
         name, step, ups = FLOW_TASKS[t]
         if t == "comp":
@@ -256,8 +292,10 @@ def flow_tasks(plan: Plan, descriptions_field: str = "sg_description") -> list[d
         desc = ""
         if t == "cleanup":
             desc = "\n".join(plan.cleanup)
+        elif t in ("cleanup_look", "cleanup_paint"):
+            desc = "\n".join(removal_line(c) for c in plan.cleanup)
         elif t in ("replace_look", "replace"):
-            desc = "\n".join(plan.replace)
+            desc = "\n".join([*(removal_line(c) for c in plan.cleanup if folded), *plan.replace])
         out.append({
             "batch_task": t, "name": name, "step": step,
             "upstream": [FLOW_TASKS[u][0] for u in ups if u in planned],
@@ -287,6 +325,6 @@ def review_table(plans: list[Plan]) -> str:
     for p in plans:
         objs = "; ".join(p.cleanup + p.replace) or "-"
         miss = ", ".join(str(m.get("name")) for m in p.missing_workflows) or "-"
-        tasks = ", ".join(FLOW_TASKS[t][0] if t in FLOW_TASKS else t for t in p.tasks)
+        tasks = ", ".join(FLOW_TASKS[t][0] if t in FLOW_TASKS else t for t in run_tasks(p))
         rows.append(f"| {p.shot} | {tasks} | {objs} | {miss} | {p.confidence} | {' / '.join(p.questions) or '-'} |")
     return "\n".join(rows)

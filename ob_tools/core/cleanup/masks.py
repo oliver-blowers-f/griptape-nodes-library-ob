@@ -238,11 +238,29 @@ def paste(full: np.ndarray, patch: np.ndarray, box: Box) -> np.ndarray:
     return out
 
 
-def hero_frame(masks: list[np.ndarray] | np.ndarray, threshold: float = 0.5) -> int:
-    """Index of the frame where the object covers the most pixels (most to paint, best to anchor)."""
-    stack = np.asarray(masks)
-    areas = (stack >= threshold).reshape(len(stack), -1).sum(axis=1)
-    return int(np.argmax(areas)) if areas.any() else len(stack) // 2
+def hero_frame(masks: list[np.ndarray] | np.ndarray, threshold: float = 0.5, *, min_share: float = 0.25,
+               edge: int = 2) -> int:
+    """Index of the frame to make the look still from: the FIRST frame where the object is fully in view.
+
+    Fully in view = its mask stays clear of the frame edge (by `edge` px) and covers at least
+    `min_share` of its biggest area in the shot (so a half-hidden or half-found object isn't used).
+    Usually that is the first frame. An object that never leaves the edge uses its first big-enough
+    frame; an empty stack uses the middle frame. The crop around the object keeps the still sharp,
+    so the biggest frame isn't needed, and an early keyframe avoids a jitter mid-shot.
+    """
+    stack = np.asarray(masks) >= threshold
+    n = len(stack)
+    areas = stack.reshape(n, -1).sum(axis=1)
+    if not areas.any():
+        return n // 2
+    big = areas >= min_share * areas.max()
+    e = max(int(edge), 1)
+    clear = ~(stack[:, :e, :].any(axis=(1, 2)) | stack[:, -e:, :].any(axis=(1, 2))
+              | stack[:, :, :e].any(axis=(1, 2)) | stack[:, :, -e:].any(axis=(1, 2)))
+    for pick in (big & clear, big):
+        if pick.any():
+            return int(np.argmax(pick))
+    return int(np.argmax(areas))
 
 
 def element_rgba(patch_rgb: np.ndarray, matte: np.ndarray, *, premultiply: bool = False) -> np.ndarray:

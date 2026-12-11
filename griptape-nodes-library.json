@@ -4,7 +4,7 @@
   "metadata": {
     "author": "Oliver",
     "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML, and automated multi-object cleanup (text-prompted video masks + a video edit model) to a layered EXR and Nuke script",
-    "library_version": "0.9.1",
+    "library_version": "0.9.2",
     "engine_version": "0.106.0",
     "tags": [
       "EXR",
@@ -375,7 +375,8 @@
     "workflows/cleanup-workflow-v003.py",
     "workflows/replace-look-workflow-v001.py",
     "workflows/replace-workflow-v001.py",
-    "workflows/comp-workflow-v001.py"
+    "workflows/comp-workflow-v001.py",
+    "workflows/kickoff-workflow-v003.py"
   ],
   "widgets": [
     {

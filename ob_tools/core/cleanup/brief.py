@@ -104,6 +104,9 @@ describe one object by another ("boot on the man" is wrong), and never its surro
 the object and the result, e.g. "change the boot to black leather instead of brown". A removal is \
 a change too: "remove the beetle and fill in the bark where it was". Say only what \
 changes; everything else about the object (shape, lighting, position) stays as it is. \
+Describe the result the way a photographer would, so the image model makes it look real: the \
+material, colour, finish and surface detail the notes imply (worn, matte, glossy, scuffed, natural \
+creases), never things the notes don't ask for. One sentence. \
 Describe the change by how it looks, never with violent or gory words: the image model refuses \
 "blood", "wound" or "gore", so write "red stain", "red marks", "dark patch".
 - If parts of the object look clearly different (a sole, a lace, a handle), add each as a plain \
@@ -246,8 +249,9 @@ def read_reply(text: str) -> tuple[str, list[str]]:
         prompt = m[2].strip().strip("\"'").rstrip(".").strip()
         if name and prompt:
             line_out = f"{name}: {prompt}"
-            if line_out in objects:
-                continue  # the agent repeated itself
+            find = prompt.split("|", 1)[0].strip().lower()
+            if line_out in objects or any(o.split(":", 1)[1].split("|", 1)[0].strip().lower() == find for o in objects):
+                continue  # the agent repeated itself, or gave the same object twice (same thing to find = same mask)
             base, n = name, 2
             while any(o.split(":", 1)[0] == name for o in objects):
                 name = f"{base}_{n}"  # the agent gave two objects one name: keep both

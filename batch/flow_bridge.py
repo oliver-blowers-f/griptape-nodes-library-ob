@@ -29,6 +29,7 @@ import argparse
 import csv
 import json
 import os
+import shutil
 import stat
 import re
 import subprocess
@@ -252,13 +253,18 @@ class Flow:
             ["code", "sg_task", "sg_status_list", "sg_path_to_frames", "created_at"],
             order=[{"field_name": "created_at", "direction": "asc"}],
         )
-        approved: dict[int, dict[str, Any]] = {}
+        by_task: dict[int, list[dict[str, Any]]] = {}
         for v in versions:  # oldest first, so the newest approved Version wins
             if v.get("sg_task") and local_path(v.get("sg_path_to_frames")):
-                approved[v["sg_task"]["id"]] = v
+                by_task.setdefault(v["sg_task"]["id"], []).append(v)
         out = []
         for t in tasks:
-            v = approved.get(t["id"])
+            since = plate_time(local_path(t.get(f"entity.Shot.{cfg.plate.get('field', '')}"))) if cfg.publish_outputs else 0.0
+            fresh = [v for v in by_task.get(t["id"], []) if not since or _epoch(v.get("created_at")) >= since]
+            if since and len(fresh) < len(by_task.get(t["id"], [])):
+                print(f"  {t.get('content') or t['id']}: approved Version(s) made before the shot's current plate "
+                      "are ignored (new plate version)")
+            v = fresh[-1] if fresh else None
             if v:
                 path = local_path(v["sg_path_to_frames"])
                 if local_path(t.get(cfg.output_field)) != path:
@@ -280,6 +286,9 @@ class Flow:
         if not ids:
             return {}
         fields = ["content", "step.Step.code", "sg_status_list", "upstream_tasks"]
+        plate_field = self.cfg.plate.get("field", "") if self.cfg.plate.get("source") == "shot_field" else ""
+        if plate_field and self.has("Shot", plate_field):
+            fields.append(f"entity.Shot.{plate_field}")
         if self.has("Task", self.cfg.task_description_field):
             fields.append(self.cfg.task_description_field)
         if self.has("Task", self.cfg.output_field):
@@ -325,7 +334,9 @@ class Flow:
         existing = self.sg.find_one("Version", [["entity", "is", shot], ["code", "is", code]],
                                     ["id", *([movie_field] if movie_field else []), *([nk_field] if nk_field else [])])
         if existing:  # re-sending a report must not make a duplicate; just add a missing movie / script
-            if nk_field and nuke_script and not existing.get(nk_field):
+            if nk_field and nuke_script and (not existing.get(nk_field) or (
+                    force and existing[nk_field] != nuke_script and "/publish/" in existing[nk_field].replace(os.sep, "/"))):
+                # empty, or (backfill) still pointing at the read-only publish copy: link the work script
                 self.sg.update("Version", existing["id"], {nk_field: nuke_script})
             if movie_field and not existing.get(movie_field) and frames_on_disk(path)[2]:
                 self.last_proxy_problem = self.attach_proxy(existing["id"], path, colourspace)
@@ -555,6 +566,26 @@ def _display_size(pattern: str) -> tuple[int, int]:
     return 1920, 1080
 
 
+def plate_time(plate: str) -> float:
+    """When the shot's current plate was published (its folder's time), 0 if unknown. Approved
+    Versions older than this were made from an earlier plate version."""
+    folder = os.path.dirname(os.path.expanduser(plate or ""))
+    try:
+        return os.path.getmtime(folder) if folder and os.path.isdir(folder) else 0.0
+    except OSError:
+        return 0.0
+
+
+def _epoch(value: Any) -> float:
+    """A Flow datetime (or ISO text) as seconds; +inf when unknown, so an unreadable time never hides a Version."""
+    if isinstance(value, datetime):
+        return value.timestamp()
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return float("inf")
+
+
 def published_files(files: str) -> dict[str, str]:
     """run_batch's 'name=path; name=path' column as a dict."""
     out: dict[str, str] = {}
@@ -689,7 +720,7 @@ def absolute_output(template: str, shot_plate: str) -> str:
 
 
 # Batch tasks whose outputs are element EXRs, in the order Compositing merges them (later on top).
-ELEMENT_TASKS = ("cleanup", "replace")
+ELEMENT_TASKS = ("cleanup", "cleanup_paint", "replace")
 MULTI_INPUT_TASKS = ("comp",)  # batch tasks that take every upstream element output
 
 
@@ -997,8 +1028,9 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
             nuke = write_pickup_script(out, job.row.get("plate_path", ""), job.row.get("colourspace", ""), label,
                                        reference=published_path(out) if cfg.publish_outputs else out)
         if cfg.publish_outputs and not flow.dry_run:
+            # the publish copy (read-only) gets the .nk too, but Flow links the work/ script so an
+            # artist can open it and save over it
             out = publish_output(out)
-            nuke = published_path(nuke) if nuke else nuke
         if not flow.dry_run:
             masks = mask_coverage(cfg, "record", out).get("summary")
             if masks:
@@ -1073,7 +1105,7 @@ def spent_usd(cfg: FlowConfig, project: str, shot: str | None = None) -> float:
     return round(total, 4)
 
 
-CLOUD_TASKS = ("cleanup", "replace_look", "replace")  # batch tasks that spend Griptape Cloud credits
+CLOUD_TASKS = ("cleanup", "cleanup_look", "cleanup_paint", "replace_look", "replace")  # batch tasks that spend Griptape Cloud credits
 
 
 def over_cap(flow: Flow, job: "Job") -> str:
@@ -1241,11 +1273,22 @@ def cmd_version(cfg: FlowConfig, flow: Flow, works: list[Path]) -> int:
         label = config.tasks[job.batch_task].label
         code = version_code(job.shot, job.batch_task, out, run_dir.name)
         nuke = nuke_script_of(r.get("files", ""))
-        if cfg.publish_outputs and frames_on_disk(published_path(out))[2]:  # Flow points at the publish copy
-            out, nuke = published_path(out), published_path(nuke) if nuke else nuke
+        work_out = out
+        if cfg.publish_outputs and frames_on_disk(published_path(out))[2]:  # frames: the publish copy
+            out = published_path(out)
+        if nuke and not os.path.exists(nuke) and os.path.exists(published_path(nuke)):
+            nuke = published_path(nuke)  # the work copy is gone: the publish one is all there is
         if not nuke and cfg.write_nuke_script and not flow.dry_run:
-            with writable(Path(out).parent):
-                nuke = write_pickup_script(out, job.row.get("plate_path", ""), job.row.get("colourspace", ""), label)
+            if work_out != out and Path(work_out).parent.is_dir():  # script in work/, a copy in publish/
+                nuke = write_pickup_script(work_out, job.row.get("plate_path", ""), job.row.get("colourspace", ""),
+                                           label, reference=out)
+                if nuke:
+                    with writable(Path(out).parent):
+                        shutil.copy2(nuke, published_path(nuke))
+            else:
+                with writable(Path(out).parent):
+                    nuke = write_pickup_script(out, job.row.get("plate_path", ""), job.row.get("colourspace", ""),
+                                               label)
         what = flow.version(job.project, job.shot_entity, job.flow_task_id, code, out,
                             f"CS Studio run {run_dir.name}\n\n{describe(r, label)}",
                             nuke_script=nuke, force=True,

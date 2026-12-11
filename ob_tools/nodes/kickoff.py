@@ -40,6 +40,7 @@ from ob_tools.core.kickoff import ingest as ki
 from ob_tools.core.kickoff import memory as km
 from ob_tools.core.kickoff import plan as kp
 from ob_tools.core.kickoff import shots as ks
+from ob_tools.core.kickoff import workdir as kwd
 from ob_tools.core.kickoff.workdir import Workdir
 from ob_tools.nodes.cleanup import _IN, _OUT, _CleanupNode
 
@@ -201,6 +202,16 @@ class KickoffProject(_KickoffNode):
         )
         self.add_parameter(
             ParameterDict(
+                name="csv_synced",
+                default_value={},
+                tooltip="The CSV file as the Shots table last loaded or saved it (path, modified time, rows), "
+                "so a CSV edited outside Griptape is read again instead of being overwritten.",
+                allowed_modes={ParameterMode.PROPERTY},
+                ui_options={"hide": True},
+            )
+        )
+        self.add_parameter(
+            ParameterDict(
                 name="shot_table_editor",
                 display_name="Shots",
                 default_value={"rows": []},
@@ -228,6 +239,7 @@ class KickoffProject(_KickoffNode):
                 rows = ke.load_csv_rows(str(value or ""))
                 if rows:
                     self.set_parameter_value("shot_table_editor", {"rows": rows})
+                    self._mark_synced(str(value or ""), rows)
                     self._refresh_preview(rows)
             elif parameter.name in ("shot_table_editor", "project_name"):
                 self._refresh_preview()
@@ -243,19 +255,45 @@ class KickoffProject(_KickoffNode):
         preview = ke.preview_rows(rows, self._str("project_name"))
         self.set_parameter_value("csv_preview", {"rows": preview})
 
+    def _mark_synced(self, path: str, rows: list[dict[str, str]]) -> None:
+        target = Path(os.path.expanduser(path)) if path else None
+        mtime = target.stat().st_mtime if target and target.is_file() else 0.0
+        self.set_parameter_value("csv_synced", {"path": str(target or ""), "mtime": mtime, "rows": rows})
+
     def _save_editor_csv(self, wd: Workdir) -> str:
-        """Write the editor's rows to the shot CSV (backing up a different existing file once)."""
+        """Write the Shots table to the shot CSV (backing up a different existing file once).
+
+        A CSV edited outside Griptape since the table last loaded or saved it is read instead (when the
+        table wasn't edited too), so editing the file in a text editor or Numbers works; when both were
+        edited the run stops rather than throw either edit away."""
         rows = self._editor_rows()
         csv_path = self._str("shot_csv")
         if not rows:
             return csv_path
         target = Path(os.path.expanduser(csv_path)) if csv_path else wd.root / "shots.csv"
+        synced = self.get_parameter_value("csv_synced") or {}
+        if not (isinstance(synced, dict) and synced.get("path")) and target.is_file():
+            synced = {"path": str(target), "mtime": 0, "rows": rows}  # never synced (older canvas): the file wins
+        if target.is_file() and isinstance(synced, dict) and synced.get("path") == str(target) \
+                and target.stat().st_mtime > float(synced.get("mtime") or 0) + 0.5:
+            on_disk = ke.load_csv_rows(str(target))
+            if on_disk != rows:
+                if ke.clean_rows(synced.get("rows")) != rows:
+                    raise ValueError(f"{target.name} was edited outside Griptape AND in the Shots table. Keep one: "
+                                     "pick the CSV again in shot_csv to load the file, or clear shot_csv and set it "
+                                     "again after saving the table's version elsewhere.")
+                self.set_parameter_value("shot_table_editor", {"rows": on_disk})
+                self._refresh_preview(on_disk)
+                logger.info("Kickoff: %s changed on disk; the Shots table now shows it", target)
+            self._mark_synced(str(target), on_disk)
+            return str(target)
         if target.is_file() and ke.load_csv_rows(str(target)) != rows:
             backup = target.with_suffix(target.suffix + ".bak")
             if not backup.exists():
                 backup.write_bytes(target.read_bytes())
         if not target.is_file() or ke.load_csv_rows(str(target)) != rows:
             ke.save_csv_rows(str(target), rows)
+        self._mark_synced(str(target), rows)
         return str(target)
 
     def _run(self) -> tuple[Workdir, list[dict[str, Any]], str]:
@@ -263,28 +301,57 @@ class KickoffProject(_KickoffNode):
         wd_path = self._str("working_dir")
         if not (name and wd_path):
             raise ValueError("Set project_name and working_dir.")
+        notes = []
+        studio = km.studio_root(self._str("studio_memory"))
+        registry = studio.parent / kwd.SHOWS_FILE
+        known = kwd.registered_show(registry, name)
+        if known and Path(known).expanduser().resolve() != Path(wd_path).expanduser().resolve() and \
+                (Path(known) / "project.json").is_file():
+            notes.append(f"Show '{name}' already lives in {known}: adding the shots there (working_dir ignored).")
+            wd_path = known
         wd = Workdir.at(wd_path)
+        before = wd.read_project()
+        if before.get("name") and kwd._show_key(before["name"]) != kwd._show_key(name):
+            raise ValueError(f"{wd.root} already holds the show '{before['name']}'. Pick another working_dir "
+                             f"for '{name}', or enter '{before['name']}' to add shots to it.")
+        existing = [s for s in before.get("shots", []) if s.get("shot")]
+        if existing:
+            notes.append(f"Existing show: {len(existing)} shot(s) already in it are left as they are; new shots are added.")
         wd.create()
         csv_path = self._save_editor_csv(wd)
         if not csv_path:
             raise ValueError("No shots: pick a shot_csv or add rows in the Shots table.")
-        rows = ks.read_shot_csv(csv_path, name)
+        rows = ks.read_shot_csv(csv_path, name, existing=existing)
+        cap = float(self.get_parameter_value("spend_cap_project") or 0)
         project = wd.update_project(
-            name=name, code=ks.project_code_of(name), csv=str(Path(csv_path).expanduser().resolve()),
-            template=self._str("flow_template") or "CS Studio Template",
-            spend_cap_project=float(self.get_parameter_value("spend_cap_project") or 0),
+            name=before.get("name") or name, code=before.get("code") or ks.project_code_of(name),
+            csv=str(Path(csv_path).expanduser().resolve()),
+            template=before.get("template") or self._str("flow_template") or "CS Studio Template",
+            spend_cap_project=cap or float(before.get("spend_cap_project") or 0),
         )
+        kwd.register_show(registry, project["name"], wd.root)
         frames = int(self.get_parameter_value("test_frames") or 0)
         if 0 < frames < ki.MIN_TEST_FRAMES:
             logger.info("Kickoff: test_frames %d raised to %d (the cleanup video model needs at least 17)", frames, ki.MIN_TEST_FRAMES)
-        done = {s["shot"]: s for s in project.get("shots", []) if Path(s.get("plate") or "/nonexistent").parent.is_dir()}
-        todo = [r for r in rows if r.shot not in done or done[r.shot].get("source_plate") != r.plate_path]
-        notes = []
+        done = {s["shot"]: s for s in existing}
+        # an existing shot is never copied over again; a new plate for it becomes the next plate version
+        todo = [r for r in rows if r.shot not in done or r.shot_source == "new_plate"]
+        for r in todo:
+            old = done.get(r.shot)
+            if old and old.get("brief", "") != r.brief:  # new plate with a new brief: plan it again
+                kept = ki.archive_plan(wd, r.shot)
+                if kept:
+                    notes.append(f"{r.shot}: new brief, old plan kept as {kept}; re-planned.")
+        # a shot already in the show keeps its plate, but a changed brief in the CSV is taken and re-planned
+        notes.extend(ki.update_briefs(wd, [r for r in rows if r.shot in done and r.shot_source == "existing"]))
         if todo:
             ki.ingest(wd, todo, test_frames=frames or None, progress=lambda m: logger.info("Kickoff: %s", m))
+        renewed = [r.shot for r in todo if r.shot in done]
+        if renewed:
+            notes.append(f"New plate version for {', '.join(renewed)}: Provision Flow points the shot at it and "
+                         "runs its tasks again into new versions (old versions kept).")
         if len(todo) < len(rows):
-            notes.append(f"{len(rows) - len(todo)} shot(s) already ingested; kept.")
-        studio = km.studio_root(self._str("studio_memory"))
+            notes.append(f"{len(rows) - len(todo)} shot(s) already in the show; kept.")
         seeded = km.seed_studio(studio)
         if seeded:
             notes.append(f"Studio memory seeded at {studio}.")

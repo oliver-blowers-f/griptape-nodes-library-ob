@@ -1,0 +1,9 @@
+#!/bin/bash
+# One-shot: lay out the studio volume and hand it to the desktop user (uid 1000).
+set -euo pipefail
+S="${STUDIO_ROOT:-/mnt/studio}"
+mkdir -p "$S"/{publish,work,memory/studio,memory/shows,_farm/home}
+python /opt/csstudio/farmq/farmq.py --root "$S/_farm" init >/dev/null
+chown -R "${PUID:-1000}:${PGID:-1000}" "$S"
+echo "[init] studio volume ready at $S"
+ls -la "$S"

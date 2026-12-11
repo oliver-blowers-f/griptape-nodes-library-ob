@@ -100,6 +100,36 @@ class Workdir:
         return data
 
 
+# --------------------------------------------------------------------------- shows
+
+SHOWS_FILE = "shows.json"  # beside the studio memory folder: show name -> its working folder
+
+
+def _show_key(name: str) -> str:
+    return re.sub(r"[\s_\-]+", "", name.strip().lower())
+
+
+def registered_show(registry: Path, name: str) -> str:
+    """The working folder a show was kicked off in before ('' if new)."""
+    try:
+        data = json.loads(Path(registry).read_text())
+    except (OSError, ValueError):
+        return ""
+    return str(data.get(_show_key(name), {}).get("working_dir", ""))
+
+
+def register_show(registry: Path, name: str, working_dir: Path) -> None:
+    """Remember where a show lives, so entering its name again adds to it."""
+    registry = Path(registry)
+    try:
+        data = json.loads(registry.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data[_show_key(name)] = {"name": name, "working_dir": str(working_dir)}
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps(data, indent=2) + "\n")
+
+
 # --------------------------------------------------------------------------- sequences
 
 def sequence_files(pattern: str) -> list[Path]:

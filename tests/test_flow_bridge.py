@@ -1094,3 +1094,60 @@ def test_version_backfill_adds_script_to_read_only_publish(tmp_path):
     assert nk and "first 1085" in Path(nk).read_text() and "last 1085" in Path(nk).read_text()
     assert not d.stat().st_mode & _stat.S_IWUSR and not Path(nk).stat().st_mode & _stat.S_IWUSR
     d.chmod(0o755)
+
+
+def test_autopilot_waits_for_replacement_look_but_not_cleanup_look(cfg, config):
+    cfg.autopilot = True
+    look = {"content": "Replacement Look", "step.Step.code": "Replacement Look"}
+    clean = {"content": "Cleanup Look", "step.Step.code": "Cleanup"}
+    paint = {"content": "Cleanup Paint", "step.Step.code": "Cleanup"}
+    assert fb._autopilot_waits(cfg, config, look) is True
+    assert fb._autopilot_waits(cfg, config, clean) is False
+    assert fb.map_task(paint, cfg, config) == "cleanup_paint"
+    assert config.tasks["cleanup_paint"].chain["look_task"] == "cleanup_look"
+
+
+def test_approved_versions_older_than_a_new_plate_are_ignored(cfg, tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    plate_dir = tmp_path / "publish" / "s" / "plate" / "v002"
+    plate_dir.mkdir(parents=True)
+    (plate_dir / "s_plate.1001.exr").write_bytes(b"x")
+    now = datetime.now(timezone.utc)
+    t = {"id": 7, "content": "Denoise", "sg_cs_output": "/w/work/s/denoise/v002/x.####.exr",
+         "entity.Shot.sg_cs_plate_path": str(plate_dir / "s_plate.####.exr")}
+    old = {"code": "s_denoise_v001", "sg_task": {"type": "Task", "id": 7}, "sg_status_list": "apr",
+           "sg_path_to_frames": "/w/work/s/denoise/v001/x.####.exr", "created_at": now - timedelta(days=1)}
+    sg = FakeFlow([t], versions=[old])
+    cfg.publish_outputs = True
+    [got] = fb.Flow(sg, cfg).with_approved_output([dict(t)])
+    assert got["sg_cs_output"].endswith("v002/x.####.exr")  # the old approval was for the old plate
+    cfg.publish_outputs = False  # Pine-style projects: unchanged behaviour
+    [got] = fb.Flow(sg, cfg).with_approved_output([dict(t)])
+    assert got["sg_cs_output"].endswith("v001/x.####.exr")
+
+
+def test_kickoff_project_links_the_work_nuke_script(
+    cfg: fb.FlowConfig, chain: list, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Publish keeps a read-only copy of the .nk, but Flow links the work/ one so artists can save it."""
+    cfg.create_versions = True
+    cfg.publish_outputs = True
+    chain[0]["sg_status_list"] = "csq"
+    out_dir = tmp_path / "proj" / "work" / "SH010" / "denoise" / "v001"
+    out_dir.mkdir(parents=True)
+    for f in (1001, 1002):
+        (out_dir / f"SH010_denoise.{f:04d}.exr").write_bytes(b"x")
+    frames = str(out_dir / "SH010_denoise.####.exr")
+    sg = FakeFlow(chain)
+    monkeypatch.setattr(fb.subprocess, "run", _fake_batch("ok", frames))  # Denoise: no .nk of its own
+    assert fb.cmd_run(cfg, fb.Flow(sg, cfg), []) == 0
+    [v] = [d for e, d in sg.created if e == "Version"]
+    pub = tmp_path / "proj" / "publish" / "SH010" / "denoise" / "v001"
+    assert v["sg_path_to_frames"] == str(pub / "SH010_denoise.####.exr")  # frames: the publish copy
+    assert v["sg_cs_nuke_script"] == str(out_dir / "SH010_denoise.nk")  # script: the work copy
+    assert (pub / "SH010_denoise.nk").is_file()  # still published
+    assert os.access(out_dir / "SH010_denoise.nk", os.W_OK)
+    from ob_tools.core.kickoff import workdir as kwd
+
+    kwd.make_writable(pub)

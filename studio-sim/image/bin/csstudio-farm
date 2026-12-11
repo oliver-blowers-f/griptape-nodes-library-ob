@@ -1,0 +1,17 @@
+#!/bin/bash
+# Farm machine entrypoint: queue page + N CPU workers (+ Flow bridge when enabled).
+set -euo pipefail
+WORKERS="${FARM_WORKERS:-2}"
+POOL="${FARM_POOL:-cpu}"
+farmq init
+farmq serve --port "${FARM_PORT:-8090}" --title "${FARM_TITLE:-CS Studio render farm}" &
+for i in $(seq 1 "$WORKERS"); do
+  farmq worker --pool "$POOL" --name "farm-w$i" &
+done
+# Flow bridge (phase 2): only when a config is present and FLOW_BRIDGE=1.
+if [[ "${FLOW_BRIDGE:-0}" == "1" && -f "${FLOW_CONFIG:-/run/secrets/flow_config}" ]]; then
+  python "$OB_TOOLS/batch/flow_bridge.py" --config "${FLOW_CONFIG:-/run/secrets/flow_config}" watch &
+fi
+wait -n
+echo "[farm] a farm process exited; stopping so compose restarts the farm" >&2
+exit 1

@@ -1,0 +1,6 @@
+#!/usr/bin/with-contenv bash
+# webtop custom service: the supervisor dashboard on :8080 (only when CSSTUDIO_DASHBOARD=1).
+if [[ "${CSSTUDIO_DASHBOARD:-0}" == "1" ]]; then
+  exec s6-setuidgid abc /opt/csstudio/venv/bin/python /opt/csstudio/farmq/farmq.py serve --port 8080 --title "CS Studio supervisor"
+fi
+exec sleep infinity

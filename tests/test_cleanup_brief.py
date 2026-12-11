@@ -60,3 +60,17 @@ def test_reference_sheet(tmp_path: Path):
     assert frames == [1001, 1003, 1005]
     img = Image.open(out)
     assert img.width == 200 and img.height == 3 * 120 + 12
+
+
+def test_read_reply_drops_the_same_object_given_twice():
+    # a removal folded into Object Replacement plus the agent's own line for it: one bug, not bug + bug_2
+    description, _ = brief.read_reply(
+        "bug: small black beetle | remove the small black beetle and fill in the bark where it was\n"
+        "handprint: dark red handprint | faint pale red handprint\n"
+        "bug: small black beetle | remove the small black beetle and fill in the background where it was"
+    )
+    assert [line.split(":")[0] for line in description.splitlines()] == ["bug", "handprint"]
+    assert "bark" in description
+    # two different things under one name are still both kept
+    description, _ = brief.read_reply("rail: steel rail on the left\nrail: steel rail on the right")
+    assert [line.split(":")[0] for line in description.splitlines()] == ["rail", "rail_2"]

@@ -75,7 +75,7 @@ def test_bbox_crop_and_hero():
     assert crop.width % 32 == 0 and crop.height % 32 == 0
     assert 0 <= crop.x0 and crop.x1 <= 96 and 0 <= crop.y0 and crop.y1 <= 64
     assert crop.x0 <= box.x0 and crop.x1 >= box.x1
-    assert masks.hero_frame(seq) == 1
+    assert masks.hero_frame(seq) == 0  # first frame with the object fully in view, not the biggest
     with pytest.raises(ValueError):
         masks.crop_box(masks.bounding_box(np.zeros((2, 8, 8))), 8, 8)
 
@@ -369,3 +369,21 @@ def test_band_blend_matches_detail_and_keeps_plate_texture_at_the_outer_edge():
     assert np.allclose(_bands(comp)[0][20:-20, outer], _bands(plate)[0][20:-20, outer], atol=0.02)
     # Outside the matte the patch is left as made.
     assert np.array_equal(rgb[:, :100], soft[:, :100])
+
+
+def _bar(x0, x1, h=64, w=96):
+    m = np.zeros((h, w), np.float32)
+    m[20:40, x0:x1] = 1
+    return m
+
+
+def test_hero_frame_is_the_first_frame_fully_in_view():
+    # enters from the left edge, fully in from frame 2, then grows: frame 2
+    assert masks.hero_frame(np.stack([_bar(0, 10), _bar(0, 20), _bar(5, 25), _bar(10, 40), _bar(10, 60)])) == 2
+    # in view from the start and coming closer: the first frame, not the biggest
+    assert masks.hero_frame(np.stack([_bar(30, 50), _bar(30, 60), _bar(20, 80)])) == 0
+    # a sliver at first (half-found / hidden), then whole: skip the sliver
+    assert masks.hero_frame(np.stack([_bar(40, 42), _bar(30, 60), _bar(30, 62)])) == 1
+    # never clear of the edge: first big-enough frame
+    assert masks.hero_frame(np.stack([_bar(0, 5), _bar(0, 30), _bar(0, 40)])) == 1
+    assert masks.hero_frame(np.zeros((4, 8, 8))) == 2  # nothing found: middle frame

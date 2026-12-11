@@ -244,7 +244,17 @@ def read_rows(csv_path: str | os.PathLike[str]) -> list[ShotRow]:
             raise ShotCsvError(f"{path.name} needs column(s) {', '.join(missing)}; it has {', '.join(reader.fieldnames)}")
         rows: list[ShotRow] = []
         for n, raw in enumerate(reader, start=1):
-            rec = {keys[k]: (v or "").strip() for k, v in raw.items() if k in keys}
+            rec: dict[str, str] = {}
+            for k, v in raw.items():
+                if k not in keys or not (v or "").strip():
+                    continue
+                # Several columns can feed one field (task_description + notes -> brief):
+                # an empty one must not wipe a filled one, and briefs are joined.
+                key, v = keys[k], v.strip()
+                if key == "brief" and rec.get(key):
+                    rec[key] = f"{rec[key]}\n{v}"
+                else:
+                    rec.setdefault(key, v)
             if not any(rec.values()):
                 continue
             if not rec.get("plate_path"):
@@ -268,16 +278,43 @@ def read_rows(csv_path: str | os.PathLike[str]) -> list[ShotRow]:
     return rows
 
 
-def plan_rows(rows: list[ShotRow], project_code: str, check_files: bool = True) -> list[ShotRow]:
+def _same_plate(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and os.path.normpath(os.path.expanduser(a)) == os.path.normpath(os.path.expanduser(b))
+
+
+def plan_rows(rows: list[ShotRow], project_code: str, check_files: bool = True,
+              existing: list[dict[str, Any]] | None = None) -> list[ShotRow]:
     """Give every row a shot name and scene, find element folders, and check the files exist.
 
     Names from the CSV or from the plate's name are kept; the rest count up in steps of 10 per scene
     after the highest number already used in that scene, so nothing collides.
+
+    `existing` = the show's shots already ingested (project.json records). Adding to a show never
+    overwrites them: a row with the same source plate IS that shot (kept as it is); a row named
+    (CSV shot column or plate file name) as an existing shot with a DIFFERENT plate is a new plate
+    for that shot (shot_source "new_plate": ingested as the next plate version, and everything after
+    it runs again into new versions); the counter carries on after the show's highest shot.
     """
     code = project_code_of(project_code)
     used: dict[str, set[int]] = {}
+    old = {str(s.get("shot")): s for s in existing or [] if s.get("shot")}
+    for name in old:
+        m = re.match(rf"^{re.escape(code)}_(\d{{3}})_(\d{{4}})$", name)
+        if m:
+            used.setdefault(m.group(1), set()).add(int(m.group(2)))
     for r in rows:
+        same = next((n for n, s in old.items() if _same_plate(s.get("source_plate", ""), r.plate_path)), None)
+        if same:  # this plate is already a shot of the show
+            if r.shot and r.shot != same:
+                r.warnings.append(f"plate already in the show as {same}; kept that name")
+            r.shot, r.shot_source = same, "existing"
+            m = re.match(rf"^{re.escape(code)}_(\d{{3}})_", same)
+            r.scene = m.group(1) if m else (r.scene or "001")
+            continue
         if r.shot:
+            if r.shot in old:
+                r.shot_source = "new_plate"
+                r.warnings.append(f"new plate for {r.shot}: ingested as the next plate version; its tasks run again")
             m = re.match(rf"^{re.escape(code)}_(\d{{3}})_(\d{{4}})$", r.shot)
             if m:
                 r.scene = m.group(1)
@@ -286,9 +323,12 @@ def plan_rows(rows: list[ShotRow], project_code: str, check_files: bool = True) 
         found = code_from_name(r.plate_path, code)
         if found:
             scene, shot = found
-            r.scene = scene or scene_from_name(r.plate_path) or "001"
-            r.shot = shot_name(code, r.scene, shot)
-            r.shot_source = "name"
+            scene = scene or scene_from_name(r.plate_path) or "001"
+            name = shot_name(code, scene, shot)
+            r.scene, r.shot, r.shot_source = scene, name, "name"
+            if name in old:
+                r.shot_source = "new_plate"
+                r.warnings.append(f"new plate for {name}: ingested as the next plate version; its tasks run again")
             used.setdefault(r.scene, set()).add(int(shot))
     for r in rows:
         if r.shot:
@@ -326,6 +366,7 @@ def plan_rows(rows: list[ShotRow], project_code: str, check_files: bool = True) 
     return rows
 
 
-def read_shot_csv(csv_path: str | os.PathLike[str], project_code: str, check_files: bool = True) -> list[ShotRow]:
-    """Read and complete the Kickoff CSV in one call."""
-    return plan_rows(read_rows(csv_path), project_code, check_files=check_files)
+def read_shot_csv(csv_path: str | os.PathLike[str], project_code: str, check_files: bool = True,
+                  existing: list[dict[str, Any]] | None = None) -> list[ShotRow]:
+    """Read and complete the Kickoff CSV in one call (`existing`: the show's shots, see plan_rows)."""
+    return plan_rows(read_rows(csv_path), project_code, check_files=check_files, existing=existing)

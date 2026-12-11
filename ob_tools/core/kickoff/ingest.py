@@ -8,6 +8,7 @@ testing); 0 or None copies the whole range.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -39,13 +40,17 @@ def ingest_shot(wd: Workdir, row: ShotRow, test_frames: int | None = DEFAULT_TES
     say = progress or (lambda _m: None)
     limit = max(test_frames, MIN_TEST_FRAMES) if test_frames else None
     say(f"{row.shot}: copying plate{f' ({limit} frames)' if limit else ''}")
-    plate = publish_copy([row.plate_path], wd.publish_dir(row.shot, "plate"), rename=f"{row.shot}_plate",
+    version = 1
+    if row.shot_source == "new_plate":  # a new plate for a shot already in the show: the next plate version
+        version = wd.next_version(wd.root / "publish" / row.shot / "plate")
+        say(f"{row.shot}: new plate, published as plate v{version:03d}")
+    plate = publish_copy([row.plate_path], wd.publish_dir(row.shot, "plate", version), rename=f"{row.shot}_plate",
                          first=row.first_frame, last=row.last_frame, max_frames=limit)[0]
     first, last, count = frame_range(plate)
     elements: list[str] = []
     if row.elements:
         say(f"{row.shot}: copying {len(row.elements)} element(s)")
-        elements = publish_copy(row.elements, wd.publish_dir(row.shot, "elements"), max_frames=limit)
+        elements = publish_copy(row.elements, wd.publish_dir(row.shot, "elements", version), max_frames=limit)
     return IngestedShot(shot=row.shot, plate=plate, first_frame=first, last_frame=last, frames=count,
                         elements=elements, source_plate=row.plate_path, source_elements_dir=row.elements_dir)
 
@@ -58,6 +63,49 @@ def ingest(wd: Workdir, rows: list[ShotRow], test_frames: int | None = DEFAULT_T
     project = wd.read_project()
     shots = {s["shot"]: s for s in project.get("shots", [])}
     for row, ing in zip(rows, done):
-        shots[ing.shot] = {**shots.get(ing.shot, {}), **row.to_dict(), **ing.to_dict()}
+        old = shots.get(ing.shot, {})
+        rec = {**old, **row.to_dict(), **ing.to_dict()}
+        if old.get("plate") and old["plate"] != ing.plate:  # keep the history; Flow and the tasks move on
+            rec["plate_history"] = [*old.get("plate_history", []), old["plate"]]
+            rec["plate_since"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        shots[ing.shot] = rec
     wd.update_project(shots=list(shots.values()), test_frames=test_frames or 0)
     return done
+
+
+def archive_plan(wd: Workdir, shot: str) -> str:
+    """Move plans/<shot>.plan.json aside as <shot>.plan.v00N.json (never deleted). Returns the new name, or ''."""
+    plan = wd.plan_file(shot)
+    if not plan.is_file():
+        return ""
+    n = 1
+    while plan.with_name(f"{plan.stem}.v{n:03d}.json").exists():
+        n += 1
+    dest = plan.with_name(f"{plan.stem}.v{n:03d}.json")
+    plan.rename(dest)
+    return dest.name
+
+
+def update_briefs(wd: Workdir, rows: list[ShotRow]) -> list[str]:
+    """Shots already in the show whose CSV brief is new: record the brief and re-plan them.
+
+    Nothing is copied again and no work is touched: only the brief in project.json changes, and the old
+    plan is kept as <shot>.plan.v00N.json so the planner writes a fresh one (it needs approving again).
+    A blank CSV brief never wipes a stored one. Returns notes, one per shot changed.
+    """
+    project = wd.read_project()
+    shots = {s.get("shot"): s for s in project.get("shots", [])}
+    notes: list[str] = []
+    for r in rows:
+        rec = shots.get(r.shot)
+        if r.shot_source != "existing" or rec is None or not r.brief.strip() or rec.get("brief", "") == r.brief:
+            continue
+        if rec.get("brief"):
+            rec["brief_history"] = [*rec.get("brief_history", []), rec["brief"]]
+        rec["brief"] = r.brief
+        rec["warnings"] = [w for w in rec.get("warnings", []) if not w.startswith("no brief")]
+        old = archive_plan(wd, r.shot)
+        notes.append(f"{r.shot}: new brief, re-planned" + (f" (old plan kept as {old})." if old else "."))
+    if notes:
+        wd.update_project(shots=list(shots.values()))
+    return notes

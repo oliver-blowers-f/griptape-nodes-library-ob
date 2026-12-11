@@ -134,7 +134,9 @@ def test_replacement_look_then_shot(tmp_path: Path, plate: str):  # noqa: F811
         mode="replace",
     )
     assert job.mode == "replace"
-    assert job.items()[0]["edit_prompt"] == "change the box to green"
+    prompt = job.items()[0]["edit_prompt"]
+    assert prompt.startswith("change the box to green. Photorealistic")  # the change, then the fixed quality wording
+    assert "plastic" in prompt and "film grain" in prompt
     mask = _fake_sam(job, "boom", tmp_path / "sam_boom.mp4")
     crop = cj.crop_object(job, "boom", [mask], FFMPEG)
     x0, y0, x1, y1 = crop.box

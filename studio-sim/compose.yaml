@@ -1,0 +1,114 @@
+# CS Studio sim: three machines from ONE image + a Samba share, on one studio volume.
+# Run from this folder:  docker compose up -d --build   (see README.md)
+name: csstudio-sim
+
+x-machine: &machine
+  image: csstudio:latest
+  environment: &env
+    PUID: "1000"
+    PGID: "1000"
+    TZ: Europe/London
+    STUDIO_ROOT: /mnt/studio
+    FARM_ROOT: /mnt/studio/_farm
+  secrets: [flow_key, griptape_key]
+  restart: unless-stopped
+
+services:
+  # One-shot: create publish/ work/ memory/ _farm/ in the volume, owned by uid 1000.
+  init:
+    image: csstudio:latest
+    build:
+      context: .
+      dockerfile: image/Dockerfile
+    entrypoint: ["/opt/csstudio/bin/csstudio-init"]
+    user: "0:0"
+    volumes:
+      - studio:/mnt/studio
+    restart: "no"
+
+  farm:
+    <<: *machine
+    hostname: farm
+    entrypoint: ["/opt/csstudio/bin/csstudio-farm"]
+    user: "1000:1000"
+    environment:
+      <<: *env
+      HOME: /mnt/studio/_farm/home
+      FARM_WORKERS: "2"
+      FARM_POOL: cpu
+      FLOW_BRIDGE: "0"          # phase 2: set to 1 once flow_config is mounted
+    ports: ["8090:8090"]
+    volumes:
+      - studio:/mnt/studio
+      - ${OB_TOOLS_REPO:-..}:/opt/ob-tools:ro
+    mem_limit: 14g
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  super:
+    <<: *machine
+    hostname: super
+    environment:
+      <<: *env
+      CSSTUDIO_DASHBOARD: "1"
+      TITLE: CS Studio supervisor
+    ports: ["3002:3001", "8080:8080"]
+    volumes:
+      - studio:/mnt/studio              # writes plates into publish/ at Kickoff
+      - ${OB_TOOLS_REPO:-..}:/opt/ob-tools:ro
+      - super_home:/config
+    shm_size: 1gb
+    mem_limit: 6g
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  artist:
+    <<: *machine
+    hostname: artist
+    environment:
+      <<: *env
+      TITLE: CS Studio artist
+    ports: ["3001:3001"]
+    volumes:
+      - type: volume                    # whole studio read-only...
+        source: studio
+        target: /mnt/studio
+        read_only: true
+      - type: volume                    # ...except their own work/
+        source: studio
+        target: /mnt/studio/work
+        volume: {subpath: work}
+      - ${OB_TOOLS_REPO:-..}:/opt/ob-tools:ro
+      - artist_home:/config
+    shm_size: 1gb
+    mem_limit: 6g
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+  # Studio share for the Mac: Finder > Go > Connect to Server > smb://localhost:1445/studio
+  nas:
+    image: dockurr/samba
+    hostname: nas
+    environment:
+      NAME: studio
+      USER: csstudio
+      PASS: ${SMB_PASS:-csstudio}
+      UID: "1000"
+      GID: "1000"
+    ports: ["1445:445"]
+    volumes:
+      - studio:/storage
+    restart: unless-stopped
+    depends_on:
+      init: {condition: service_completed_successfully}
+
+volumes:
+  studio: {}
+  super_home: {}
+  artist_home: {}
+
+secrets:
+  flow_key:
+    file: ${HOME}/.config/csstudio/flow_key
+  griptape_key:
+    file: ${HOME}/.config/csstudio/griptape_cloud_key

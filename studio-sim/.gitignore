@@ -1,0 +1,4 @@
+image/certs/*
+!image/certs/.gitkeep
+
+.env

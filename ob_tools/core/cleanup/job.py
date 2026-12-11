@@ -41,6 +41,17 @@ DEFAULT_EDIT_PROMPT = (
     "surrounding texture, lighting, grain and camera motion. Keep everything else exactly the same."
 )
 REPLACE_EDIT_PROMPT = "{change}"  # object replacement: the change itself is the instruction
+# Added to every replace-mode instruction (Replacement Look, Object Replacement, Cleanup Look/Paint), so
+# the image and video models aim for a plate-quality result. Fixed wording, never in the Flow brief.
+QUALITY_CHANGE = (
+    "Photorealistic, as if filmed in camera: real-world materials with natural surface detail, "
+    "no plastic, waxy or CG look. Match the shot's lighting, shadows, perspective, focus and film grain. "
+    "Keep everything else exactly as it is."
+)
+QUALITY_REMOVE = (
+    "Photorealistic and seamless, as if it was never there: continue the surrounding texture, lighting, "
+    "focus and film grain, with no smears, blur or repeated patterns. Keep everything else exactly as it is."
+)
 _FRAME_TOKEN = re.compile(r"(#+|%0\d+d|@+)")
 
 
@@ -121,6 +132,9 @@ class Job:
         filled = self.edit_prompt.format(
             prompt=spoken_prompt(o["prompt"]), name=o["name"], change=o.get("change") or ""
         )
+        if self.mode == "replace" and "photoreal" not in filled.lower():
+            removal = (o.get("change") or "").strip().lower().startswith(("remove", "paint out", "erase", "delete"))
+            filled = f"{filled.rstrip(' .')}. {QUALITY_REMOVE if removal else QUALITY_CHANGE}"
         return model_safe(filled)
 
     def save(self) -> Path:
@@ -694,7 +708,7 @@ def crop_object(  # noqa: PLR0913
         img.resize((ew, eh), Image.Resampling.LANCZOS).save(still)
         notes.append(
             f"replacement crop {box.width}x{box.height} ({aspect}), clip {ew}x{eh}; still to edit: frame "
-            f"{job.frames[hero][0]} (where the object is biggest)"
+            f"{job.frames[hero][0]} (first frame with the object fully in view)"
         )
         note = "\n".join(notes)
     crop = Crop(
