@@ -1,0 +1,31 @@
+#!/bin/bash
+# Desktop "Send to farm": submit a saved Griptape workflow (.py) to the CS Studio farm queue.
+#   csstudio-send-to-farm [WORKFLOW.py]   (no argument: pick one in a file chooser)
+set -u
+TITLE="Send to farm"
+FARM_URL=http://farm.localhost:8090
+fail() { zenity --error --title "$TITLE" --text "$1" 2>/dev/null || echo "$1" >&2; exit 1; }
+wf=${1:-}
+if [ -z "$wf" ]; then
+    start=/mnt/studio/work/$(hostname)/griptape
+    [ -d "$start" ] || start=/mnt/studio/work
+    wf=$(zenity --file-selection --title "$TITLE: choose a saved workflow" \
+        --filename "$start/" --file-filter "Griptape workflows (*.py) | *.py") || exit 0
+fi
+[ -f "$wf" ] || fail "Not a file: $wf"
+case "$wf" in /mnt/studio/*) ;; *) fail "The farm can only read files on the studio share (/mnt/studio).\n$wf" ;; esac
+stem=$(basename "$wf" .py)
+form=$(zenity --forms --title "$TITLE" --text "$(basename "$wf")" \
+    --add-entry "Job name (default: $stem)" \
+    --add-combo "Pool" --combo-values "cpu|gpu" --separator "|") || exit 0
+name=${form%%|*}; pool=${form#*|}
+[ -n "$name" ] || name=$stem
+[ -n "$pool" ] && [ "$pool" != " " ] || pool=cpu
+# meta lets Griptape on this machine pick the results up when the job is done (OB TOOLING farm watcher)
+sid=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+out=$(/opt/csstudio/bin/farmq submit-workflow "$wf" --pool "$pool" --name "$name" \
+    --meta submitted_from=send-to-farm "workflow_name=$stem" "workflow_file=$wf" \
+    "submitter_host=$(hostname -s)" "submit_id=$sid" 2>&1) || fail "Submit failed:\n$out"
+msg="Queued \"$name\" on the $pool pool.\nJob id: $out\nSee $FARM_URL"
+notify-send "$TITLE" "$(printf '%b' "$msg")" 2>/dev/null || true
+zenity --info --title "$TITLE" --text "$msg" 2>/dev/null || printf '%b\n' "$msg"

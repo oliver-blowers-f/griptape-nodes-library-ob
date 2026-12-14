@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -264,7 +265,95 @@ async def _run(job: dict[str, Any]) -> dict[str, Any]:
                         node.parameter_values.pop(param, None)
 
         await executor.arun(flow_input=flow_input)
+        if job.get("farm"):
+            # Farm job: keep every node's outputs and a filled-in copy for the machine that sent it.
+            try:
+                job["_farm_return"] = await _farm_return(job, workflow_path)
+            except Exception as e:  # noqa: BLE001 - the run itself succeeded; report, don't fail it
+                logging.getLogger("gtn_batch").exception("farm results not written")
+                job["_farm_return"] = {"farm_results_error": f"{type(e).__name__}: {e}"}
         return executor.output or {}
+
+
+def _all_nodes() -> list[Any]:
+    from griptape_nodes.exe_types.node_types import BaseNode
+    from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+    engine = GriptapeNodes()
+    runtime = engine.current_workflow_or_none() if hasattr(engine, "current_workflow_or_none") else None
+    if runtime is not None:
+        return list(runtime.objects.get_filtered_subset(type=BaseNode).values())
+    return list(GriptapeNodes.ObjectManager().get_filtered_subset(type=BaseNode).values())
+
+
+def _node_outputs(node: Any) -> dict[str, Any]:
+    outputs = {}
+    for pname, value in dict(getattr(node, "parameter_output_values", {}) or {}).items():
+        param = node.get_parameter_by_name(pname)
+        type_name = (getattr(param, "output_type", None) or getattr(param, "type", None)) if param else None
+        outputs[pname] = (value, type_name)
+    return outputs
+
+
+async def _farm_return(job: dict[str, Any], workflow_path: str) -> dict[str, Any]:
+    """Write <farm>/results/<job>.json (every node's output values, encoded with the engine's codec) and
+    save <stem>_farm_<job>.py, the workflow with those values, where its submitter will find it."""
+    repo = str(Path(__file__).resolve().parents[1])
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from ob_tools.publishers import farm_results as fr
+    from griptape_nodes.retained_mode.events.workflow_events import SaveWorkflowRequest
+    from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+    from griptape_nodes.serialization.values import Unencodable, try_encode
+
+    log = logging.getLogger("gtn_batch")
+    farm = job["farm"]
+    meta = farm.get("meta") or {}
+    job_id = farm.get("job_id") or "job"
+
+    def encode(value: Any) -> tuple[bool, Any]:
+        r = try_encode(value)
+        return (False, r.reason) if isinstance(r, Unencodable) else (True, r)
+
+    nodes = [{"name": n.name, "type": type(n).__name__, "state": getattr(getattr(n, "state", None), "name", None),
+              "outputs": _node_outputs(n)} for n in _all_nodes()]
+    nodes_doc = fr.serialise_nodes(nodes, encode, to_jsonable)
+
+    pairs = [tuple(p) for p in farm.get("path_map") or []]  # studio path -> this worker's (Mac GPU worker)
+
+    def here(path: str) -> str:
+        for a, b in pairs:
+            if path == a or path.startswith(a + "/"):
+                return b + path[len(a):]
+        return path
+
+    saved_copy, copy_error = None, None
+    target_studio = fr.saved_copy_path(meta.get("workflow_file") or job["workflow"], job_id, meta.get("submitter_host"))
+    target = here(target_studio)
+    try:
+        name = meta.get("workflow_name") or Path(workflow_path).stem
+        result = await GriptapeNodes.ahandle_request(
+            SaveWorkflowRequest(file_name=Path(target).stem, display_name=f"{name} (farm {job_id})")
+        )
+        if result.failed():
+            raise RuntimeError(getattr(result, "result_details", "save failed"))
+        written = Path(result.file_path)
+        if written.resolve() != Path(target).resolve():
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(written), target)
+        saved_copy = target_studio
+        log.info("Saved the workflow with its results as %s", target)
+    except Exception as e:  # noqa: BLE001
+        copy_error = f"{type(e).__name__}: {e}"
+        log.warning("Couldn't save the filled-in workflow copy: %s", copy_error)
+
+    path = fr.results_path(farm.get("root") or "/mnt/studio/_farm", job_id)
+    fr.write_json(path, fr.results_doc(job_id, meta, job["workflow"], nodes_doc, saved_copy, copy_error))
+    log.info("Wrote farm results %s (%d nodes)", path, len(nodes_doc))
+    out = {"farm_results": path, "saved_copy": saved_copy}
+    if copy_error:
+        out["saved_copy_error"] = copy_error
+    return out
 
 
 def main(argv: list[str]) -> int:
@@ -272,6 +361,8 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     job = json.loads(Path(argv[1]).read_text())
+    # A batch/farm run is not a desktop: OB TOOLING must not start its farm-results watcher here.
+    os.environ["OB_FARM_WATCHER"] = "0"
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if use_system_certificates():
         logging.getLogger("gtn_batch").info("TLS: using the macOS system certificate store (truststore)")
@@ -290,6 +381,7 @@ def main(argv: list[str]) -> int:
         record["ok"] = not failed
         if failed:
             record["error"] = "; ".join(str(f) for f in failed)
+        record.update({k: v for k, v in (job.get("_farm_return") or {}).items() if v})
     except BaseException as e:  # noqa: BLE001 - report every failure to the runner
         record["error"] = f"{type(e).__name__}: {e}"
         record["traceback"] = traceback.format_exc()

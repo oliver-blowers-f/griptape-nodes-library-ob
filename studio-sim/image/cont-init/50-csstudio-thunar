@@ -1,0 +1,20 @@
+#!/bin/bash
+# Desktops (webtop runs /custom-cont-init.d as root at start): add a Thunar right-click action
+# "Send to farm" for *.py files to user abc's uca.xml, merging with any actions already there.
+CONF=/config/.config/Thunar/uca.xml
+mkdir -p "$(dirname "$CONF")"
+/opt/csstudio/venv/bin/python - "$CONF" <<'PY'
+import sys, pathlib, xml.etree.ElementTree as ET
+p = pathlib.Path(sys.argv[1])
+root = ET.parse(p).getroot() if p.exists() and p.stat().st_size else ET.Element("actions")
+if not any(a.findtext("unique-id") == "csstudio-send-to-farm" for a in root.findall("action")):
+    a = ET.SubElement(root, "action")
+    for tag, text in [("icon", "network-server"), ("name", "Send to farm"),
+                      ("submenu", ""), ("unique-id", "csstudio-send-to-farm"),
+                      ("command", "/opt/csstudio/bin/csstudio-send-to-farm %f"),
+                      ("description", "Queue this saved Griptape workflow on the render farm"),
+                      ("range", "*"), ("patterns", "*.py"), ("other-files", "")]:
+        ET.SubElement(a, tag).text = text
+    ET.ElementTree(root).write(p, encoding="unicode", xml_declaration=True)
+PY
+chown -R 1000:1000 /config/.config/Thunar

@@ -78,3 +78,60 @@ def test_cli_submit_strips_separator(tmp_path, capsys):
     jid = capsys.readouterr().out.strip()
     data = json.loads((tmp_path / "queue" / "pending" / f"{jid}.json").read_text())
     assert data["argv"][0] == PY
+
+
+def test_workflow_job_maps_paths_and_runs(tmp_path, monkeypatch):
+    runner = tmp_path / "runner.py"
+    runner.write_text("import json,sys; spec=json.load(open(sys.argv[1])); print('WF', spec['workflow']); print('SET', spec['set'])")
+    monkeypatch.setenv("FARM_RUN_WORKFLOW", f"{PY} {runner}")
+    monkeypatch.setenv("FARM_PATH_MAP", "/mnt/studio=/Users/me/share")
+    job = farmq.submit_workflow("/mnt/studio/work/artist/griptape/denoise.py", pool="gpu",
+                                sets={"Denoise": {"output_file": "/mnt/studio/publish/x.exr"}}, root=tmp_path)
+    farmq.worker_loop("gpu", "mac", once=True, root=tmp_path)
+    assert states(tmp_path)[job["id"]] == "done"
+    log = (tmp_path / "logs" / f"{job['id']}.log").read_text()
+    assert "WF /Users/me/share/work/artist/griptape/denoise.py" in log
+    assert "/Users/me/share/publish/x.exr" in log
+    spec = json.loads((tmp_path / "jobs" / f"{job['id']}.json").read_text())
+    assert spec["result"].endswith(f"{job['id']}.result.json")
+
+
+def test_workflow_job_without_runner_fails_cleanly(tmp_path, monkeypatch):
+    monkeypatch.delenv("FARM_RUN_WORKFLOW", raising=False)
+    job = farmq.submit_workflow("/mnt/studio/w.py", attempts=1, root=tmp_path)
+    farmq.worker_loop("cpu", "w1", once=True, root=tmp_path)
+    assert states(tmp_path)[job["id"]] == "failed"
+    assert "FARM_RUN_WORKFLOW" in (tmp_path / "logs" / f"{job['id']}.log").read_text()
+
+
+def test_map_paths_only_whole_prefix():
+    pairs = farmq.path_map({"FARM_PATH_MAP": "/mnt/studio=/S"})
+    assert farmq.map_paths({"a": ["/mnt/studio/x", "/mnt/studiox/y", 3]}, pairs) == {"a": ["/S/x", "/mnt/studiox/y", 3]}
+
+
+def test_cli_submit_workflow_sets(tmp_path, capsys):
+    farmq.main(["--root", str(tmp_path), "submit-workflow", "/mnt/studio/w.py", "--pool", "gpu",
+                "--set", "Denoise (NAFNet).output_file=/mnt/studio/o.exr"])
+    jid = capsys.readouterr().out.strip()
+    data = json.loads((tmp_path / "queue" / "pending" / f"{jid}.json").read_text())
+    assert data["pool"] == "gpu"
+    assert data["gtn_job"]["set"] == {"Denoise (NAFNet)": {"output_file": "/mnt/studio/o.exr"}}
+
+
+def test_workflow_job_carries_farm_meta_and_result_paths(tmp_path, monkeypatch):
+    runner = tmp_path / "runner.py"
+    runner.write_text(
+        "import json,sys; spec=json.load(open(sys.argv[1])); f=spec['farm'];"
+        "json.dump({'ok': True, 'farm_results': f['root'] + '/results/' + f['job_id'] + '.json',"
+        " 'saved_copy': '/mnt/studio/work/super/griptape/w_farm.py', 'meta': f['meta'], 'map': f['path_map']},"
+        " open(spec['result'], 'w'))")
+    monkeypatch.setenv("FARM_RUN_WORKFLOW", f"{PY} {runner}")
+    monkeypatch.setenv("FARM_PATH_MAP", "/mnt/studio=/Users/me/share")
+    job = farmq.submit_workflow("/mnt/studio/work/super/griptape/w.py", meta={"submitter_host": "super"},
+                                root=tmp_path)
+    farmq.worker_loop("cpu", "w1", once=True, root=tmp_path)
+    done = json.loads((tmp_path / "queue" / "done" / f"{job['id']}.json").read_text())
+    assert done["farm_results"].endswith(f"results/{job['id']}.json")
+    assert done["saved_copy"].endswith("w_farm.py") and done["result_file"].endswith(".result.json")
+    record = json.loads((tmp_path / "jobs" / f"{job['id']}.result.json").read_text())
+    assert record["meta"] == {"submitter_host": "super"} and record["map"] == [["/mnt/studio", "/Users/me/share"]]

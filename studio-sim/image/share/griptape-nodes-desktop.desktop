@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Griptape Nodes
+Comment=Griptape Nodes desktop app (runs its own engine)
+Exec=/opt/csstudio/bin/csstudio-griptape-desktop %U
+Icon=ai.griptape.nodes.desktop
+Terminal=false
+StartupWMClass=ai.griptape.nodes.desktop
+Categories=Graphics;
+MimeType=x-scheme-handler/gtn;

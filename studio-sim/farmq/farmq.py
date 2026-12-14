@@ -16,6 +16,7 @@ same job because os.rename of one file succeeds only once.
 CLI:
     farmq init
     farmq submit [--pool cpu] [--name NAME] [--meta k=v ...] -- argv...
+    farmq submit-workflow WORKFLOW.py [--pool cpu|gpu] [--name NAME] [--set node.param=value ...]
     farmq worker [--pool cpu] [--name w1] [--once]
     farmq list
     farmq requeue JOB_ID
@@ -27,6 +28,7 @@ import argparse
 import html
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -83,6 +85,69 @@ def submit(argv: list[str], pool: str = "cpu", name: str | None = None, meta: di
     return job
 
 
+def submit_workflow(workflow: str, pool: str = "cpu", name: str | None = None, inputs: dict | None = None,
+                    sets: dict | None = None, meta: dict | None = None, attempts: int = DEFAULT_ATTEMPTS,
+                    root=None) -> dict:
+    """Queue a saved Griptape workflow. The worker turns it into a gtn_run_workflow.py job file,
+    mapping studio paths to its own (FARM_PATH_MAP) and running it with FARM_RUN_WORKFLOW."""
+    if not workflow:
+        raise ValueError("workflow path needed")
+    r = init(root)
+    jid = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    job = {
+        "id": jid, "name": name or Path(workflow).stem, "pool": pool, "argv": [],
+        "gtn_job": {"workflow": workflow, "inputs": inputs or {}, "set": sets or {}},
+        "cwd": None, "env": {}, "meta": meta or {}, "max_attempts": attempts,
+        "attempts": 0, "created": _now(), "history": [],
+    }
+    _write_json(r / "queue" / "pending" / f"{jid}.json", job)
+    return job
+
+
+def path_map(env: dict | None = None) -> list[tuple[str, str]]:
+    """FARM_PATH_MAP="/mnt/studio=/Users/me/CSStudio/share;/a=/b" -> [(from, to), ...]."""
+    raw = (env if env is not None else os.environ).get("FARM_PATH_MAP", "")
+    pairs = []
+    for part in raw.split(";"):
+        if "=" in part:
+            a, b = part.split("=", 1)
+            if a.strip():
+                pairs.append((a.strip().rstrip("/"), os.path.expanduser(b.strip()).rstrip("/")))
+    return pairs
+
+
+def map_paths(value, pairs):
+    if isinstance(value, str):
+        for a, b in pairs:
+            if value == a or value.startswith(a + "/"):
+                return b + value[len(a):]
+        return value
+    if isinstance(value, list):
+        return [map_paths(v, pairs) for v in value]
+    if isinstance(value, dict):
+        return {k: map_paths(v, pairs) for k, v in value.items()}
+    return value
+
+
+def workflow_argv(job: dict, root=None, env: dict | None = None) -> list[str]:
+    """Write the job file gtn_run_workflow.py reads and return the command that runs it here."""
+    env = env if env is not None else os.environ
+    runner = env.get("FARM_RUN_WORKFLOW")
+    if not runner:
+        raise RuntimeError("FARM_RUN_WORKFLOW is not set on this worker")
+    r = farm_root(root)
+    jobs_dir = r / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    spec = map_paths(job["gtn_job"], path_map(env))
+    spec["result"] = str(jobs_dir / f"{job['id']}.result.json")
+    # Lets the runner send results back to the machine that submitted the job (see farm_results.py).
+    spec["farm"] = {"job_id": job["id"], "root": str(r), "meta": job.get("meta") or {},
+                    "path_map": [list(p) for p in path_map(env)]}
+    jf = jobs_dir / f"{job['id']}.json"
+    jf.write_text(json.dumps(spec, indent=2))
+    return shlex.split(runner) + [str(jf)]
+
+
 def claim(pool: str, worker: str, root=None) -> tuple[Path, dict] | None:
     r = farm_root(root)
     for p in _jobs(r, "pending"):
@@ -109,16 +174,27 @@ def run_job(path: Path, job: dict, root=None) -> str:
     log = r / "logs" / f"{job['id']}.log"
     env = {**os.environ, **{k: str(v) for k, v in (job.get("env") or {}).items()}}
     t0 = time.time()
+    if job.get("gtn_job") and not job.get("argv"):
+        try:
+            job["run_argv"] = workflow_argv(job, root)
+        except Exception as e:  # noqa: BLE001
+            job["run_argv"] = []
+            with open(log, "a") as fh:
+                fh.write(f"could not prepare workflow job: {e}\n")
+    argv = job.get("argv") or job.get("run_argv") or []
     with open(log, "a") as fh:
-        fh.write(f"\n=== attempt {job['attempts']} on {job.get('worker')} at {_now()}\n$ {' '.join(job['argv'])}\n")
+        fh.write(f"\n=== attempt {job['attempts']} on {job.get('worker')} at {_now()}\n$ {' '.join(argv)}\n")
         fh.flush()
         try:
-            rc = subprocess.run(job["argv"], cwd=job.get("cwd") or None, env=env,
+            if not argv:
+                raise OSError("no command to run")
+            rc = subprocess.run(argv, cwd=job.get("cwd") or None, env=env,
                                 stdout=fh, stderr=subprocess.STDOUT).returncode
         except OSError as e:
             fh.write(f"could not start: {e}\n")
             rc = 127
     secs = round(time.time() - t0, 1)
+    _copy_result_paths(job, root)
     job["history"].append({"attempt": job["attempts"], "worker": job.get("worker"),
                            "rc": rc, "seconds": secs, "ended": _now()})
     job.update(rc=rc, seconds=secs, ended=_now())
@@ -131,6 +207,21 @@ def run_job(path: Path, job: dict, root=None) -> str:
     _write_json(path, job)
     os.replace(path, r / "queue" / state / path.name)
     return state
+
+
+def _copy_result_paths(job: dict, root=None) -> None:
+    """Record where a workflow job's results went (results file, saved copy) on the job itself."""
+    if not job.get("gtn_job"):
+        return
+    rf = farm_root(root) / "jobs" / f"{job['id']}.result.json"
+    try:
+        record = json.loads(rf.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    for key in ("farm_results", "saved_copy", "saved_copy_error", "error"):
+        if record.get(key):
+            job[key] = record[key]
+    job["result_file"] = str(rf)
 
 
 def recover(worker: str, root=None) -> int:
@@ -262,6 +353,13 @@ def main(argv=None) -> int:
     s.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS)
     s.add_argument("--meta", nargs="*", default=[], help="k=v pairs")
     s.add_argument("argv", nargs=argparse.REMAINDER)
+    sw = sub.add_parser("submit-workflow")
+    sw.add_argument("workflow")
+    sw.add_argument("--pool", default="cpu")
+    sw.add_argument("--name")
+    sw.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS)
+    sw.add_argument("--set", nargs="*", default=[], help='node.param=value (node names may contain spaces: "Denoise (NAFNet).output_file=/x")')
+    sw.add_argument("--meta", nargs="*", default=[], help="k=v pairs")
     w = sub.add_parser("worker")
     w.add_argument("--pool", default="cpu")
     w.add_argument("--name")
@@ -280,6 +378,16 @@ def main(argv=None) -> int:
         cmd = a.argv[1:] if a.argv[:1] == ["--"] else a.argv
         meta = dict(kv.split("=", 1) for kv in a.meta)
         job = submit(cmd, pool=a.pool, name=a.name, meta=meta, attempts=a.attempts, cwd=a.cwd, root=root)
+        print(job["id"])
+    elif a.cmd == "submit-workflow":
+        sets: dict = {}
+        for kv in a.set:
+            key, val = kv.split("=", 1)
+            node, param = key.rsplit(".", 1)
+            sets.setdefault(node, {})[param] = val
+        meta = dict(kv.split("=", 1) for kv in a.meta)
+        wf = str(Path(a.workflow).resolve())
+        job = submit_workflow(wf, pool=a.pool, name=a.name, sets=sets, meta=meta, attempts=a.attempts, root=root)
         print(job["id"])
     elif a.cmd == "worker":
         worker_loop(a.pool, a.name, a.once, root=root)

@@ -1,0 +1,5 @@
+#!/bin/sh
+# The Griptape desktop app opens its sign-in page by spawning `chromium-browser` directly. The real
+# /usr/bin/chromium-browser has no --no-sandbox and dies silently in a container, so route it through
+# the webtop's /usr/bin/chromium wrapper (adds --no-sandbox, reuses the open Chromium window).
+exec /usr/bin/chromium "$@"

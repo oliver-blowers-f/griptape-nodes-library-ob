@@ -1,0 +1,23 @@
+#!/bin/bash
+# Griptape Nodes DESKTOP app (Electron, bundles its own engine) for the CS Studio desktops.
+# Prepares the same engine config as the browser launcher (workspace on the volume, OB TOOLING
+# registered from /config/ob-tools), then starts the app from the extracted AppImage.
+set -u
+export HOME=${HOME:-/config}
+APPDIR=/opt/griptape-nodes-desktop
+[ -w "$HOME/.cache" ] || export XDG_CACHE_HOME=$HOME/.local/cache UV_CACHE_DIR=$HOME/.local/cache/uv
+LOG=$HOME/.local/state/griptape-nodes-desktop.log
+mkdir -p "$(dirname "$LOG")"
+# A gtn:// sign-in callback just hands the URL to the running app (single instance): skip setup.
+case "${1:-}" in gtn:*) ;; *) /opt/csstudio/bin/csstudio-griptape --setup-app >>"$LOG" 2>&1 || true ;; esac
+# Sign-in: the app spawns `chromium-browser`; /opt/csstudio/bin/chromium-browser (ahead of /usr/bin)
+# adds --no-sandbox. CHROME_DESKTOP makes the
+# app register THIS .desktop for gtn:// callbacks (it otherwise registers griptape-nodes.desktop,
+# which is the browser-editor launcher, so the callback never reached the app).
+export PATH=/opt/csstudio/bin:$PATH CHROME_DESKTOP=griptape-nodes-desktop.desktop
+xdg-mime default griptape-nodes-desktop.desktop x-scheme-handler/gtn 2>/dev/null || true
+# The app's updater refuses to start unless it thinks it runs as an AppImage. Updates are
+# disabled: the image is the source of truth, rebuild the image to update the app.
+export APPDIR APPIMAGE=$APPDIR/AppRun GTN_DESKTOP_DISABLE_UPDATES=1
+# Containers have no user namespaces / setuid sandbox, so Chromium's sandbox must be off.
+exec "$APPDIR/AppRun" --no-sandbox "$@" >>"$LOG" 2>&1

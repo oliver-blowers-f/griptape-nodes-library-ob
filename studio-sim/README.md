@@ -62,3 +62,47 @@ farmq list | farmq requeue <job_id> | farmq worker --pool gpu --name mac
 ```
 
 Tests: `python -m pytest studio-sim/tests`.
+
+### Send a workflow to the farm (artist + supervisor desktops)
+
+- **Applications > Graphics > Send workflow to farm**: pick a saved workflow (`.py`, starts in
+  `/mnt/studio/work/<machine>/griptape`), give a job name, choose the pool (`cpu` = farm container,
+  `gpu` = the Mac worker below). It shows the job id; watch it at http://farm.localhost:8090.
+- Or in the file manager: right-click a `.py` > **Send to farm**.
+- Or in a terminal: `farmq submit-workflow WORKFLOW.py [--pool cpu|gpu] [--name N] [--set "Node.param=value"]`.
+
+The workflow must be on the studio share. The farm runs it headless with `csstudio-run-workflow`
+(Griptape config in `/mnt/studio/_farm/home`, workspace `/mnt/studio/_farm/griptape`, OB TOOLING registered).
+Results: `_farm/jobs/<id>.result.json`, log `_farm/logs/<id>.log`.
+
+### Results come back into your graph
+
+Jobs sent from Griptape's **Publish > CS Studio Farm** (or Send to farm) record which machine sent them
+(`submitter_host`: the hostname, `mac` on the Mac), the workflow and a `submit_id`. When the job finishes:
+
+1. The farm writes `_farm/results/<job>.json` (every node's output values, encoded with Griptape's own value
+   codec) and saves a copy of the workflow with those values filled in as `<workflow>_farm_<job>.py` next to
+   the original (in `/mnt/studio/work/<machine>/griptape`), so it shows in Griptape's workflow list.
+   Outputs that use the workflow's default `{outputs}` folder already land next to the workflow.
+2. OB TOOLING, loaded in your Griptape Nodes app, watches the farm for your machine's finished jobs
+   (every 5 s, background thread; only where the farm is reachable: `/mnt/studio/_farm` or the Mac's
+   `~/CSStudio/share/_farm`). If that workflow is **open**, it puts the values onto the matching nodes and
+   marks them resolved, the same events a local run sends, so the graph looks as if it rendered here.
+   Save to keep them. A notification says "Results loaded into your open graph".
+3. If the workflow isn't open (or its nodes changed), a notification offers **Open saved copy**, which opens
+   the filled-in copy in Griptape. Failed jobs get a notification with the log path.
+
+Each job is delivered once (state in `~/.local/state/ob_tools/farm_delivered.json`); jobs older than 24 h
+are ignored. Turn the watcher off with `OB_FARM_WATCHER=0`. After updating OB TOOLING, quit and reopen the
+Griptape Nodes app so it loads the new library.
+
+### GPU worker on the Mac
+
+```bash
+bash studio-sim/mac/gpu-worker.sh
+```
+
+Mounts the share at `~/CSStudio/share` if needed (`SMB_PASS=...` if you changed it), then works the `gpu`
+pool with the Griptape Nodes app's own Python and the Mac's existing Griptape config (OB TOOLING,
+keys), with MPS. Paths `/mnt/studio/...` are mapped to the share. Ctrl-C stops it; the share stays mounted
+(`umount ~/CSStudio/share` to remove it).

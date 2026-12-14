@@ -1,6 +1,7 @@
 {
   "name": "OB TOOLING",
   "library_schema_version": "0.10.0",
+  "advanced_library_path": "ob_tools/advanced_library.py",
   "metadata": {
     "author": "Oliver",
     "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML, and automated multi-object cleanup (text-prompted video masks + a video edit model) to a layered EXR and Nuke script",

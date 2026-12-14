@@ -15,7 +15,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ffmpeg git curl ca-certificates \
+      ffmpeg git curl ca-certificates zenity libnotify-bin \
  && rm -rf /var/lib/apt/lists/*
 
 # webtop:ubuntu-xfce is now Ubuntu 26.04 (Python 3.14, no torch 2.7 wheels), so the venv
@@ -40,12 +40,26 @@ ENV PATH=/opt/csstudio/venv/bin:/opt/csstudio/bin:$PATH \
     STUDIO_ROOT=/mnt/studio \
     OB_TOOLS=/opt/ob-tools
 
+# Griptape Nodes desktop app: official Linux ARM64 AppImage, extracted (no FUSE in containers).
+ARG GTN_DESKTOP_URL=https://griptape-nodes-desktop-releases-1.s3.us-west-2.amazonaws.com/stable/ai.griptape.nodes.desktop-linux-arm64-stable.AppImage
+RUN cd /tmp && curl -fsSL -o gtn.AppImage "$GTN_DESKTOP_URL" && chmod +x gtn.AppImage \
+ && ./gtn.AppImage --appimage-extract >/dev/null && mv squashfs-root /opt/griptape-nodes-desktop \
+ && rm gtn.AppImage && chmod -R a+rX /opt/griptape-nodes-desktop \
+ && install -Dm644 /opt/griptape-nodes-desktop/ai.griptape.nodes.desktop.png \
+      /usr/share/pixmaps/ai.griptape.nodes.desktop.png
 COPY farmq/farmq.py /opt/csstudio/farmq/farmq.py
 COPY image/bin/ /opt/csstudio/bin/
 # Dashboard service for the supervisor desktop (webtop runs /custom-services.d).
 COPY image/services/ /custom-services.d/
+# Applications menu entries (artist + super): desktop app, plus the older browser launcher.
+COPY image/share/griptape-nodes.desktop image/share/griptape-nodes-desktop.desktop \
+     image/share/csstudio-send-to-farm.desktop /usr/share/applications/
+# Thunar "Send to farm" right-click action for *.py (desktops run /custom-cont-init.d at start).
+COPY image/cont-init/ /custom-cont-init.d/
 # Repo files are mode 600 on the Mac: make them readable + executable for uid 1000.
-RUN chmod 755 /opt/csstudio/bin/* /custom-services.d/* /opt/csstudio/farmq/farmq.py \
+RUN chmod 644 /usr/share/applications/griptape-nodes*.desktop /usr/share/applications/csstudio-send-to-farm.desktop \
+ && chmod 755 /custom-cont-init.d/* \
+ && chmod 755 /opt/csstudio/bin/* /custom-services.d/* /opt/csstudio/farmq/farmq.py \
  && chmod 755 /opt/csstudio/farmq \
  && ln -sf /opt/csstudio/farmq/farmq.py /opt/csstudio/bin/farmq \
  && chmod +x /opt/csstudio/farmq/farmq.py

@@ -1,0 +1,85 @@
+#!/bin/bash
+# Griptape Nodes launcher for the CS Studio desktops (Applications menu entry).
+#   csstudio-griptape            configure on first run, start the engine, open the editor
+#   csstudio-griptape --engine   run the engine in this terminal (used by the launcher's terminal window)
+#   csstudio-griptape --setup    configure only (no engine, no browser)
+set -u
+export HOME=${HOME:-/config}
+VENV=/opt/csstudio/venv
+GTN=$VENV/bin/gtn
+EDITOR_URL=https://nodes.griptape.ai
+WORKSPACE=${GTN_WORKSPACE:-/mnt/studio/work/$(hostname)/griptape}
+LIB_DIR=$HOME/ob-tools
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/griptape_nodes/griptape_nodes_config.json
+# /config/.cache is root-owned in the volume (left by the image build), so use a cache abc can write.
+[ -w "$HOME/.cache" ] || export XDG_CACHE_HOME=$HOME/.local/cache UV_CACHE_DIR=$HOME/.local/cache/uv
+LOG=$HOME/.local/state/csstudio-griptape.log
+mkdir -p "$(dirname "$LOG")"
+
+notify() { command -v notify-send >/dev/null && notify-send "Griptape Nodes" "$1" || true; echo "$1"; }
+
+setup() {
+    mkdir -p "$WORKSPACE" || { notify "Cannot create workspace $WORKSPACE"; exit 1; }
+    # Writable copy of the OB TOOLING library (the repo mount is read-only and holds the Mac's .venv).
+    rsync -a --delete --exclude .venv --exclude .git --exclude __pycache__ \
+        --exclude studio-sim --exclude GriptapeNodes /opt/ob-tools/ "$LIB_DIR/"
+    if [ ! -f "$CONF" ]; then
+        local key=""
+        [ -r /run/secrets/griptape_key ] && key=$(tr -d '[:space:]' </run/secrets/griptape_key)
+        (cd "$WORKSPACE" && "$GTN" init --no-interactive --api-key "$key" \
+            --workspace-directory "$WORKSPACE" --storage-backend local --no-register-diffusers-library) >>"$LOG" 2>&1 \
+            || { notify "gtn init failed, see $LOG"; exit 1; }
+    fi
+    register "$CONF"
+}
+
+# Point an engine config at the volume workspace and register OB TOOLING (idempotent).
+register() {
+    "$VENV/bin/python" - "$1" "$LIB_DIR/griptape-nodes-library.json" "$WORKSPACE" <<'PY'
+import json, sys, pathlib
+conf, lib, ws = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+d = json.loads(conf.read_text()) if conf.exists() else {}
+d["workspace_directory"] = ws
+libs = (d.setdefault("app_events", {}).setdefault("on_app_initialization_complete", {})
+         .setdefault("libraries_to_register", []))
+paths = [x if isinstance(x, str) else x.get("path") for x in libs]
+if lib not in paths:
+    libs.append(lib)
+conf.parent.mkdir(parents=True, exist_ok=True)
+conf.write_text(json.dumps(d, indent=2))
+PY
+}
+
+engine_running() { pgrep -u "$(id -u)" -f "bin/gtn engine" >/dev/null; }
+
+# The desktop app runs its engine with its OWN XDG_CONFIG_HOME, so it never reads $CONF. After the app's
+# onboarding has written its config, apply the same workspace + OB TOOLING registration to it.
+APP_DIR=$HOME/.config/"Griptape Nodes"
+APP_CONF=$APP_DIR/xdg_config_home/griptape_nodes/griptape_nodes_config.json
+setup_app() {
+    [ -f "$APP_CONF" ] || return 0
+    register "$APP_CONF"
+    printf '{\n\t"workspaceDirectory": "%s"\n}' "$WORKSPACE" >"$APP_DIR/gtn-workspace.json"
+}
+
+case "${1:-}" in
+    --setup) setup; exit 0 ;;
+    --setup-app) setup; setup_app; exit 0 ;;
+    --engine)
+        cd "$WORKSPACE"
+        echo "Griptape Nodes engine (workspace $WORKSPACE). Close this window to stop it."
+        "$GTN" engine 2>&1 | tee -a "$LOG"
+        echo; read -rp "Engine stopped. Press Enter to close." _ ;;
+    *)
+        if ! engine_running; then
+            setup
+            : >"$LOG"   # fresh log so the wait below only sees this engine
+            xfce4-terminal --title "Griptape Nodes engine" --command "/opt/csstudio/bin/csstudio-griptape --engine" &
+            for _ in $(seq 1 90); do
+                grep -qi "Engine is ready" "$LOG" 2>/dev/null && break
+                sleep 2
+            done
+        fi
+        xdg-open "$EDITOR_URL" >/dev/null 2>&1 || chromium "$EDITOR_URL" >/dev/null 2>&1 &
+        ;;
+esac

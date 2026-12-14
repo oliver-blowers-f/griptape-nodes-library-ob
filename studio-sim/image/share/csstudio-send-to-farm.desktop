@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Send workflow to farm
+Comment=Queue a saved Griptape workflow on the CS Studio render farm
+Exec=/opt/csstudio/bin/csstudio-send-to-farm %f
+Icon=network-server
+Terminal=false
+Categories=Graphics;
+MimeType=text/x-python;

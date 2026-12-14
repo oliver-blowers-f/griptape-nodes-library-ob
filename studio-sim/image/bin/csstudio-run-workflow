@@ -1,0 +1,28 @@
+#!/bin/bash
+# Farm runner for `farmq submit-workflow` jobs (FARM_RUN_WORKFLOW on the farm machine).
+#   csstudio-run-workflow JOBFILE.json
+# Prepares a headless Griptape engine config once per container start (same as the desktops'
+# csstudio-griptape --setup: key from the secret, OB TOOLING from a writable copy), then runs the
+# saved workflow with batch/gtn_run_workflow.py.
+set -euo pipefail
+[ $# -eq 1 ] || { echo "usage: $0 JOBFILE.json" >&2; exit 2; }
+export HOME=${HOME:-/mnt/studio/_farm/home}
+export GTN_WORKSPACE=${GTN_WORKSPACE:-/mnt/studio/_farm/griptape}
+export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+mkdir -p "$HOME" "$XDG_CACHE_HOME"
+MARK=/tmp/csstudio-griptape-ready
+if [ ! -f "$MARK" ]; then
+    # Several workers may start at once: one sets up, the others wait for it.
+    exec 9>/tmp/csstudio-griptape.lock
+    flock 9
+    if [ ! -f "$MARK" ]; then
+        /opt/csstudio/bin/csstudio-griptape --setup
+        # A headless run doesn't download the standard library (the desktop engine does at start).
+        [ -d "$GTN_WORKSPACE/libraries/griptape-nodes-library-standard" ] \
+            || (cd "$GTN_WORKSPACE" && /opt/csstudio/venv/bin/gtn libraries sync)
+        touch "$MARK"
+    fi
+    flock -u 9
+fi
+cd "$GTN_WORKSPACE"
+exec /opt/csstudio/venv/bin/python /opt/ob-tools/batch/gtn_run_workflow.py "$1"

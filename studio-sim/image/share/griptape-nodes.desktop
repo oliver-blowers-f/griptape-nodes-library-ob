@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Griptape Nodes (browser)
+Comment=Start the Griptape Nodes engine in a terminal and open the web editor
+Exec=/opt/csstudio/bin/csstudio-griptape
+Icon=applications-graphics
+Terminal=false
+Categories=Graphics;
