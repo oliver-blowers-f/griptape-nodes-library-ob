@@ -5,6 +5,13 @@
 #   csstudio-griptape --setup    configure only (no engine, no browser)
 set -u
 export HOME=${HOME:-/config}
+# Qwen (Kickoff planner, agents) runs in Ollama on the Mac; containers reach it here.
+export CSSTUDIO_OLLAMA_HOST=${CSSTUDIO_OLLAMA_HOST:-http://host.docker.internal:11434}
+# Flow (Kickoff Provision/Progress): the engine's venv has shotgun_api3; the key is the flow_key secret.
+export CSSTUDIO_FLOW_PYTHON=${CSSTUDIO_FLOW_PYTHON:-/opt/csstudio/venv/bin/python}
+if [ -r /run/secrets/flow_key ] && [ ! -e "$HOME/.config/csstudio/flow_key" ]; then
+    mkdir -p "$HOME/.config/csstudio" && ln -s /run/secrets/flow_key "$HOME/.config/csstudio/flow_key"
+fi
 VENV=/opt/csstudio/venv
 GTN=$VENV/bin/gtn
 EDITOR_URL=https://nodes.griptape.ai
@@ -31,6 +38,9 @@ setup() {
             || { notify "gtn init failed, see $LOG"; exit 1; }
     fi
     register "$CONF"
+    # The rest of the Mac's libraries (image/share/gtn-libraries.json): pinned clones + downloads.
+    /opt/csstudio/bin/csstudio-libraries "$CONF" "$WORKSPACE/libraries" --ob-tools "$LIB_DIR" >>"$LOG" 2>&1 \
+        || notify "Library setup had errors, see $LOG"
 }
 
 # Point an engine config at the volume workspace and register OB TOOLING (idempotent).
@@ -59,6 +69,8 @@ APP_CONF=$APP_DIR/xdg_config_home/griptape_nodes/griptape_nodes_config.json
 setup_app() {
     [ -f "$APP_CONF" ] || return 0
     register "$APP_CONF"
+    /opt/csstudio/bin/csstudio-libraries "$APP_CONF" "$HOME/Documents/GriptapeNodes/libraries" --ob-tools "$LIB_DIR" \
+        >>"$LOG" 2>&1 || notify "Library setup had errors, see $LOG"
     printf '{\n\t"workspaceDirectory": "%s"\n}' "$WORKSPACE" >"$APP_DIR/gtn-workspace.json"
 }
 

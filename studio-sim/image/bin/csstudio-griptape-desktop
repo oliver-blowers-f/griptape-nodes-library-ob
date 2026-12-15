@@ -4,6 +4,13 @@
 # registered from /config/ob-tools), then starts the app from the extracted AppImage.
 set -u
 export HOME=${HOME:-/config}
+# Qwen (Kickoff planner, agents) runs in Ollama on the Mac; containers reach it here.
+export CSSTUDIO_OLLAMA_HOST=${CSSTUDIO_OLLAMA_HOST:-http://host.docker.internal:11434}
+# Flow (Kickoff Provision/Progress): the engine's venv has shotgun_api3; the key is the flow_key secret.
+export CSSTUDIO_FLOW_PYTHON=${CSSTUDIO_FLOW_PYTHON:-/opt/csstudio/venv/bin/python}
+if [ -r /run/secrets/flow_key ] && [ ! -e "$HOME/.config/csstudio/flow_key" ]; then
+    mkdir -p "$HOME/.config/csstudio" && ln -s /run/secrets/flow_key "$HOME/.config/csstudio/flow_key"
+fi
 APPDIR=/opt/griptape-nodes-desktop
 [ -w "$HOME/.cache" ] || export XDG_CACHE_HOME=$HOME/.local/cache UV_CACHE_DIR=$HOME/.local/cache/uv
 LOG=$HOME/.local/state/griptape-nodes-desktop.log

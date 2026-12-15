@@ -35,7 +35,8 @@ KEYF=$HOME/.config/csstudio/griptape_cloud_key
 [ -z "${GT_CLOUD_API_KEY:-}" ] && [ -s "$KEYF" ] && export GT_CLOUD_API_KEY=$(tr -d '[:space:]' <"$KEYF")
 
 export FARM_ROOT=$SHARE/_farm
-export FARM_PATH_MAP="/mnt/studio=$SHARE"
+# Studio paths, plus the container tools a command job names (farm_chain via supervise.py).
+export FARM_PATH_MAP="/mnt/studio=$SHARE;/opt/ob-tools=$REPO;/opt/csstudio/venv/bin/python=$PY"
 export FARM_RUN_WORKFLOW="$(printf '%q' "$PY") $(printf '%q' "$REPO/batch/gtn_run_workflow.py")"
 export PYTORCH_ENABLE_MPS_FALLBACK=1
 echo "GPU worker mac-gpu: queue $FARM_ROOT, python $PY"

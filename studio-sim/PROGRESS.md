@@ -192,3 +192,138 @@ Spec: https://claude.ai/artifact/SgdaxKXLzGfrpsVQ39FPV5 (Claude Doc, decisions i
   has no open_workflows: falls back to notification), after_library_nodes_loaded starting it in the app
   (headless LocalWorkflowExecutor here didn't load libraries; the publisher uses the same hook and works).
 
+- 2026-12-14 15:40 Local Qwen agents + Kickoff planner on Qwen (Oliver: keep running costs to hardware and Griptape,
+  no Claude in the loop). NEW ob_tools/agents/ (Griptape Agent on OllamaPromptDriver, qwen4:35b-a3b-q4_K_M, num_ctx
+  32768 per request): roles.py (supervisor/artist/wrangler read/write roots, <root>/_agents/roles.json overrides),
+  guard.py (read inside read roots, create NEW files only inside write roots, no delete/rename/overwrite; refusals
+  to <root>/_agents/audit/<role>.jsonl), orders.py (JSON work orders, claim by rename, pending/claimed/done),
+  memory.py (role notes, studio inbox, show notes), tools.py, agent.py, CLI `python -m ob_tools.agents`.
+  NEW ob_tools/core/kickoff/qwen.py + node KickoffPlanQwen "Kickoff Plan Shot (Qwen)" (ob_tools/nodes/kickoff_qwen.py,
+  registered after KickoffShotBrief; library 0.9.2 -> 0.9.3). NEW batch/qwen_replan_check.py. `ollama` (0.6.5)
+  added to image/requirements.txt (not rebuilt) and installed into the running super + artist venvs and repo .venv.
+  Tests: 12 new; repo 356 -> 368 passed (38 skipped).
+  VERIFIED: re-plan of pine05 + pine06 with Qwen (~/CSStudio/qwen_check/20261214T153328/report.md): 10 shots, same
+  task list on 9, 0 parse failures, 139 s model time (5.7-22.2 s/shot, ~100 tok/s). Differs on pine05_001_0030: Qwen
+  read "reduce the red stain" as cleanup, Claude as replace_look (and Qwen asked about it). Qwen also merged
+  pine05_001_0020's buoys + ropes into 2 objects (Claude: 4). Agent smoke test, artist role, real Qwen: order
+  20261214T153630_fc381d done in 19.2 s (plan_v001.md + role note); order 20261214T153659_0d6a08 asked for a write
+  into publish/ -> refused by the guard, logged in _agents/audit/artist.jsonl, file written in work/ instead and
+  escalated to supervisor (order 20261214T153712_805a62 left pending). Scratch show /mnt/studio/shows/agent_test.
+  NOT WORKING: the harness inside the artist container. Artist mounts /mnt/studio read-only (only work/ and
+  _farm/queue/pending are writable), so it can't create _agents/, claim orders or write memory/ or shows/*/work.
+  The smoke test ran the artist role in super (same image, same guard). Needs a decision on artist mounts or on
+  where agent inboxes, memory and show work folders live.
+- 2026-12-14 15:55 Ingest folder for the pipeline-flexibility test: /mnt/studio/ingest/pine_agents_test/ (Mac:
+  ~/CSStudio/share/ingest/pine_agents_test/). plates/sh_0010..sh_0050 = full v001 Pine plates (145/45/145/101/145
+  frames, 8.2 GB, files 444 / dirs 555, owner abc) + briefs.csv (plate_path,brief,colourspace,first_frame; Oliver's
+  5 briefs verbatim; ACES2065-1; first_frame 1076 on sh_0030/sh_0050 as in the pine05/06 CSV). Kickoff's
+  read_shot_csv in super parses all 5 rows and finds every plate. Kickoff not run.
+- 2026-12-14 15:55 Mac libraries on the studio machines (applied 15:51 on Oliver's OK). Mac has standard 0.92.1,
+  diffusers 0.10.0, advanced-media 0.73.0 (+ patches/advanced-media-dino-sam2-device-dropdown.patch), opencolorio
+  1.0.0, openexr 0.5.0, flow-production-tracking 0.2.0, OB TOOLING. Containers have standard 0.93.0 (d7215d80,
+  newer than the Mac's fcd9f94f) everywhere, diffusers 0.10.0 only in super's desktop app, OB TOOLING.
+  NEW image/share/gtn-libraries.json (the Mac set: standard/diffusers/advanced-media by @stable like the Mac config,
+  opencolorio/openexr/FPT pinned to the Mac's commits) + image/bin/csstudio-libraries (additive only: adds missing
+  libraries to a config, clones missing ones, applies the SAM2 device patch, never moves/updates/deletes an
+  existing library). csstudio-griptape --setup / --setup-app call it; Dockerfile copies the manifest. Files copied
+  into the running super/artist/farm (configs backed up as *.bak-20261214-1550) and run on: farm headless config
+  (/mnt/studio/_farm/griptape/libraries), super + artist browser/headless config (work/<host>/griptape/libraries)
+  and desktop-app config (/config/Documents/GriptapeNodes/libraries). Added diffusers + advanced-media (Mac's
+  commits b856fa50 / ac3164cf, SAM2 device patch applied) and opencolorio/openexr/FPT at the Mac's commits;
+  standard left at 0.93.0 (newer than the Mac's 0.92.1); super's desktop-app diffusers (219b5683) left as it was.
+  VERIFIED headless engine 0.117 load (LoadLibrariesRequest) in super/artist/farm: all 7 libraries load. GOOD:
+  OpenColorIO, FPT. FLAWED: OB TOOLING (torch shadows engine torch), OpenEXR + standard (deprecated-node warnings),
+  Diffusers + Advanced Media (load, but "needs compute cuda, mps": their nodes can't execute on the CPU-only ARM64
+  containers; GPU work stays on the Mac gpu worker). Farm's OB TOOLING copy then refreshed to 0.9.3 (rsync
+  without --delete; a --delete dry run listed nothing to remove). farm-hello jobs 20261214T155305_187ab1 and
+  20261214T155358_9f72e4 (after the 0.9.3 refresh) done on farm-w1.
+  Image not rebuilt (next build picks the files up). Desktop apps need a restart to load the new libraries.
+- 2026-12-14 16:05 Artist agents run in the ARTIST container (Oliver's decision card 15:59: "Artist container, narrow
+  write"). compose.yaml: artist keeps /mnt/studio read-only and gets volume-subpath rw mounts (same style as work/
+  and the farm queue) for _agents/inbox/artist, _agents/inbox/supervisor/pending (send only), _agents/audit,
+  memory/roles/artist, memory/observations and shows (shot work folders; publish/ is protected by Kickoff's
+  444/555 on disk; agent_test's hand-made publish set to 444/555 too, the only show). Folders created first, then
+  `docker compose up -d --no-deps artist` (recreated only artist; it picked up the current image). Recreating drops
+  live /opt changes, so re-applied: csstudio-libraries + gtn-libraries.json + csstudio-griptape, `ollama` 0.6.5 in
+  /opt/csstudio/venv (all already in the image files; a rebuild makes them stick). /config (OB TOOLING 0.9.3 copy,
+  Griptape configs) and the library clones on the volume survived.
+  VERIFIED in artist: desktop https://localhost:3001 -> 200; headless engine loads all 7 libraries (same fitness as
+  before). As abc, OS refuses (Read-only file system / Permission denied): memory/studio, mkdir memory/rules,
+  memory/roles/supervisor, _agents/inbox/wrangler, _agents/inbox/supervisor/claimed, ingest/, publish/,
+  shows/agent_test/publish/sh0010/x; the shot work folder is writable. Real Qwen orders run in artist:
+  20261214T160117_aeafa2 done 18.8 s (plan_v002.md + role note, no refusals); 20261214T160136_1cf096 done 18.9 s,
+  publish write refused by the guard + audit log, overwrite of work/approved.txt refused ("agents never
+  overwrite"), escalated to supervisor (20261214T160152_b4a6c0 pending, with 20261214T153712_805a62).
+  CAVEATS: publish/ read-only is by file mode, so a process running as abc could chmod it back (the agent tools
+  can't); memory notes: the model writes its own "date [tag]" prefix, so lines get it twice, and one note counts
+  attempts wrongly ("third confirmation").
+- 2026-12-14 16:07 Agent note fix (memory.py strips a model-typed date/[tag] and appends "(order <id>)"; MemoryTool
+  passes the order id; add_note told to write only what tool results confirmed; +1 test): repo 369 passed / 38 skipped;
+  OB TOOLING resynced into super/artist/farm (no --delete; dry run: nothing to delete); order 20261214T160623_604e91
+  in artist done 11.7 s, note now single-prefixed with its order id.
+
+## 2026-12-14 16:20 — Kickoff v004 on Qwen + farm one-task research
+
+- `workflows/kickoff-workflow-v004.py`: v003 with "Plan Shot (Claude)" (Describe Image) replaced by
+  KickoffPlanQwen "Plan Shot (Qwen)" at the same spot in the For Each group. Wired reference_image and
+  prompt from Kickoff Shot Brief, reply -> Kickoff Write Plan.reply. The Claude provider/model values are gone.
+  A copy (is_template false) is in ~/Documents/GriptapeNodes. Library 0.9.3 -> 0.9.4, v004 listed after v003.
+- Headless build in super: v003 and v004 both 13 nodes, 0 placeholders, 24 connections, 0 errors.
+- `CSSTUDIO_OLLAMA_HOST=http://host.docker.internal:11434` in compose's shared env, plus a default in
+  csstudio-griptape, csstudio-griptape-desktop and csstudio-run-workflow (also copied live into super/artist/farm).
+- Dry Kickoff in super (job: /mnt/studio/work/super/griptape/kickoff_dry/job.json, approve off,
+  Provision dry_run on): 125 s wall, Qwen 107 s over 5 shots. Stopped at Review; nothing reached Flow.
+  Show folder: /mnt/studio/shows/pine_agents_test (24-frame test plates in publish, 5 plans in plans/).
+  0010 + 0050 -> missing_workflows (genai_shot_replace, static_conversion); 0020/0040 cleanup; 0030 replace_look+replace.
+- Research (no build): farm one-task = `farmq submit ... run_batch.py <1-row csv> --tasks <id>` (what the
+  bridge itself does), output template ../../../../work/{shot}/{task}/v###/. See the report for details.
+
+## 2026-12-14 16:25 — Agents phase 2: Supervisor routing (dry)
+
+- Added ob_tools/agents/route.py, supervise.py, tests/test_route.py; orders.py updated (supervisor may send
+  to "human"; old copy kept as orders.py.bak-p2). Tests: 379 passed, then 387 with farm_chain's.
+- New batch/farm_chain.py (+ tests/test_farm_chain.py, run_batch mocked): runs a Supervisor job spec's tasks
+  in order, one run_batch.py call each like flow_bridge (one-row CSV, tasks.json, --runs-dir
+  <show>/supervisor/batch_runs/<shot>, --tasks <id>); plate hand-off, comp elements as upstream_elements;
+  stops at the first failure; report in <show>/supervisor/chain/. No Flow.
+- Synced into super/artist (/config/ob-tools) and farm (/mnt/studio/_farm/home/ob-tools); /opt/ob-tools is the repo mount.
+- Dry `supervise /mnt/studio/shows/pine_agents_test --all` in super: 0020/0030/0040 -> farm (pool gpu),
+  0010/0050 -> artist (2 build_task orders). Nothing submitted, no order run. farm_chain --dry-run on 0030: planned denoise.
+
+## 2026-12-14 16:45 — 0040 farm run; cleanup = Nano + LTX on the chain; 10 test frames
+
+- Real run (Oliver, 16:26): 0040 chain on the Mac GPU worker (farmq job 20261214T162823_eb3e22, attempts 1):
+  denoise 64.6 s, lens 19.9 s, cleanup (FLUX) 256.6 s $0.03, comp 60.4 s; all ok. Fixes: farmq maps command
+  jobs' argv/cwd through FARM_PATH_MAP; gpu-worker.sh maps /opt/ob-tools and the container python; farm_chain maps spec paths.
+- Oliver (16:40): the chain's cleanup is Cleanup Look -> Cleanup Paint, like Flow. supervise.run_tasks reuses
+  kickoff plan.flow_tasks (removals fold into replace; >241-frame shots keep FLUX cleanup). Note: plan.frame_count
+  is the ingested count, so that rule only triggers on full-length ingests.
+- Test frames: Kickoff default and minimum 24 -> 10 (ingest.py, node message, kickoff-workflow-v004 + GriptapeNodes copy).
+  LTX Shot Edit has no frame minimum (max 241, 20-30 fps); Nano Banana works on stills.
+- Tests 394 passed / 38 skipped. Synced to super/artist/farm. Dry supervise (orders to a scratch root
+  /mnt/studio/work/super/supervise_dry): 0020/0040 -> denoise, lens, cleanup_look, cleanup_paint, comp.
+
+## 2026-12-14 17:00 — Flow project pine_agents_test (id 355) + farm chain Flow reporting
+
+- Oliver (decision 16:46): plans approved (approved_by "Oliver (decision 16:46)"; originals in
+  shows/pine_agents_test/_backup_plans_20261214). Provisioned with Kickoff's provision code from CS Studio Template:
+  1 sequence, 5 shots, 21 tasks, all wtg (no csq, no bridge). Shot plate paths are the Mac's (~/CSStudio/share/...).
+  Show flow_config.json written by kickoff_flow.bridge_config.
+- New batch/farm_flow_report.py (runs in ~/.csstudio-flow-venv, calls flow_bridge.report_job). farm_chain reports
+  each ok/failed task when the spec has "flow" (supervise adds <show>/flow_config.json) or --flow-config;
+  no Flow Python / Flow down -> logged in the chain report, chain carries on. Only the Mac can report (key + venv).
+- Backfilled 0040: Versions 8079 denoise, 8080 lens, 8081 cleanup (FLUX, on Cleanup Paint, remark
+  "FLUX cleanup (pre-switch) test run"), 8082 comp; tasks -> rev, CS Output = publish copies; Cleanup Look left wtg.
+
+## 2026-12-14 17:15 — Approve one shot is enough; Kickoff v005 with "Hand to Supervisor"
+
+- Nothing needed all plans approved (Review passes with >=1, Provision skips unapproved shots); now says
+  "waiting for approval: <shot> (provisioned on a later run once approved)". Test: a later-approved shot is added, earlier untouched.
+- New node KickoffHandToSupervisor (submit default on, resubmit default off) + workflows/kickoff-workflow-v005.py
+  (v004 with Start Bridge replaced by it); library 0.9.5; copies in ~/Documents/GriptapeNodes and super /config/Documents/GriptapeNodes.
+  Headless build in super: 13 nodes, 0 placeholders, 24 connections.
+- supervise: remembers what it handed on (supervisor/handed.json; pine_agents_test seeded with 0040 + the 2 artist orders),
+  farm chains queued with --attempts 1. farm_flow_report maps container paths in a show's flow_config.json.
+- Super can reach Flow: flow_key secret linked to ~/.config/csstudio/flow_key, CA bundle copied (+ compose mount),
+  CSSTUDIO_FLOW_PYTHON (compose + launchers), flow_call falls back to the engine's python.
+- Test ingest: /mnt/studio/ingest/pine_agents_test2/briefs.csv (0020, 0040). Tests 407 passed / 38 skipped.

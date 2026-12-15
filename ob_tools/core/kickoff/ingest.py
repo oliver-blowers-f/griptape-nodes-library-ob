@@ -15,9 +15,10 @@ from typing import Any, Callable
 from ob_tools.core.kickoff.shots import ShotRow
 from ob_tools.core.kickoff.workdir import Workdir, frame_range, publish_copy
 
-DEFAULT_TEST_FRAMES = 24
-# FLUX Video Edit refuses clips under 17 frames (about 0.7 s), so a test ingest never goes below this.
-MIN_TEST_FRAMES = 24
+DEFAULT_TEST_FRAMES = 10
+# Test runs use 10 frames (Oliver, 14 Dec). Cleanup runs Cleanup Look -> Cleanup Paint (Nano Banana + LTX,
+# no frame minimum); only the legacy FLUX Cleanup (shots over 241 frames) needs 17+, and those are full ingests.
+MIN_TEST_FRAMES = 10
 
 
 @dataclass

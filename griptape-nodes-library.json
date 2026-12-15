@@ -5,7 +5,7 @@
   "metadata": {
     "author": "Oliver",
     "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML, and automated multi-object cleanup (text-prompted video masks + a video edit model) to a layered EXR and Nuke script",
-    "library_version": "0.9.2",
+    "library_version": "0.9.5",
     "engine_version": "0.106.0",
     "tags": [
       "EXR",
@@ -303,6 +303,17 @@
       }
     },
     {
+      "class_name": "KickoffPlanQwen",
+      "file_path": "ob_tools/nodes/kickoff_qwen.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Kickoff planner on a local Qwen (Ollama): contact sheet + prompt from Kickoff Shot Brief in, plan reply out to Kickoff Write Plan. No per-token cost.",
+        "display_name": "Kickoff Plan Shot (Qwen)",
+        "icon": "brain",
+        "group": "kickoff"
+      }
+    },
+    {
       "class_name": "KickoffWritePlan",
       "file_path": "ob_tools/nodes/kickoff.py",
       "metadata": {
@@ -347,6 +358,17 @@
       }
     },
     {
+      "class_name": "KickoffHandToSupervisor",
+      "file_path": "ob_tools/nodes/kickoff.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Hand the approved shots to the Supervisor: route them (farm, artist or a question) and queue the farm jobs, which report to the Flow project",
+        "display_name": "Kickoff Hand to Supervisor",
+        "icon": "send",
+        "group": "kickoff"
+      }
+    },
+    {
       "class_name": "KickoffProgress",
       "file_path": "ob_tools/nodes/kickoff.py",
       "metadata": {
@@ -377,7 +399,9 @@
     "workflows/replace-look-workflow-v001.py",
     "workflows/replace-workflow-v001.py",
     "workflows/comp-workflow-v001.py",
-    "workflows/kickoff-workflow-v003.py"
+    "workflows/kickoff-workflow-v003.py",
+    "workflows/kickoff-workflow-v004.py",
+    "workflows/kickoff-workflow-v005.py"
   ],
   "widgets": [
     {

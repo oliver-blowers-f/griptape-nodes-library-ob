@@ -10,6 +10,8 @@ x-machine: &machine
     TZ: Europe/London
     STUDIO_ROOT: /mnt/studio
     FARM_ROOT: /mnt/studio/_farm
+    CSSTUDIO_OLLAMA_HOST: http://host.docker.internal:11434   # Mac's Ollama (Qwen planner + agents)
+    CSSTUDIO_FLOW_PYTHON: /opt/csstudio/venv/bin/python      # has shotgun_api3 (Kickoff's Flow steps)
   secrets: [flow_key, griptape_key]
   restart: unless-stopped
 
@@ -58,6 +60,8 @@ services:
       - studio:/mnt/studio              # writes plates into publish/ at Kickoff
       - ${OB_TOOLS_REPO:-..}:/opt/ob-tools:ro
       - super_home:/config
+      # CA bundle for the TLS-inspecting proxy (Flow); a public certificate file, not a secret
+      - ${HOME}/.config/csstudio/ca-bundle.pem:/config/.config/csstudio/ca-bundle.pem:ro
     shm_size: 1gb
     mem_limit: 6g
     depends_on:
@@ -83,6 +87,30 @@ services:
         source: studio
         target: /mnt/studio/_farm/queue/pending
         volume: {subpath: _farm/queue/pending}
+      - type: volume                    # artist agent (Oliver 2026-12-14: narrow write): its own orders
+        source: studio
+        target: /mnt/studio/_agents/inbox/artist
+        volume: {subpath: _agents/inbox/artist}
+      - type: volume        # ...may only send orders to the supervisor
+        source: studio
+        target: /mnt/studio/_agents/inbox/supervisor/pending
+        volume: {subpath: _agents/inbox/supervisor/pending}
+      - type: volume                           # ...guard refusals
+        source: studio
+        target: /mnt/studio/_agents/audit
+        volume: {subpath: _agents/audit}
+      - type: volume                     # ...its own notebook
+        source: studio
+        target: /mnt/studio/memory/roles/artist
+        volume: {subpath: memory/roles/artist}
+      - type: volume                     # ...studio-rule proposals (inbox.md)
+        source: studio
+        target: /mnt/studio/memory/observations
+        volume: {subpath: memory/observations}
+      - type: volume                                   # ...shot work folders; publish/ is 444/555 on disk (Kickoff)
+        source: studio
+        target: /mnt/studio/shows
+        volume: {subpath: shows}
       - ${OB_TOOLS_REPO:-..}:/opt/ob-tools:ro
       - artist_home:/config
     shm_size: 1gb

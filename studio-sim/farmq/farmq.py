@@ -182,13 +182,18 @@ def run_job(path: Path, job: dict, root=None) -> str:
             with open(log, "a") as fh:
                 fh.write(f"could not prepare workflow job: {e}\n")
     argv = job.get("argv") or job.get("run_argv") or []
+    cwd = job.get("cwd") or None
+    if job.get("argv"):
+        # A command job names studio paths (and, from a container, its tools): map them for this machine.
+        pairs = path_map(env)
+        argv, cwd = map_paths(list(argv), pairs), map_paths(cwd, pairs)
     with open(log, "a") as fh:
         fh.write(f"\n=== attempt {job['attempts']} on {job.get('worker')} at {_now()}\n$ {' '.join(argv)}\n")
         fh.flush()
         try:
             if not argv:
                 raise OSError("no command to run")
-            rc = subprocess.run(argv, cwd=job.get("cwd") or None, env=env,
+            rc = subprocess.run(argv, cwd=cwd, env=env,
                                 stdout=fh, stderr=subprocess.STDOUT).returncode
         except OSError as e:
             fh.write(f"could not start: {e}\n")

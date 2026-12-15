@@ -12,3 +12,5 @@ transformers==5.13.0
 # Flow bridge
 shotgun_api3
 truststore
+# Local Qwen agents and Kickoff planner (Ollama client)
+ollama

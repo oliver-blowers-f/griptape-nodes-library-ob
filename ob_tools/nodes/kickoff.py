@@ -85,6 +85,15 @@ def flow_call(command: str, workdir: str, *extra: str, python: str = FLOW_PYTHON
     """Run batch/kickoff_flow.py in the bridge's Python and return its JSON reply."""
     exe = os.path.expanduser(python or FLOW_PYTHON)
     if not Path(exe).is_file():
+        # the studio machines (containers) have shotgun_api3 in their own venv, not the Mac's Flow venv
+        exe = os.path.expanduser(os.environ.get("CSSTUDIO_FLOW_PYTHON", "")) or exe
+    if not Path(exe).is_file():
+        import importlib.util  # noqa: PLC0415
+        import sys  # noqa: PLC0415
+
+        if importlib.util.find_spec("shotgun_api3") is not None:
+            exe = sys.executable
+    if not Path(exe).is_file():
         return {"ok": False, "error": f"no Python at {exe}: set flow_python to the bridge's venv (see FLOW_GUIDE.md)"}
     proc = subprocess.run(  # noqa: S603 - our own script
         [exe, str(BATCH / "kickoff_flow.py"), command, "--workdir", workdir, *extra],
@@ -332,7 +341,7 @@ class KickoffProject(_KickoffNode):
         kwd.register_show(registry, project["name"], wd.root)
         frames = int(self.get_parameter_value("test_frames") or 0)
         if 0 < frames < ki.MIN_TEST_FRAMES:
-            logger.info("Kickoff: test_frames %d raised to %d (the cleanup video model needs at least 17)", frames, ki.MIN_TEST_FRAMES)
+            logger.info("Kickoff: test_frames %d raised to the minimum, %d", frames, ki.MIN_TEST_FRAMES)
         done = {s["shot"]: s for s in existing}
         # an existing shot is never copied over again; a new plate for it becomes the next plate version
         todo = [r for r in rows if r.shot not in done or r.shot_source == "new_plate"]
@@ -682,6 +691,66 @@ class KickoffProgress(_KickoffNode):
         text = "\n".join(lines)
         self._out("progress", text)
         self._ok(text)
+
+
+class KickoffHandToSupervisor(_KickoffNode):
+    """Hand the approved shots to the Supervisor: route each (farm, artist or a question), write the farm
+    job specs and, with submit on, queue them with farmq. Farm jobs report to the show's Flow project."""
+
+    def __init__(self, name: str, metadata: dict[Any, Any] | None = None) -> None:
+        super().__init__(name, metadata)
+        self._add_workdir()
+        self.add_parameter(ParameterBool(name="submit", default_value=True, tooltip="Queue the farm jobs now. "
+                                         "Off: route and write the job specs only.", allowed_modes=_IN))
+        self.add_parameter(ParameterBool(name="resubmit", default_value=False, tooltip="Hand on shots again that "
+                                         "were handed on before (a new farm run costs again).", allowed_modes=_IN))
+        self.add_parameter(ParameterString(name="routes", default_value="", tooltip="Where each approved shot went.",
+                                           allowed_modes=_OUT, ui_options={"multiline": True}))
+        self.add_parameter(ParameterString(name="questions", default_value="", tooltip="Questions for the supervisor.",
+                                           allowed_modes=_OUT, ui_options={"multiline": True}))
+        self._add_status("supervisor")
+
+    def _run(self, show: Path, submit: bool, resubmit: bool = False) -> dict[str, Any]:
+        from ob_tools.agents import roles, supervise  # noqa: PLC0415
+
+        return supervise.supervise(show, roles.studio_root(), routed_all=False, submit=submit, resubmit=resubmit)
+
+    async def aprocess(self) -> None:
+        self._clear_execution_status()
+        try:
+            wd = self._wd()
+        except ValueError as e:
+            self._fail(str(e))
+            return
+        submit = bool(self.get_parameter_value("submit"))
+        try:
+            res = await to_thread(self._run, wd.root, submit, bool(self.get_parameter_value("resubmit")))
+        except Exception as e:  # noqa: BLE001 - shown on the node
+            self._fail(f"Supervisor: {type(e).__name__}: {e}")
+            return
+        text, ok = supervisor_summary(res, submit)
+        self._out("routes", text["routes"])
+        self._out("questions", text["questions"])
+        (self._ok if ok else self._fail)(text["summary"])
+
+
+def supervisor_summary(res: dict[str, Any], submit: bool) -> tuple[dict[str, str], bool]:
+    """The node's texts from supervise()'s result: (routes, questions, summary), and whether it passed."""
+    out = Path(res["out"])
+    reports = sorted(out.glob("report*.md"), key=lambda p: p.stat().st_mtime)
+    table = reports[-1].read_text() if reports else ""
+    qs = sorted(out.glob("questions*.md"), key=lambda p: p.stat().st_mtime)
+    bad = [s for s in res["submitted"] if s.get("rc")]
+    lines = [f"{len(res['routes'])} approved shot(s) routed, {len(res['orders'])} order(s) sent, "
+             f"{len(res['submitted']) - len(bad)} farm job(s) queued" + ("" if submit else " (submit is off)")
+             + ". Watch the farm at http://localhost:8090."]
+    lines += [f"farmq failed for {s['shot']}: {s['out']}" for s in bad]
+    lines += [f"Already handed on, not sent again: {k} (turn on resubmit to send it again)" for k in res.get("skipped", [])]
+    ok = bool(res["routes"]) and not bad
+    if not res["routes"]:
+        lines = ["No approved plans yet: approve at least one shot in Review Plans."]
+    return {"routes": table, "questions": qs[-1].read_text() if qs else "",
+            "summary": "\n".join(lines) + ("\n\n" + table if table else "")}, ok
 
 
 # --------------------------------------------------------------------------------- Memory

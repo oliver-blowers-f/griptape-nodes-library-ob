@@ -123,15 +123,15 @@ def test_ingest_copies_test_frames_read_only(tmp_path):
     _seq(el, "sky", 1, 40)
     rows = ks.read_shot_csv(_csv(tmp_path / "s.csv", [{"plate_path": plate, "brief": "x", "elements": str(el)}]), "pine")
     wd = kw.Workdir.at(tmp_path / "proj")
-    done = ki.ingest(wd, rows, test_frames=10)[0]  # raised to the minimum the video model takes
-    assert done.frames == 24 and (done.first_frame, done.last_frame) == (1001, 1024)
+    done = ki.ingest(wd, rows, test_frames=10)[0]
+    assert done.frames == 10 and (done.first_frame, done.last_frame) == (1001, 1010)
     assert done.plate.endswith("pine_001_0010_plate.####.exr")
     pub = Path(done.plate).parent
-    assert len(list(pub.iterdir())) == 24
+    assert len(list(pub.iterdir())) == 10
     f = next(pub.iterdir())
     assert not os.access(f, os.W_OK) or os.geteuid() == 0
     assert stat.S_IMODE(f.stat().st_mode) == 0o444
-    assert len(kw.sequence_files(done.elements[0])) == 24
+    assert len(kw.sequence_files(done.elements[0])) == 10
     proj = json.loads(wd.project_file.read_text())
     assert proj["shots"][0]["shot"] == "pine_001_0010" and proj["test_frames"] == 10
     # re-run copies nothing new and keeps it read-only

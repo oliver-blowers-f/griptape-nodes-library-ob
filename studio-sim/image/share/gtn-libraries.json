@@ -1,0 +1,14 @@
+{
+  "_comment": "Griptape Nodes libraries the studio machines carry, matched to Oliver's Mac (2026-12-14). 'download' entries are fetched by ref like the Mac's libraries_to_download; 'pinned' entries are git clones at the Mac's exact commit, registered by path like the Mac's libraries_to_register. OB TOOLING is handled separately (/config/ob-tools). Used by /opt/csstudio/bin/csstudio-libraries.",
+  "download": [
+    {"name": "griptape-nodes-library-standard", "url": "https://github.com/griptape-ai/griptape-nodes-library-standard", "ref": "stable", "mac_commit": "fcd9f94f2a0c2f2825d17562509abfa4e02505e8"},
+    {"name": "griptape-nodes-library-diffusers", "url": "https://github.com/griptape-ai/griptape-nodes-library-diffusers", "ref": "stable", "mac_commit": "b856fa50587c904858ce0183d2a8e988cc56c2e1"},
+    {"name": "griptape-nodes-library-advanced-media", "url": "https://github.com/griptape-ai/griptape-nodes-library-advanced-media", "ref": "stable", "mac_commit": "ac3164cff777571c1c24727965bdfde81abe9618",
+     "patches": ["patches/advanced-media-dino-sam2-device-dropdown.patch"]}
+  ],
+  "pinned": [
+    {"name": "griptape-nodes-library-opencolorio", "url": "https://github.com/griptape-ai/griptape-nodes-library-opencolorio", "commit": "ac6d172a756adbf33ab1c3e1df30ceb599ef18d0", "library_json": "griptape-nodes-library.json"},
+    {"name": "griptape-nodes-library-openexr", "url": "https://github.com/griptape-ai/griptape-nodes-library-openexr", "commit": "22e0f89517173d50f60e08e62b5b9edd1f519299", "library_json": "griptape-nodes-library.json"},
+    {"name": "griptape-nodes-library-flow-production-tracking", "url": "https://github.com/griptape-ai/griptape-nodes-library-flow-production-tracking", "commit": "2b48c8de3458434de74c2b07af6c2cf93428e1ab", "library_json": "flow_production_tracking/griptape_nodes_library.json"}
+  ]
+}

@@ -225,7 +225,7 @@ def provision(sg: Any, project_name: str, template: str, shots: list[dict[str, A
     for s in shots:
         plan = plans.get(s["shot"])
         if plan is None or not plan.approved:
-            p.actions.append(f"skip {s['shot']}: plan not approved")
+            p.actions.append(f"waiting for approval: {s['shot']} (provisioned on a later run once approved)")
             continue
         scene = s.get("scene") or "001"
         seq_code = s["shot"].rsplit("_", 1)[0]

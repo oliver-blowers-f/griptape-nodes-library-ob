@@ -1,0 +1,95 @@
+#!/opt/csstudio/venv/bin/python
+"""Bring one Griptape Nodes engine config up to the studio's library set (image/share/gtn-libraries.json).
+
+    csstudio-libraries CONFIG LIBRARIES_DIR [--ob-tools DIR] [--skip-busy]
+
+- 'download' libraries: added to libraries_to_download as url@ref (as on the Mac) and, if missing from
+  LIBRARIES_DIR, cloned there at that ref so a headless engine has them without a sync.
+- 'pinned' libraries: cloned into LIBRARIES_DIR at the Mac's exact commit, registered by path.
+- patches (paths relative to the OB TOOLING copy) are applied once, the same local patches the Mac has.
+Idempotent and additive: never deletes, and never moves or updates a library that is already there
+(e.g. a newer standard library stays newer); it only adds what is missing and reports versions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+MANIFEST = Path(os.environ.get("CSSTUDIO_LIBRARIES", "/opt/csstudio/share/gtn-libraries.json"))
+
+
+def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-c", f"safe.directory={repo}", "-C", str(repo), *args],
+                          capture_output=True, text=True, check=check)
+
+
+def ensure_clone(dest: Path, url: str, ref: str) -> str:
+    """Clone url at ref into dest if dest is missing. An existing clone is never moved or changed."""
+    if not (dest / ".git").is_dir():
+        if dest.exists():
+            return f"LEFT: {dest} exists but is not a git clone"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "--quiet", url, str(dest)], check=True)
+        git(dest, "checkout", "--quiet", ref)
+        return f"cloned at {ref} ({git(dest, 'rev-parse', '--short=8', 'HEAD').stdout.strip()})"
+    head = git(dest, "rev-parse", "--short=8", "HEAD").stdout.strip()
+    return f"present at {head} (left as it is)"
+
+
+def apply_patch(repo: Path, patch: Path) -> str:
+    if not patch.is_file():
+        return f"patch missing: {patch}"
+    if git(repo, "apply", "--reverse", "--check", str(patch), check=False).returncode == 0:
+        return f"patch already applied: {patch.name}"
+    r = git(repo, "apply", str(patch), check=False)
+    return f"patched: {patch.name}" if r.returncode == 0 else f"PATCH FAILED {patch.name}: {r.stderr.strip()}"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("config")
+    ap.add_argument("libraries_dir")
+    ap.add_argument("--ob-tools", default=os.path.expanduser("~/ob-tools"))
+    a = ap.parse_args(argv)
+    man = json.loads(MANIFEST.read_text())
+    libdir = Path(a.libraries_dir)
+    conf = Path(a.config)
+    d = json.loads(conf.read_text()) if conf.exists() else {}
+    ev = d.setdefault("app_events", {}).setdefault("on_app_initialization_complete", {})
+    downloads = ev.setdefault("libraries_to_download", [])
+    register = ev.setdefault("libraries_to_register", [])
+    reg_paths = [x if isinstance(x, str) else x.get("path") for x in register]
+    # A library registered by path under another folder (e.g. the desktop app's onboarding) counts as present.
+    reg_names = {Path(p).resolve().parents[0].name for p in reg_paths if p} | \
+                {Path(p).resolve().parents[1].name for p in reg_paths if p and len(Path(p).parents) > 1}
+    for lib in man.get("download", []):
+        spec = f"{lib['url']}@{lib['ref']}"
+        if not any(str(x).split("@")[0].rstrip("/").removesuffix(".git") == lib["url"] for x in downloads):
+            downloads.append(spec)
+            print(f"{lib['name']}: added to libraries_to_download ({spec})")
+        dest = libdir / lib["name"]
+        if lib["name"] in reg_names and not dest.exists():
+            print(f"{lib['name']}: already registered by path elsewhere, not cloned here")
+            continue
+        print(f"{lib['name']}: {ensure_clone(dest, lib['url'], lib['ref'])} (Mac: {lib['mac_commit'][:8]})")
+        for p in lib.get("patches", []):
+            print(f"{lib['name']}: {apply_patch(dest, Path(a.ob_tools) / p)}")
+    for lib in man.get("pinned", []):
+        dest = libdir / lib["name"]
+        print(f"{lib['name']}: {ensure_clone(dest, lib['url'], lib['commit'])}")
+        path = str(dest / lib["library_json"])
+        if path not in reg_paths:
+            register.append(path)
+            print(f"{lib['name']}: registered {path}")
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(json.dumps(d, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

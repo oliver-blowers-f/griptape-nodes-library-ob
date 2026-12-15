@@ -8,6 +8,7 @@ set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 JOBFILE.json" >&2; exit 2; }
 export HOME=${HOME:-/mnt/studio/_farm/home}
 export GTN_WORKSPACE=${GTN_WORKSPACE:-/mnt/studio/_farm/griptape}
+export CSSTUDIO_OLLAMA_HOST=${CSSTUDIO_OLLAMA_HOST:-http://host.docker.internal:11434}
 export XDG_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
 mkdir -p "$HOME" "$XDG_CACHE_HOME"
 MARK=/tmp/csstudio-griptape-ready

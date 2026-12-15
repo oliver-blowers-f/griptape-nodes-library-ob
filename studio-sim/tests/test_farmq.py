@@ -135,3 +135,16 @@ def test_workflow_job_carries_farm_meta_and_result_paths(tmp_path, monkeypatch):
     assert done["saved_copy"].endswith("w_farm.py") and done["result_file"].endswith(".result.json")
     record = json.loads((tmp_path / "jobs" / f"{job['id']}.result.json").read_text())
     assert record["meta"] == {"submitter_host": "super"} and record["map"] == [["/mnt/studio", "/Users/me/share"]]
+
+
+def test_command_job_maps_argv_and_cwd(tmp_path, monkeypatch):
+    share = tmp_path / "share"
+    (share / "shows").mkdir(parents=True)
+    monkeypatch.setenv("FARM_PATH_MAP", f"/mnt/studio={share};/opt/tool/python={PY}")
+    job = farmq.submit(["/opt/tool/python", "-c", "import os,sys; print('CWD', os.getcwd()); print('ARG', sys.argv[1])",
+                        "/mnt/studio/shows/x.json"], cwd="/mnt/studio/shows", root=tmp_path)
+    farmq.worker_loop("cpu", "w1", once=True, root=tmp_path)
+    assert states(tmp_path)[job["id"]] == "done"
+    log = (tmp_path / "logs" / f"{job['id']}.log").read_text()
+    assert f"ARG {share}/shows/x.json" in log
+    assert "CWD " in log and log.split("CWD ")[1].split("\n")[0].endswith("share/shows")

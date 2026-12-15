@@ -49,6 +49,8 @@ RUN cd /tmp && curl -fsSL -o gtn.AppImage "$GTN_DESKTOP_URL" && chmod +x gtn.App
       /usr/share/pixmaps/ai.griptape.nodes.desktop.png
 COPY farmq/farmq.py /opt/csstudio/farmq/farmq.py
 COPY image/bin/ /opt/csstudio/bin/
+# Griptape library set matched to Oliver's Mac (read by csstudio-libraries).
+COPY image/share/gtn-libraries.json /opt/csstudio/share/gtn-libraries.json
 # Dashboard service for the supervisor desktop (webtop runs /custom-services.d).
 COPY image/services/ /custom-services.d/
 # Applications menu entries (artist + super): desktop app, plus the older browser launcher.
@@ -59,6 +61,7 @@ COPY image/cont-init/ /custom-cont-init.d/
 # Repo files are mode 600 on the Mac: make them readable + executable for uid 1000.
 RUN chmod 644 /usr/share/applications/griptape-nodes*.desktop /usr/share/applications/csstudio-send-to-farm.desktop \
  && chmod 755 /custom-cont-init.d/* \
+ && chmod 644 /opt/csstudio/share/gtn-libraries.json \
  && chmod 755 /opt/csstudio/bin/* /custom-services.d/* /opt/csstudio/farmq/farmq.py \
  && chmod 755 /opt/csstudio/farmq \
  && ln -sf /opt/csstudio/farmq/farmq.py /opt/csstudio/bin/farmq \
