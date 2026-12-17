@@ -327,3 +327,297 @@ Spec: https://claude.ai/artifact/SgdaxKXLzGfrpsVQ39FPV5 (Claude Doc, decisions i
 - Super can reach Flow: flow_key secret linked to ~/.config/csstudio/flow_key, CA bundle copied (+ compose mount),
   CSSTUDIO_FLOW_PYTHON (compose + launchers), flow_call falls back to the engine's python.
 - Test ingest: /mnt/studio/ingest/pine_agents_test2/briefs.csv (0020, 0040). Tests 407 passed / 38 skipped.
+
+## 2026-12-15 10:45 — Kickoff looks for references, asks in text boxes, delivers at plate size (library 0.9.6)
+
+- New ob_tools/core/kickoff/references.py: shots named in a brief are looked up in the show's CSV shots, elements in the
+  shot's elements folder, paths on disk. Found -> plan.references; not found -> plan.missing_inputs (text box on the card:
+  path, "shot 30" or note; a path is copied into publish/<shot>/elements). plan.delivery = plate size unless the brief names one.
+- Planner prompt: lists all shots, asks for "references", states delivery, no resize/file questions. Any that slip through are dropped.
+- Review Plans completes plans made before this (approvals kept). Supervise passes references, notes, still_missing, delivery to
+  farm jobs and artist orders. New memory rule file delivery-rules.md (Mac + super); existing rule files untouched.
+- Not built: scaling to a delivery size other than the plate's (the card warns).
+- Qwen re-plan of test01 in scratch /mnt/studio/work/super/replan_check_20261215: 0010 finds shot 20, no questions, 2560x1440.
+- Tests 428 passed / 38 skipped; v005 builds in super. Backups: scratchpad p7.
+
+## 2026-12-15 10:22 — Reply box for every planner question (library 0.9.7; Oliver's card 10:18)
+
+- Review Plans card: each question has a reply box. Saved on the next run in plan.answers [{question, answer, when}] and with the
+  shot in project.json, so a re-plan passes them to Qwen and answered questions (also reworded) aren't asked again.
+- Sent with farm job specs and artist orders ("answers"). Not put in farm task descriptions: parse_objects reads every line as an
+  object. The card says to edit the Remove/Replace lines when an answer changes them. Answering a "4K?" question sets plan.delivery.
+- Boxes no longer redraw the card while typing, so moving from one box to the next keeps focus.
+- Tests 432 passed / 38 skipped; v005 builds in super. Backups: scratchpad p8.
+
+## 2026-12-15 10:50 — Farm address from super; first real Kickoff v005 run (test02)
+
+- Oliver's run queued 3 farm jobs (0020, 0030, 0040), one per shot. The canvas said http://localhost:8090, which is dead inside
+  super; now http://farm:8090 (super) and localhost (Mac). Kickoff Progress says "running on the farm" instead of "bridge NOT running".
+- OPEN: the farm chain runs Replacement Look -> Object Replacement without waiting for the look's approval in Flow (the bridge waits).
+
+## 2026-12-15 10:49 — Farm waits for Replacement Look approval (closes the OPEN item above)
+
+- batch/farm_chain.py stops after a task in the show config's autopilot_wait (replace_look; cleanup_look doesn't wait) and writes
+  status "waiting_approval" plus the rest of the job to supervisor/chain/. The farm job itself shows as done.
+- ob_tools/agents/resume.py (`supervise <show> --resume [--watch|--start]`): once the look's Flow TASK is apr/fin, queues
+  `<shot>_after_replace_look` from the newest approved Version. Reads Flow only. supervisor/resume.json = what was sent, resume.log = log.
+  Holds on: look not reported to Flow, next task already queued/running, frames missing, shot resubmitted since.
+- Hand to Supervisor starts the watcher (one per show, outlives the app). studio-sim/image/services/svc-csstudio-resume starts it
+  again when super starts: in the image from the next build, NOT installed in the running container, not tested on a restart.
+- Tests: tests/test_resume_chain.py (25). Checked in super against real Flow, read-only, with a dummy farmq.
+  Scratch: /mnt/studio/work/super/resume_check_20261215 (its test watcher may still be running; it has nothing to send).
+
+## 2026-12-15 10:56 — Farm page: refresh button, progress bars, task lists
+
+- studio-sim/farmq/farmq.py: the page polls /api/status every 5 s (Refresh, Pause); bar per job, elapsed time, est. cost, "needs approval",
+  click a job for its tasks with time/cost/log. /api/jobs is unchanged. Task logs: only .log files on the studio volume.
+- batch/farm_chain.py writes <show>/supervisor/progress/<job spec>.json as each task starts and ends (live now; no worker restart needed).
+  Frames n/m come from counting the running task's new EXRs; not for looks, and paid steps write theirs at the end.
+- test02's three finished jobs got progress files made from their chain reports.
+- NOT LIVE YET on :8090 (or super's :8080): the farm container runs its own copy of farmq.py, and csstudio-farm exits if the page process stops, so
+  it takes: docker cp studio-sim/farmq/farmq.py csstudio-sim-farm-1:/opt/csstudio/farmq/farmq.py; docker restart csstudio-sim-farm-1.
+  An image rebuild includes it too. Tests: tests/test_farm_progress.py (13).
+
+## 2026-12-15 11:00 — New farm page live; why the artist agent never started (nothing built yet)
+
+- Farm page copied into csstudio-sim-farm-1 and restarted on Oliver's OK (queue empty). Super's :8080 page still runs the old copy.
+- Artist agent: nothing starts it. `python -m ob_tools.agents --role artist` was only ever run by hand (14 Dec); no service in compose or the image.
+  Ollama, model, packages and folder permissions are fine from artist.
+- Starting it wouldn't be enough: its tools are text files, notes and orders only. It can't build, run or look at a workflow.
+- Caps: spend_cap_shot (briefs CSV / CSV editor "Cap $") becomes the order's budget_usd but nothing enforces it; spend_cap_project is
+  checked only by flow_bridge.py, so NOT on farm chains. test02 has neither set.
+- Inbox: 2 stale pine_agents_test orders (show moved to shows/_old) ahead of test02's 2. Flow: 0010/0050 Denoise sit on csq with no runner.
+
+## 2026-12-15 11:02 — Spend caps work on the farm
+
+- batch/farm_chain.py: over_cap() before each paid step (same list as flow_bridge.CLOUD_TASKS), caps read live from project.json; spent() joins
+  runs/costs.csv, chain reports and progress files, each run once. Stop = chain status "over_cap", Flow task failed with the reason, farm job failed.
+  Blank/0 = no limit. Unreadable project.json stops paid steps. Steps with an unknown price count as $0.
+- Kickoff Project now takes a changed "Cap $" for a shot already in the show (ingest.update_caps): blank keeps it, 0 removes it.
+- Farm page label "spend cap" is in studio-sim/farmq/farmq.py but NOT in the running farm container yet (shows "failed" until the next copy + restart).
+- Tests: tests/test_farm_caps.py (14). No paid runs, no Flow writes.
+
+## 2026-12-15 11:04 — Artist desktop app has no engine: licence sessions
+
+- main.log 09:52:51: "Session allocation denied: No sessions available". Super's app was running then; same on 14 Dec 11:40. Signed in fine.
+- Headless runs use the API key secret, not a licence session: farm-hello in artist ran with the app's engine down
+  (/mnt/studio/work/artist/headless_check_20261215). Nothing changed.
+
+## 2026-12-15 11:16 — Griptape's sidebar agent runs headless on local Qwen (research, nothing installed)
+
+- It lives in the engine: retained_mode/managers/agent_manager.py (RunAgentRequest -> AgentManager), agents/pydantic_ai/runner.py.
+  Tools = the engine's own MCP server (servers/mcp.py SUPPORTED_REQUEST_EVENTS), also started headless on :8125/mcp.
+- Providers: griptape_cloud (default, billed), ollama, lmstudio, anthropic, custom... (drivers/cloud_models.py). Config agent.providers / agent.active_provider.
+- Test in artist: /mnt/studio/work/artist/sidebar_agent_check_20261215 (sidebar.py, own config, NO Griptape key, licence not used).
+  run 1: no workflow open -> every graph call refused, agent stopped and asked. Fix: OpenWorkflowRequest(create_flow=True), then
+  send RunAgentRequest through that WorkflowRuntime. run 2: 3 nodes in 42 s, ran headless twice with new values, right output.
+  run 3: Start -> DenoiseNAFNet -> LensUndistort -> End in 114 s with the cs-studio-workflow-builder skill; wiring checked, not run.
+- Running/resolving nodes and closing workflows need approval (GTN_APPROVAL_REQUIRED_REQUESTS): our script decides, so it is where the spend check goes.
+
+## 2026-12-15 11:50 — Artist agent builds workflow drafts (local Qwen); one-frame test, approved in Flow, before the full shot
+
+- New: ob_tools/agents/{draft,build_workflow}.py; changed agent, orders, resume, __main__, batch/{farm_chain,farm_flow_report,run_batch,
+  gtn_run_workflow}.py, cs-studio-workflow-builder skill (test_frame). Guide: batch/KICKOFF_GUIDE.md "Missing workflows". Suite 524 passed, 38 skipped.
+- Building: Griptape's sidebar agent in its own engine process, no keys, every run refused. ~4-7 min a draft. Fixes found on the way: the engine
+  allows one wrong tool call in a row (raised to 6 in our process only); exact example paths in the brief.
+- Gate: one frame -> Flow (placeholder task) -> Approved -> full shot from a copy with the approved still locked. Rehearsed free with colour bars in
+  artist (work/artist/gate_check_20261215). NOT yet run with a paid node or reported to the real Flow. The test frame is the clip's OPENING frame.
+- Paid drafts need a cap set (blank = doesn't run), their estimate must fit in it, and it counts as spent when Griptape gives no price.
+- test02 0010: draft v001 (LTX 2.3 Pro 1440p 8 s) and v002 (LTX 2.5 Pro 1080p 6 s, enlarged), not run. No cap set.
+  Use v001. v002 passed the check of the time, but its EXR writers aren't matched to the plate (no reference_exr); draft.check now catches that.
+- Artist service: studio-sim/image/services/svc-csstudio-artist, PAUSED by default, in the image source only (not in the running machine).
+- Orders: 2 stale pine_agents_test orders moved to _agents/inbox/artist/parked. 0050's order still pending. No Flow writes, no paid runs.
+
+## 2026-12-15 11:55 — 0010 one-frame test ran for real (Oliver's OK): $0.13, waiting for approval in Flow
+
+- Cap set to $2 in project.json (backup project.json.bak-20261215-cap). test02's approval watcher runs in super (pid 24688, --every 60).
+- Farm job 20261215T114806_1d7c6d: Denoise 27 s, Lens 14 s, draft v001's frame 37 s. Flow task Genai Full Shot = rev; watcher waits for Approved.
+- Frame: work/test02_001_0010/genai_full_shot/v001/…001001.exr. The island is already in full view, so a pan up reveals nothing. Also black bars of
+  6-7 px top/bottom (Nano Banana's 2752x1536 isn't exactly 16:9, the resize step pads): only in the overscan, the visible 2560x1440 is clean,
+  but the still that goes to LTX has them (5 and 3 px).
+- The gate works with a real paid node and real Flow. NOT yet proven: the approval -> full shot step with the paid LTX node.
+
+## 2026-12-15 12:02 — 0010 draft v003 one-frame test: water only, waiting for approval in Flow ($0.13; 0010 total $0.27 of $2)
+
+- v003 = v001 with new still/video prompts (opens on water, island out of frame above) and Rescale `fill` instead of `fit` (no black lines).
+- Flow: Version test02_001_0010_genai_full_shot_v002 (id 8211), rev. v001's Version (8180) untouched. Single-frame Versions get no thumbnail/movie.
+- Bug fixed: farm_chain.run_batch took the last run folder BY NAME, so a repeated/resumed shot (steps numbered from 01 again) read an older 03_<task>
+  result. This run was first reported to Flow with v001's frame (extra note 7663) and its cost missed; re-reported from the existing frame, no new render.
+  Old chain record: shows/test02/supervisor/corrected_20261215/. Other shots had one run each, so weren't affected.
+- resume.py: the approved Version picks which test goes on (v001's frame -> draft v001, v002's -> draft v003). Watcher restarted (pid 24840).
+- Suite 527 passed, 38 skipped. Synced to super, artist, farm. Not yet proven: approval -> full shot with the paid LTX node (~$1.28).
+
+## 2026-12-15 13:32 — Single-frame Versions get a picture in Flow
+
+- flow_bridge.attach_still + make_proxy.py --still: one frame, or a sequence whose movie can't be made, uploads a JPEG (<name>_still.jpg beside the
+  frames, same ACES 2.0 SDR sRGB transform, cropped to the display window) as thumbnail and Uploaded Movie. Re-sending a report adds a missing one.
+  Cause: a path to one frame has no ####, so it counted as 0 frames and was skipped.
+- Uploaded to 0010's Genai Full Shot Versions v001 (8180) and v002 (8211), read back OK. Task status not touched (rev).
+- Suite 532 passed, 38 skipped. Synced to super, artist, farm.
+
+## 2026-12-15 13:45 — 0010 pan-up: the whole chain proven (Qwen draft -> one frame -> Approved in Flow -> full shot), $1.55 of $2
+
+- Oliver approved in Flow; watcher queued draft v003 at 13:36:39 (refused v001's test). Job 20261215T133639_2dcf71: 1 m 55 s to make, Flow report done 13:41:24.
+  The locked still was reused (no second Nano Banana call). LTX 2.3 Pro took ~1 min.
+- Flow Version test02_001_0010_genai_full_shot_v003 (8244), rev, with movie: 201 frames 1001-1201, 2560x1440 picture (2590x1458 with Lens overscan), 25 fps.
+- Clip: water only, island enters at the top about halfway, ends with island and sky in the top third. Frame 1 matches the approved still; no flicker.
+  Softer than the still from the middle on. LTX's island is a grassy dome with a small white building, not shot 20's dark pines and rock.
+- OPEN: LTX's price isn't in batch/cloud_cost.py, so Flow's cost field and costs.csv miss the $1.28 (Flow shows $0.26). The cap does count it (our estimate).
+
+## 2026-12-15 13:50 — LTX image-to-video has list prices in the cost report
+
+- batch/cloud_cost.py: LTX 2.3 and 2.5, Fast and Pro, priced from the model/duration/resolution in the job's own log. One table, also used by draft.py's
+  estimates. With Nano Banana Pro that covers the models agent-built drafts have used; anything else still says "cost unknown".
+- test02 runs/costs.csv: 0010's full shot 0.00 -> 1.28 (backup costs.csv.bak-20261215). New jobs report it by themselves.
+- NOT done, needs Oliver's OK: Flow still has the old numbers (task 6192 cost 0.26, should be 1.55; Version 8244's description).
+- Suite 541 passed, 38 skipped. Synced to super, artist, farm. No paid runs, no Flow writes.
+
+## 2026-12-15 15:30 — Flow feedback loop: notes + drawings -> Artist agent -> new Version
+
+- Flow (Oliver's choice on a card): new Task status "Revise In Griptape" (code csv), after Griptape Failed. In every project, test02 and the template included.
+- ob_tools/agents/feedback.py (in the approval watcher): collects people's new notes and drawings, sends one `revise_task` order, posts the
+  agent's answer as a reply. State: <show>/supervisor/feedback.json. ob_tools/agents/revise.py (artist): two narrow questions to Qwen
+  (what kind of note, then that fix's fields), price, cap check, farm job. `python -m ob_tools.agents.revise order.json` = dry run.
+- workflows/revise-shot-edit-workflow-v001.py: one frame edited by Nano Banana (approved in Flow), then LTX Shot Edit on the existing clip.
+- farm_chain: agent-started jobs need a cap and must fit in it; every report keeps its path_map. gtn_run_workflow logs clip_seconds, so Shot Edit gets a price.
+- Free tests: Qwen on five made-up notes; the Shot Edit workflow on the Mac engine with its two paid nodes bypassed, their requests built but not sent.
+  Found that way: clips over LTX's size limit, 24 fps for a 25 fps shot, 1.2 % zoom from the lens overscan. Fixed.
+- NOT proven: a paid Shot Edit, a real Flow note with a drawing (how Flow names a drawing's file, and so its frame number, is my assumption; a drawing still reaches the agent if it is wrong).
+- Rehearsal files: /mnt/studio/work/artist/revise_dry.
+
+## 2026-12-15 16:25 — Revise In Griptape is a Version status too
+
+- Flow: csv added to Version.sg_status_list (all projects). A Version sent back is the one that gets fixed, with only its own notes (plus notes on the
+  task alone); it then goes to Viewed, the task to In Progress. The task status still works: newest Version, all new notes.
+- First real send-back: note 7762 on 0010's v003 (drawing on frame 188), order 20261215T161612_d913bb. Drawing names are annot_version_<id>.<frame>.png, as assumed.
+
+## 2026-12-15 16:40 — first real send-back worked; Mac GPU worker restarts by itself
+
+- 0010 note 7762 -> Shot Edit, test frame v004 in Flow (rev): pine-covered island, land on the right gone. $0.134, total $1.68 of $3. Full shot about $0.80 on approval.
+- The worker died at 14:45: BlockingIOError from the share while listing the queue. farmq now retries; gpu-worker.sh restarts it after 10 s, one at a time (lockf).
+  A job that used all its attempts goes to failed on a restart, never back to pending (no double payment). Tested by killing an idle worker.
+  It doesn't start at login: after a reboot run `bash studio-sim/mac/gpu-worker.sh`. The containers' own farmq copy gets this with the next image build.
+- Flow numbers drawings from 0: annot .188 = frame 1189. Fixed.
+
+## 2026-12-15 17:15 — revisions run straight through; new "finish" fix (HDR + grain)
+
+- Oliver 16:54: no first-frame check on revisions. revise.straight_through drops the gate; only a new workflow's first run still stops at one frame.
+- Note 7861 on v005 (LTX HDR, then a little grain): the old code had the sidebar agent rebuild the shot and called it $0.13, because HDR had no price. v006 is
+  that stray test frame ($0.13): don't approve it.
+- A node without a price now blocks an agent's step ("unpriced" in the job; revise.py and farm_chain.py both stop).
+- New fix "finish": workflows finish-{hdr1-,hdr2-,}grain-workflow-v001.py, node Finish HDR + Grain (ob_tools/core/finish.py). Over 193 frames at 1440p goes in two
+  parts with a 9-frame blend; each part is matched to the source's mid tones. HDR list price $0.40/s at 1440p until 2026-12-31, then $0.80.
+- 0010 cap 3 -> 6 (Oliver's card 16:58; backup project.json.bak-20261215-cap6). Job 20261215T171246_03e90b, estimate $3.36.
+
+## 2026-12-15 17:20 — budget requests in Flow (live)
+
+- ob_tools/agents/budget.py, called from feedback.poll: caps Flow -> project.json each pass (Flow wins when filled; without the fields the local caps hold),
+  jobs that don't fit are parked as Needs Budget (csb) with costed options, resumed once when the cap is raised. State: <show>/supervisor/budget.json.
+- Covers the agent's fixes and farm jobs that stop at the cap. A new draft without any cap still waits for Kickoff's cap, as before.
+- Added in Flow at 17:20 with Oliver's OK (site-wide; 0010 CS Cap = $6, all others blank): Status csb "Needs Budget" for Tasks and Versions, Shot field sg_cs_spend_cap (CS Cap), Project field sg_cs_project_cap.
+
+- 2026-12-16 11:20 Rules from Oliver (10:40): no approval frames, one Version per run, new workflows stop before Compositing, plans wait for a go in Flow.
+  - Duplicate Versions: each agent run made one Version for its test frame and one for the shot, with the same name pattern, status and description.
+  - batch/stage.py: a worker on the share runs from ~/CSStudio/stage, checks the frames, copies with retries and compares. A failed paid node's
+    result is downloaded from Griptape Cloud again (gtn_run_workflow.salvage).
+  - plan.py: a new task is "generate" (no Lens; Denoise stays because plate minus denoised plate is the grain) or "edit"; Compositing and QC tasks follow it.
+  - ob_tools/agents/comp.py + core/finish.py + workflows/finish-*-v002.py: the comp of a whole picture (HDR, size, lens, plate grain, neighbour's grain).
+  - ob_tools/agents/budget.py: verdict() decides what a reply means; corrections go back as `talk`; missing prices are asked for.
+  - ob_tools/agents/qc.py + core/qc.py: the QC agent. ob_tools/agents/promote.py + core/kickoff/library.py: <studio>/_library.
+  - Shots kicked off before this have no Compositing/QC task for a new workflow: run Kickoff for them again.
+  - Free trial on 8 real frames of 0010 and the lens of 0020 (<studio>/_farm/trial_20261216): grain 1.1x the plate's, lens back within 0.3%. No paid run yet.
+  - Autostart: image rebuilt with the artist and watcher services (old one: csstudio:before-20261216); the containers still run the old image.
+    studio-sim/mac/install-autostart.sh is written, not installed.
+  - 11:06 live: watcher and artist agent restarted on the new code; 680 tests pass. test02's autopilot_wait is now [] (backup beside it). A failed QC stays at Pending Review (this Flow site has no On Hold).
+  - 11:13 Oliver's OK: super, artist and farm recreated on csstudio:latest (nas untouched); watcher, artist agent and farm came up by themselves.
+    The Mac login item was tried and removed: macOS blocks login items from reading Documents (exit 126). Needs the worker's code outside
+    Documents, or Full Disk Access for /bin/bash. Until then start the GPU worker by hand after a Mac restart.
+  - 11:21 Oliver's OK: the Mac GPU worker runs from ~/CSStudio/worker (code + Griptape libraries + its own settings folder; keys file linked) as the
+    login item com.csstudio.gpu-worker. Free job passed with nothing read from Documents. **Update routine: after the rsync to the machines, also run
+    `bash studio-sim/mac/sync-worker.sh`, then `launchctl kickstart -k gui/$(id -u)/com.csstudio.gpu-worker` (only when idle).** New libraries: same.
+- 2026-12-16 11:27 Nuke scripts name every file relative to the script's own folder, with project_directory set to that folder (Oliver, 11:17).
+  - nukescript.portable/save, used by all writers (pick-up, comp, lens, cleanup/replace). The publish copy and the Mac's local staging recompute
+    the paths for where the script ends up. A file off the studio share stays absolute, named in a red note (ABSOLUTE_PATHS) in the script.
+  - Fixed on the way: since this morning's local staging, a comp/lens/cleanup Write would have pointed at <name>_nuke beside the frames, not at the next version.
+  - Checked on the 38 scripts of test02 (read only, not rewritten): all resolve to the same files, on the Mac and on Linux. Not opened in Nuke: no
+    command-line licence on this Mac. Backfill of old scripts: offered, not done.
+- 2026-12-16 11:40 Memory page (Oliver's OK, 11:33), built and tested; live since 11:50.
+  - ob_tools/core/memory_page.py + .html, served by farmq on the supervisor dashboard: http://localhost:8080/memory (Mac), http://super:8080/memory (super).
+    Add, edit, remove (bin, put back), accept or dismiss suggestions, see what each agent reads. Only opens under those host names; changes need the page itself.
+  - The artist's prompts (new workflow, revise, promoted) now start with the memory; they had none before. QC's picture check still has none, on purpose.
+  - The planner also reads the supervisor's notes, and no longer reads suggestions nobody accepted.
+  - To switch on: rsync to the machines; copy /config/CSStudio/memory/rules to /mnt/studio/memory/rules (the old folder stays, with a pointer);
+    put the five notes of 2026-12-14 in the bin; new farmq.py into super, restart the dashboard, watcher and artist agent; sync-worker.sh; rebuild the image.
+  - The Mac's own ~/CSStudio/memory is separate and used only by Kickoff on the Mac. It has one more pipeline rule (a client may change a brief).
+- 2026-12-16 11:50 Compositing is always last (Oliver, 11:42: test03_001_0040 had night_grade after it). Live, 719 tests pass.
+  - Plan, card, Flow and farm: Denoise, Lens, Cleanup, the new task(s), Compositing, QC. Compositing depends on every element and new task.
+  - A new task after a cleanup works on the cleaned picture (the element EXR's RGB), and comp on its approved result. Before, the farm would have
+    run comp first, the grade on the uncleaned plate, and the cleanup without its object lines.
+  - Several new tasks on one shot run one after the other; only the first order is sent at hand-off, resume.py sends the next after each approval.
+  - An agent-built workflow with no paid nodes no longer needs a cap. Paid ones still do; test03 has none set.
+  - Known limit: a missing key or roto is put before comp in Flow, but comp isn't started for it by itself (comp can't use a matte yet).
+  - Shared rules: /mnt/studio/memory/rules, with the new rule; old copy and MOVED.md in super's /config/CSStudio/memory; five notes in the bin.
+    Image rebuilt (dashboard). Files from before: scratchpad p19, farmq.py.before-20261216 in super. Griptape in super must be reopened to load it.
+- 2026-12-16 12:40 test03_001_0050 stabilise_reframe failed at 0 s: copying an agent-built workflow off the share also copied its 'archived' flag, which
+  macOS refuses. Fixed (contents only) in run_batch.py and cleanup/look.py; a crash there now says why in the results. Live on the Mac worker.
+  - It would have hit every agent-built workflow and the new comp on the Mac, night_grade on 0040 included. Nothing was re-run.
+  - The 0050 draft is no use either: one Python node that holds one frame (the water freezes) and can't read ###### names. Oliver to decide.
+  - A draft with the agent's own Python is no longer treated as free, so it needs a cap again. Artist machine gets this when its order is done.
+- 2026-12-16 12:43 Agent-led 0050 (Oliver, 12:39). All three test03 drafts were built by Griptape's own chat agent on local Qwen; there is no fallback.
+  - 0050 went back to the agent (order 20261216T124220_df591d) with what was wrong; it starts from the Lens v001 output.
+  - New: `ask_first` on a build order, or Python the agent wrote in a draft, means the draft waits for a "go" on a Flow note. A correction there builds it again.
+  - Fixed: orders sent just before a show's watcher started were taken for old ones, so 0010 and 0040 never asked for their budget. Both notes are in Flow now.
+  - The agent is told that frame numbers can have six digits, and not to hand in a frozen frame as a static shot.
+  - The libraries have no tracker or stabiliser node, so it may well give up. Then it needs a tool node, not another try. 726 tests pass.
+- 2026-12-16 13:23 0050: the agent gave up at its 40-minute limit with no new draft saved. Nothing ran and nothing was spent. Its first try already said
+  there is no tracker node. Asked Oliver about a Stabilise node for the agent to use. Not retried. A give-up isn't reported in Flow yet.
+- 2026-12-16 14:31 A job the agent can't finish no longer holds anything up (Oliver, 14:22). No Stabilise node (Oliver chose No); 0050 waits for a human artist.
+  - `agents/service.py`: each order runs in its own process, 60 minutes at most (CSSTUDIO_ORDER_LIMIT). A hang or crash closes the order and the next one starts.
+    An order cut off by a restart is closed as failed, not run again. If the agent itself can't start, orders stay in the queue.
+  - `agents/stuck.py` (in the show's watcher): Flow task to Griptape Failed, a note with why and what waits for it, supervisor/needs_artist.md, and the
+    supervisor's gave_up order closed. Planned steps that never ran (Denoise, Lens, Cleanup) are queued. Tried again only on a person's reply.
+  - `batch/farm_chain.py`: after a failed step only the steps that need it are "blocked"; the others run. A step that dies before starting now reaches Flow.
+  - One shot's error no longer stops the watcher's other approvals. 739 tests pass; tried on the artist machine with a hanging order.
+  - Not covered: a hung render on the Mac's farm worker has no time limit. A human's hand-made 0050 doesn't start Compositing by itself.
+- 2026-12-16 14:43 Hand-made fixes carry on by themselves (Oliver, 14:34 "Yes please!" to the coordinator's offer). `agents/by_hand.py`, in the show's watcher:
+  - For a task the agent gave up on, or a farm step that fails from now on: a Nuke script `<shot>_<task>_artist.nk` and a how-to on the task's note.
+  - The artist's approved Version (or the task, when it has one Version) starts the next new task, Compositing, or the farm steps that were blocked; caps hold.
+    Each approved Version is used once; farm-made Versions don't count; a wrong Path to Frames is answered on the note. The agent's thread closes.
+  - 0050 has its script and note. Nothing was approved or rendered, so the whole route has only run in tests and as a dry run on 0050. 746 tests pass.
+  - The rule about unfinished jobs was accepted on the Memory page at 14:36 (it sits under Delivery rules). The hand-made part is a new suggestion there.
+- 2026-12-16 14:56 Memory page: an accepted suggestion was saved as a rule, but its suggestion card also went to the bin, so it looked thrown away. It no longer does,
+  and accepting one that is already a rule adds no second copy. Both lessons from today were saved each time, so they are now in Delivery and in Pipeline rules.
+  The doubles and the two put-back suggestions are left for Oliver: agents don't edit the rules.
+- 2026-12-16 15:15 Memories per agent (live). A studio or show rule can say who reads it and on which tasks ("{planner, artist; cleanup}" at its end, set on the Memory page).
+  Each agent reads the rules for everyone, its own, and only its own notes; notes fill up to 1,500 words, this task's first, then the newest. A person shares a note with everyone.
+  The suggested sorting of today's rules waits on the Memory page (memory/page/readers.json); until Oliver accepts, everyone reads every rule.
+  Who uses it: the planner and the artist. The supervisor follows fixed code and QC's question to Qwen reads no memory yet, so QC is not a reader on the page.
+  Free check on local Qwen (pine05, pine06, test03; 14 shots; full twice, scoped once): same steps in the same order on every shot; only names of new workflows differed,
+  as they also do between two runs with full memory. With the sorting the planner reads 308 words instead of 621, the artist 415 instead of 624. Tests: 754 passed.
+- 2026-12-16 15:03 test03: Oliver gave 0010 and 0040 a $4 cap each (set in Flow on their word); both went on from the watcher.
+- 2026-12-16 15:25 test03: 0010 Genai Full Shot v001 in review ($1.15), but no pan up and no island in the 10 frames (the island fades in at about 2 s of the 6 s clip).
+  0040: cleanup in review; Night Grade failed after the paid LTX step: the draft never connects "LTX Night Video" to "MOV to EXR (shot)".video. The video is kept in
+  ~/CSStudio/stage/05_night_grade_20261216_151227__test03_001_0040__night_grade/workflow/outputs/videos and fits the shot. Asked Oliver: finish from it (free) and add a draft check.
+- 2026-12-16 15:40 Draft check: a MovToEXR without a video, or a paid node whose result nothing uses, is now a problem the agent must fix before the draft is priced or run (the 0040 night grade case). Live on the artist machine.
+- 2026-12-16 15:50 0040 Night Grade v002 (Oliver's yes, free, from the saved video) is in review but wrong: 145 frames and too dark. Causes, both fixed and live: (1) only fully generated
+  shots were cut to the plate's length; now every edit is, except a retime/speed/slow/extend/trim; (2) the draft wrote the clip as plain video colour; a MovToEXR after a paid node must now use
+  "inverse display/view" (draft.check and the prompt). 0010 v001 has the same colour problem. Corrected 10 frames for 0040 checked in scratch (brightness 49.3 against the clip's 50.1);
+  waiting for Oliver's yes to publish them as v003. Tests: 756 passed.
+- 2026-12-16 16:00 "Everything waits and I have left notes" (Oliver): a note alone did nothing, the status "Revise In Griptape" was needed too. Now a person's note on the newest Version of a task in
+  review is sent to the artist two minutes after the last note (feedback.noted; notes from before this existed stay as they are). Planning is free and still waits for "go".
+  Also: a revision can change the length (from the clip's own frame rate, 144 frames for 6 s at 24 fps), LTX's camera setting and the EXR colour; unchanged prompts are refused; "Go to the first plan you sent" is a go.
+  test03: 0040 Night Grade v003 (10 frames, right brightness, free, asked for in Oliver's note 8125; lesson in roles/artist/notes.md). 0010 revision running ($1.15, Oliver's go of 15:54 for the first plan;
+  that plan's 150 frames would have failed after paying, so the corrected one runs). 0020 plan waits for a cap of $0.43 and a go. 0050 waits for a person. Tests: 766 passed.
+- 2026-12-16 16:16 Oliver reversed the 16:00 change ("if I decide to assign an artist, it won't automatically go to the agent"): a note alone starts nothing. **Revise In Griptape** (Version or task) sends it to the agent;
+  **In Progress + a person assigned** keeps the agent out and closes its waiting plan (budget.poll). An artist's Version can be revised by the agent (feedback.newest_job: the way the agent made the task before) and,
+  approved, starts the next step (resume.to_comp); by_hand leaves tasks alone that the farm has made since. Approving the newest Version is enough while its task is in review (0040 v003 was approved at 15:53 and nothing started).
+  revise.py: local model answers are capped at 3,000 tokens and asked again (one ran to 32k tokens); no "new prompts" for a workflow without prompts; new fix `from_before`: the edit starts again from the plate or cleaned-up plate
+  through LTX Shot Edit, for versions that lost the plate's camera move; clips under 24 frames are held, the result is cut back. Never run on the farm yet: 0040's plan ($0.23) waits for Oliver's go.
+  test03: 0010 v003 rendering (Oliver's Go 16:14, $1.15). 0020 waits for a cap of $0.43 and a go. 0050 needs a person. Tests: 779 passed.
+- 2026-12-16 16:45 test03_001_0010 v004 (free, Oliver's card "Yes, make v004"): v003's saved video enlarged 1.7%, rounded black corners and top line gone on all 144 frames. New `ob_tools/core/borders.py`: run_batch checks every
+  generated shot (then_comp kind "generate"; never edits, they must stay on the plate), enlarges up to 3% per side, says so in the Flow note. Notes on a version made "-from-saved-video" go back to the workflow with the prompts
+  (revise._with_prompts). Tests: 790 passed.
+
+- 16 Dec 17:00: a rerun with changed objects now starts at the look (Cleanup Look / Replace Look), which makes the masks, and is priced per object (`revise.rerun_tasks`). Found on test03 0020 v002: ropes added to Cleanup Paint alone were ignored ($0.08). Live, 792 tests pass. Not run on the farm yet; waits for Oliver (needs CS Cap of about $1.50 on 0020).
+- CS Cap set on Oliver's word at 16:53: 0010 $6, 0020 $1. Oliver's lesson on Nano Banana + LTX Shot Edit for look changes is in the Memory page Inbox.
+- 16 Dec 17:10 (Oliver): every finished version now has the Griptape workflow that made it, `<shot>_<task>_workflow.py`, beside the frames and .nk, in work/ and publish/ (`run_batch.save_workflow`). Its path is in the Version description ("files: workflow=..."). Guidance added to the artist's notes. test03's versions filled in from the staged copies; Flow not touched. Live, 794 tests pass. Oliver said no to the 0020 rope rerun: it stays at v002.

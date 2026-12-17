@@ -193,7 +193,7 @@ names both prompts. This usually means the brief's wording lost part of the obje
 sleepers). Pin a line that worked by writing it exactly in the Description. The history is
 `coverage.json` beside the version folders; `check_masks: false` in `flow_config.json` turns it off.
 
-## Object replacement (two tasks: approve the look, then the shot)
+## Object replacement (two tasks: the look, then the shot)
 
 For a change to an object rather than a removal: a colour, a material, a logo, a prop swapped.
 Put the client's note in the **Replacement Look** task's Description, e.g. `Change the boot to
@@ -205,7 +205,7 @@ black leather instead of brown`.
    cut around it in one of Nano Banana's aspect ratios (so nothing is stretched), and **Nano Banana
    Pro** (`gemini-3-pro-image`, 2K) edits one still of the crop: the frame where the object is
    biggest. The output is a few EXR frames (one per still) with each look comped over the plate,
-   same layers as cleanup, plus `look.json` beside them. Review that Version; approve it or run
+   same layers as cleanup, plus `look.json` beside them. Kickoff shows run on by themselves; elsewhere review that Version; approve it or run
    the task again (a new still each time).
 2. **Object Replacement** (workflow `replace-workflow-v001.py`), downstream of the look. Its input
    is the approved look output. **LTX Shot Edit** gets each object's crop clip (at most 1920x1080,
@@ -317,3 +317,59 @@ shot gives the running totals per task.
 Polling every few minutes is the simplest thing that works from a desk Mac. On the AWS setup, a
 Flow **webhook** on task status changes (Admin → Webhooks) can call API Gateway/Lambda, which
 submits the same per-task job to Deadline Cloud; the statuses and templates stay exactly the same.
+
+## How far a shot runs by itself
+
+- **Cleanup, replacement and other studio workflows** run all the way to Compositing. No step waits for an approval frame.
+- **A shot that needs a new workflow** (the Artist agent builds it) runs to its own task and stops there. Approve that task and Compositing starts.
+  - *Full GenAI*: Denoise, the GenAI task, Compositing. There is no Lens task. What you see on the GenAI task is a **proxy**, and its description says
+    so: judge the picture, not the finish. Compositing scales it up, adds HDR (paid, LTX) and puts film grain on.
+  - *Edits* (reframe, extension, retime, stabilise): Denoise, Lens, the edit, Compositing. Compositing puts the lens distortion and the grain back. Free.
+- **Grain** comes from the shot's own plate (plate minus denoised plate). Without usable grain there, it comes from the nearest shot in the sequence;
+  the Version's description names that shot.
+- **QC** starts when Compositing is **Approved**. The QC task gets a list of checks with pass or fail, and pictures of problem frames. If
+  something fails, a note on Compositing says what the agent would do. It waits for your go.
+- A GenAI shot is as long as its plate, unless the brief gives a length. LTX has minimum lengths, so extra frames are made and cut off.
+
+Every run makes one Version. Its description starts with what was made and why, the length, the cost and what to look at; the run's files
+and logs are below "Run details".
+
+**Keeping a new workflow.** When you approve a new workflow's picture, a note on the task offers to keep it. Reply `promote` and it goes into
+the studio library. Similar shots then use it with prompts of their own, and run through to Compositing without stopping.
+
+## After a note: the agent or an artist
+
+The agent or an artist uploads a Version, you leave your notes on it, and then you choose who gets it:
+
+- **The agent:** set the Version (or its task) to **Revise In Griptape**, see below. This works on an artist's Version too; the plan says so when the artist's work would not be in the new one.
+- **An artist:** set the task to **In Progress** and assign a person. The agent stays out of it, and a plan it had waiting there is off.
+
+A note on its own starts nothing. An artist's Version is reviewed like any other: approve it and the next step starts from it, whether the agent
+had failed the task or not. Its **Path to Frames** must point at the EXR frames on the studio share. Approving the newest Version is enough while its task is in review.
+
+## Send a shot back with notes (Revise In Griptape)
+
+1. On the Version in Flow, draw on the frame and write a note saying what is wrong and what it should be.
+2. Set that **Version** to **Revise In Griptape** (or the task: that means its newest Version, with all new notes). Nothing happens before that, so half-written notes are safe.
+3. Within a minute the task goes to In Progress. The Artist agent (local Qwen) looks at the notes, the drawings, the shot and its references, and
+   replies on your note with its **plan and the price**. Nothing has started yet, and the task is back in Pending Review.
+4. Reply in that thread:
+   - `go`, `yes`, `approved`, a thumbs up, or an option number starts it. Only a plain yes does: "yes, but darker" counts as a correction.
+   - Anything else is a correction. You get a new plan, as often as you like.
+   - `wait` or `no` leaves it.
+5. After a go, the whole shot is made in one run and comes back as one new Version, Pending Review.
+
+It picks one of: change one thing in the clip (Nano Banana + LTX Shot Edit), do the same on the plate or cleaned-up plate again (when a version lost the plate's camera move), make the shot again with better prompts, change the workflow,
+run a studio task again with new object lines, or ask you a question. On a finished comp it can change the grain (free) or make the HDR again (paid).
+New notes on a task with a waiting plan replace that plan. If a step has no known price, it asks for one: reply `$0.50`, then `go`.
+The agent only works while it isn't paused: `python -m ob_tools.agents unpause` (or `pause`) on the supervisor machine.
+
+## Give a job its budget (Needs Budget)
+
+Caps live in Flow: **CS Cap** on the Shot and **CS Project Cap** on the Project (USD). Kickoff fills them when they are empty; after that change them
+in Flow. Agents only read them. Blank means: the cap from Kickoff counts.
+
+1. A fix or farm job that doesn't fit its cap isn't started. Its task goes to **Needs Budget**, with a note that lists the options and their prices.
+2. To go ahead, raise **CS Cap** on the shot. If there are several options, reply to the note with the number you want first.
+3. Within about a minute the job goes on, once, and the task is In Progress. Without a reply it takes the cheapest option that fits.
+   A *plan* from your notes is different: it needs both, your go and enough budget.

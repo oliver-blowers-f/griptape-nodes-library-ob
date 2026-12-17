@@ -10,10 +10,12 @@ import csv
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ob_tools.core.kickoff import plan as kp
+from ob_tools.core.kickoff import references as kr
 from ob_tools.core.kickoff import shots as ks
 from ob_tools.core.kickoff.workdir import Workdir
 
@@ -106,7 +108,16 @@ def stamp(plan: kp.Plan) -> str:
     """A short hash of what the planner wrote, so stale edits from an older plan are never applied."""
     d = plan.to_dict()
     d.pop("approved", None)
+    for k in ("references", "missing_inputs", "delivery", "answers"):  # plans from before these existed keep their stamp
+        if not d.get(k):
+            d.pop(k, None)
     return hashlib.sha1(json.dumps(d, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def question_boxes(plan: kp.Plan) -> list[dict[str, str]]:
+    """Every question with its reply, the answered ones the planner no longer asks included."""
+    out = [{"question": a["question"], "answer": a["answer"]} for a in plan.answers]
+    return out + [{"question": q, "answer": ""} for q in kr.open_questions(plan.questions, plan.answers)]
 
 
 def plans_value(wd: Workdir) -> dict[str, Any]:
@@ -122,6 +133,12 @@ def plans_value(wd: Workdir) -> dict[str, Any]:
             "tasks": list(plan.tasks), "cleanup": list(plan.cleanup), "replace": list(plan.replace),
             "missing": [str(m.get("name")) for m in plan.missing_workflows], "confidence": plan.confidence,
             "questions": list(plan.questions), "warnings": list(plan.warnings), "approved": plan.approved,
+            "references": [{"mention": r.get("mention", ""), "name": r.get("shot") or Path(str(r.get("path", ""))).name,
+                            "path": r.get("path", "")} for r in plan.references],
+            "inputs": [{k: m.get(k, "") for k in ("mention", "kind", "why", "required", "answer", "status", "detail")}
+                       for m in plan.missing_inputs],
+            "delivery": kr.delivery_text(plan.delivery),
+            "qa": question_boxes(plan),
         })
     return {"plans": cards, "labels": TASK_LABELS, "order": list(kp.ORDER), "optional": list(OPTIONAL_TASKS),
             "project": wd.read_project().get("name", "")}
@@ -141,14 +158,21 @@ def _apply_card(plan: kp.Plan, card: dict[str, Any]) -> kp.Plan:
     if not wanted & set(kp.ELEMENT_TASKS):
         wanted.discard("comp")
     known = set(plan.tasks) | {"cleanup", "replace", "replace_look"} | set(kp.ALWAYS)
-    plan.tasks = [t for t in kp.ORDER if t in wanted and t in known] + [t for t in plan.tasks if t not in kp.ORDER]
+    plan.tasks = kp.in_order([*(t for t in wanted if t in kp.ORDER and t in known), *(t for t in plan.tasks if t not in kp.ORDER)])
     plan.approved = bool(card.get("approved"))
     return plan
 
 
-def apply_plans_value(wd: Workdir, value: Any, approve_all: bool = False, hold: set[str] | None = None) -> list[str]:
+def apply_plans_value(wd: Workdir, value: Any, approve_all: bool = False, hold: set[str] | None = None,
+                      size_of: Callable[[str], tuple[int, int]] | None = None) -> list[str]:
     """Save the widget's edits and approvals into the plan files. A card is only applied when its
-    stamp matches the plan on disk (a replanned shot keeps its new plan). Returns notes."""
+    stamp matches the plan on disk (a replanned shot keeps its new plan). Every plan then has its
+    references looked up again, so plans made before that existed, and shots added to the CSV since,
+    are picked up without planning again. Returns notes."""
+    project = wd.read_project()
+    shots = [s for s in project.get("shots", []) if s.get("shot")]
+    recs = {s["shot"]: s for s in shots}
+    frames = int(project.get("test_frames") or 0) or None
     cards = {c.get("shot"): c for c in (value or {}).get("plans", []) if isinstance(c, dict)}
     hold = hold or set()
     notes = []
@@ -160,8 +184,21 @@ def apply_plans_value(wd: Workdir, value: Any, approve_all: bool = False, hold: 
             plan = _apply_card(plan, card)
             if (plan.tasks, plan.cleanup, plan.replace) != before:
                 notes.append(f"{plan.shot}: edited in review")
+            answers = {str(m.get("mention")): str(m.get("answer") or "") for m in card.get("inputs") or []}
+            notes += kr.apply_answers(wd, plan, answers, shots, frames)
+            replies = {str(q.get("question")): str(q.get("answer") or "") for q in card.get("qa") or []}
+            if kr.apply_replies(plan, replies, time.strftime("%Y-%m-%dT%H:%M:%S")):
+                notes.append(f"{plan.shot}: {len(plan.answers)} answer(s) saved")
+                if plan.shot in recs:  # kept with the shot, so a new plan follows them too
+                    recs[plan.shot]["answers"] = [dict(a) for a in plan.answers]
+                    wd.update_project(shots=project["shots"])
         elif card:
             notes.append(f"{plan.shot}: plan changed since the review card was made; card ignored")
+        rec = recs.get(plan.shot)
+        if rec:
+            known = (plan.delivery.get("plate") or [0, 0]) if plan.delivery else [0, 0]
+            size = tuple(known) if all(known) else (size_of(rec["plate"]) if size_of and rec.get("plate") else (0, 0))
+            kr.complete(plan, rec, shots, size)
         if approve_all and plan.shot not in hold:
             plan.approved = True
         if plan.shot in hold:

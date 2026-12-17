@@ -35,6 +35,7 @@ import OpenEXR
 from ob_tools.core.cleanup import combine as cb
 from ob_tools.core.cleanup import job as cj
 from ob_tools.core.cleanup import look as lk
+from ob_tools.core import nukescript as nks
 from ob_tools.core.cleanup import nuke
 from ob_tools.core.cleanup.objects import parse_objects
 from ob_tools.core.paths import frame_path
@@ -155,7 +156,8 @@ def combine(stage_outputs: list[str], output_pattern: str, *, shot: str = "") ->
     stmap = _redistort_for(first_header)
     stem = Path(output_pattern).name.split(".")[0]
     script = Path(output_pattern).parent / f"{stem}.nk"
-    script.write_text(
+    nks.save(
+        script,
         nuke.cleanup_script(
             exr=output_pattern, first=numbers[0], last=numbers[-1], width=width, height=height, objects=objs,
             shot=shot, redistort_stmap=stmap, task="Object Replacement",

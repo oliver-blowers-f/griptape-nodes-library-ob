@@ -2,7 +2,9 @@
 //
 // One card per shot: approve tick, the brief, the planner's summary, the tasks it will run in
 // pipeline order (Cleanup and Object Replacement can be switched off or on), the object lines
-// (editable, one per line), missing workflows, and the planner's questions.
+// (editable, one per line), missing workflows, and the planner's questions. What the brief refers to is
+// listed when it was found; what wasn't found gets a text box (a path, another shot, or a note).
+// Every question has a reply box.
 // Edits live in this widget's value; the node saves them into plans/<shot>.plan.json on the next run.
 
 const STYLE = `
@@ -43,8 +45,20 @@ const STYLE = `
 .kpw textarea { width: 100%; min-height: 38px; resize: vertical; background: #1d1d1d; color: #e6e6e6;
   border: 1px solid #4a4a4a; border-radius: 3px; padding: 4px 6px; font: 12px/1.35 ui-monospace, Menlo, monospace;
   user-select: text; -webkit-user-select: text; }
-.kpw-q { color: #e6c35c; margin: 2px 0 0 0; padding-left: 16px; }
 .kpw-w { color: #f08a8a; margin: 2px 0 0 0; padding-left: 16px; }
+.kpw-ref { color: #8fc7a2; margin: 2px 0; }
+.kpw-need { border: 1px solid #6b5a24; background: #2f2a1c; border-radius: 4px; padding: 6px 8px; margin: 6px 0; }
+.kpw-need.done { border-color: #3f7a5a; background: #24302a; }
+.kpw-need.bad { border-color: #a05555; background: #332323; }
+.kpw-need .why { color: #b5a671; margin-bottom: 4px; }
+.kpw-need.done .why { color: #8fc7a2; }
+.kpw-need.bad .why { color: #f0a0a0; }
+.kpw input[type=text] { width: 100%; background: #1d1d1d; color: #e6e6e6; border: 1px solid #4a4a4a; border-radius: 3px;
+  padding: 5px 6px; font: 12px/1.35 ui-monospace, Menlo, monospace; user-select: text; -webkit-user-select: text; }
+.kpw-qa { margin: 6px 0; }
+.kpw-qa .q { color: #e6c35c; margin-bottom: 3px; }
+.kpw-qa.done .q { color: #9a9a9a; }
+.kpw-hint { color: #888; font-size: 11px; margin: 2px 0 6px; }
 .kpw-empty { color: #888; font-style: italic; padding: 12px; text-align: center; }
 .kpw-foot { color: #888; font-size: 11px; margin-top: 4px; }
 .kpw.disabled { opacity: .6; pointer-events: none; }
@@ -83,6 +97,15 @@ export default function KickoffPlansWidget(container, props) {
     commit(plans().map((p, j) => (j === i ? { ...p, ...change } : p)));
   }
 
+  // Typing in a box must not redraw the card: that would take the focus from the box clicked next.
+  // Entries are found by their text in the current value, so two boxes filled in a row both stick.
+  function patchEntry(i, list, key, id, change) {
+    if (disabled || !onChange) return;
+    value = { ...value, plans: plans().map((p, j) => (j === i
+      ? { ...p, [list]: (p[list] || (list === "qa" ? (p.questions || []).map((question) => ({ question, answer: "" })) : [])).map((m) => (m[key] === id ? { ...m, ...change } : m)) } : p)) };
+    onChange(value);
+  }
+
   function toggleTask(i, plan, task) {
     const tasks = new Set(plan.tasks || []);
     const group = task === "replace" ? ["replace_look", "replace"] : [task];
@@ -105,7 +128,7 @@ export default function KickoffPlansWidget(container, props) {
       if (t === "replace_look") continue; // shown with Object Replacement
       const isOpt = optional.has(t);
       const hasLines = t === "cleanup" ? (plan.cleanup || []).length : t === "replace" ? (plan.replace || []).length : 0;
-      if (!tasks.has(t) && !(isOpt && hasLines)) continue;
+      if (t === "comp" || (!tasks.has(t) && !(isOpt && hasLines))) continue; // Compositing is always last, below
       const text = t === "replace" ? `${label("replace_look")} ⏸ → ${label("replace")}` : label(t);
       if (isOpt) {
         const on = tasks.has(t);
@@ -120,8 +143,9 @@ export default function KickoffPlansWidget(container, props) {
       }
     }
     for (const m of plan.missing || []) {
-      out.push(el("span", { class: "kpw-chip missing", text: `${m} (no workflow yet)`, title: "A build spec is written to workflows/drafts/; the Flow task waits." }));
+      add(el("span", { class: "kpw-chip missing", text: `${m} (no workflow yet)`, title: "The artist agent builds a workflow for it. Compositing starts once you approve its result in Flow." }));
     }
+    if (tasks.has("comp") || (plan.missing || []).length) add(el("span", { class: "kpw-chip always", text: label("comp") }));
     return el("div", { class: "kpw-chips" }, out);
   }
 
@@ -131,6 +155,40 @@ export default function KickoffPlansWidget(container, props) {
     ta.addEventListener("change", () => patch(i, { [key]: ta.value.split("\n").map((s) => s.trim()).filter(Boolean) }));
     for (const ev of ["pointerdown", "mousedown", "keydown", "wheel"]) ta.addEventListener(ev, stop);
     return [el("label", { text: title }), ta];
+  }
+
+  function replyBox(i, item) {
+    const input = el("input", { type: "text", placeholder: "Your answer" });
+    input.value = item.answer || "";
+    const box = el("div", { class: "kpw-qa" + (item.answer ? " done" : "") }, [el("div", { class: "q", text: item.question }), input]);
+    input.addEventListener("change", () => {
+      const answer = input.value.trim();
+      box.className = "kpw-qa" + (answer ? " done" : "");
+      patchEntry(i, "qa", "question", item.question, { answer });
+    });
+    for (const ev of ["pointerdown", "mousedown", "keydown", "wheel", "paste"]) input.addEventListener(ev, stop);
+    return box;
+  }
+
+  function needBox(i, item) {
+    const input = el("input", { type: "text", placeholder: "Path to the file or frames, another shot (shot 30), or a note" });
+    input.value = item.answer || "";
+    input.addEventListener("change", () => {
+      const answer = input.value.trim();
+      box.className = "kpw-need";
+      why.textContent = answer ? `“${item.mention}”: checked when you run the canvas` : `“${item.mention}”: ${item.why}. Where is it?`;
+      patchEntry(i, "inputs", "mention", item.mention, { answer, status: "", detail: "" });
+    });
+    for (const ev of ["pointerdown", "mousedown", "keydown", "wheel", "paste"]) input.addEventListener(ev, stop);
+    const state = { found: " done", note: " done", not_found: " bad" }[item.status] || "";
+    const text = item.status === "found" ? `✓ “${item.mention}” found: ${item.detail}`
+      : item.status === "note" ? `✓ “${item.mention}”: ${item.detail}`
+      : item.status === "not_found" ? `✗ “${item.mention}” not found: ${item.detail}`
+      : item.answer ? `“${item.mention}”: checked when you run the canvas`
+      : `The brief mentions “${item.mention}”: ${item.why}. Where is it?`;
+    const why = el("div", { class: "why", text });
+    const box = el("div", { class: "kpw-need" + state }, [why, input]);
+    return box;
   }
 
   function card(plan, i) {
@@ -143,10 +201,14 @@ export default function KickoffPlansWidget(container, props) {
     const lines = [];
     if (tasks.has("cleanup") || (plan.cleanup || []).length) lines.push(...linesBox(i, plan, "cleanup", "Remove"));
     if (tasks.has("replace") || (plan.replace || []).length) lines.push(...linesBox(i, plan, "replace", "Replace"));
+    const needs = plan.inputs || [];
+    const qa = plan.qa || (plan.questions || []).map((question) => ({ question, answer: "" }));
+    const open = needs.filter((m) => m.required !== false && !m.answer);
     return el("div", { class: "kpw-card" + (plan.approved ? " ok" : "") }, [
       el("div", { class: "kpw-head" }, [
         el("span", { class: "kpw-shot", text: plan.shot }),
         el("span", { class: "kpw-frames", text: frames }),
+        plan.delivery ? el("span", { class: "kpw-frames", text: `delivers ${plan.delivery}` }) : null,
         el("span", { class: `kpw-badge ${plan.confidence || "medium"}`, text: plan.confidence || "medium" }),
         el("span", { class: "grow" }),
         el("label", { class: "kpw-approve" }, [tick, el("span", { text: "Approve" })]),
@@ -154,8 +216,12 @@ export default function KickoffPlansWidget(container, props) {
       plan.brief ? el("div", { class: "kpw-brief", text: `“${plan.brief}”` }) : null,
       plan.summary ? el("div", { class: "kpw-summary", text: plan.summary }) : null,
       chips(i, plan),
+      ...(plan.references || []).map((r) => el("div", { class: "kpw-ref", title: r.path, text: `✓ “${r.mention}” is ${r.name}` })),
+      ...needs.map((m) => needBox(i, m)),
+      plan.approved && open.length ? el("div", { class: "kpw-w", text: `Approved without ${open.map((m) => `“${m.mention}”`).join(", ")}. It will run, but the artist won't have it.` }) : null,
       lines.length ? el("div", { class: "kpw-lines" }, lines) : null,
-      (plan.questions || []).length ? el("ul", { class: "kpw-q" }, plan.questions.map((q) => el("li", { text: q }))) : null,
+      ...qa.map((q) => replyBox(i, q)),
+      qa.length && lines.length ? el("div", { class: "kpw-hint", text: "The farm works from the Remove / Replace lines above. If your answer changes what to remove or replace, edit those lines too." }) : null,
       (plan.warnings || []).length ? el("ul", { class: "kpw-w" }, plan.warnings.map((q) => el("li", { text: q }))) : null,
     ]);
   }

@@ -1,0 +1,12 @@
+#!/usr/bin/with-contenv bash
+# webtop custom service (artist desktop only): the Artist agent, one build order at a time, restarted if it stops.
+# It starts PAUSED: until `python -m ob_tools.agents unpause` is run it only parks orders whose show is gone.
+# The switch is read-only here, so the agent can't unpause itself: do that in the supervisor machine.
+# Log: /mnt/studio/work/artist/logs/agent-<date>.log
+if [[ "$(hostname)" != "artist" || ! -d /config/ob-tools ]]; then exec sleep infinity; fi
+cd /config/ob-tools
+s6-setuidgid abc mkdir -p /mnt/studio/work/artist/logs
+export HOME=/config XDG_CACHE_HOME=/config/.local/cache UV_CACHE_DIR=/config/.local/cache/uv
+export CSSTUDIO_OLLAMA_HOST=${CSSTUDIO_OLLAMA_HOST:-http://host.docker.internal:11434}
+exec s6-setuidgid abc /opt/csstudio/venv/bin/python -m ob_tools.agents --role artist --service \
+  >>"/mnt/studio/work/artist/logs/agent-$(date +%Y%m%d).log" 2>&1

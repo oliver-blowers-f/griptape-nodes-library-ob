@@ -5,7 +5,7 @@
   "metadata": {
     "author": "Oliver",
     "description": "Small VFX prep tools for Griptape Nodes: MOV to EXR conversion, Nuke-style EXR channel shuffling, NAFNet denoising, AnyCalib lens undistortion and a Model Runner for PyTorch models described in YAML, and automated multi-object cleanup (text-prompted video masks + a video edit model) to a layered EXR and Nuke script",
-    "library_version": "0.9.5",
+    "library_version": "0.9.7",
     "engine_version": "0.106.0",
     "tags": [
       "EXR",
@@ -388,6 +388,17 @@
         "display_name": "Kickoff Observe",
         "icon": "notebook-pen",
         "group": "kickoff"
+      }
+    },
+    {
+      "class_name": "FinishHDRGrain",
+      "file_path": "ob_tools/nodes/finish.py",
+      "metadata": {
+        "category": "prepbuddy",
+        "description": "Join LTX HDR parts without a seam at the shot's own level, and add film grain",
+        "display_name": "Finish HDR + Grain",
+        "icon": "sparkles",
+        "group": "finish"
       }
     }
   ],

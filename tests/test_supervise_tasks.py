@@ -39,3 +39,19 @@ def test_missing_workflows_not_in_farm_tasks():
     out = supervise.run_tasks(_plan(tasks=["denoise", "lens_distortion"],
                                     missing_workflows=[{"name": "static_conversion", "why": "x"}]))
     assert [t["task"] for t in out] == ["denoise", "lens_distortion"]
+
+
+def test_a_whole_picture_says_what_comp_does_and_how_long_it_is(tmp_path):
+    for f in range(1001, 1011):
+        (tmp_path / f"p.{f}.exr").write_text("")
+    rec = {"plate": str(tmp_path / "p.####.exr"), "first_frame": 1001, "last_frame": 1300}
+    plan = _plan(tasks=["denoise", "lens_distortion"], delivery={"width": 2560, "height": 1440}, missing_workflows=[{"name": "genai_full_shot", "why": "x"}])
+    got = supervise.whole_picture(plan, rec)
+    assert got["frames"] == 10 and got["then_comp"]["kind"] == "generate" and "auto" not in got["then_comp"]
+    assert "PROXY" in got["then_comp"]["note"] and "about $" in got["then_comp"]["note"]
+    assert supervise.whole_picture(_plan(tasks=["denoise"], missing_workflows=[{"name": "genai", "frames": 48}]), rec)["frames"] == 48
+    edit = supervise.whole_picture(_plan(tasks=["denoise", "lens_distortion"], missing_workflows=[{"name": "retime", "why": "x"}]), rec)
+    assert edit["then_comp"]["kind"] == "edit" and "frames" not in edit  # a retime may change the length
+    night = supervise.whole_picture(_plan(tasks=["denoise", "lens_distortion"], missing_workflows=[{"name": "night_grade", "why": "x"}]), rec)
+    assert night["then_comp"]["kind"] == "edit" and night["frames"] == got["frames"]  # any other edit is as long as the plate
+    assert supervise.whole_picture(_plan(cleanup=["a: b c"]), rec) == {}

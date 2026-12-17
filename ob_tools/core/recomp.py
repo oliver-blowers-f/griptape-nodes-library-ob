@@ -622,7 +622,7 @@ def write_nuke_script(  # noqa: PLR0913, PLR0915
     if curves is not None and not notes:
         info.append("DasGrain is already analysed: no need to press Analyze.")
     info += notes
-    info.append(f"Write_comp renders to {write_to}")
+    info.append(f"Write_comp renders to {nks.short_path(write_to)}")
     note = s.sticky("CompInfo", "\n".join(info), x=xp + col + 60, y=-40)
 
     s.backdrop("Elements" if not fs0.comp else "Comp", el_nodes, nks.TEAL)
@@ -632,7 +632,7 @@ def write_nuke_script(  # noqa: PLR0913, PLR0915
     s.backdrop("Render", [out_dot, wr, griptape, viewer], nks.RED)
     del note
     path = Path(output_pattern).parent / (_FRAME_PART.sub("", Path(output_pattern).name) + ".nk")
-    path.write_text(s.text("Compositing"))
+    nks.save(path, s.text("Compositing"))
     return str(path)
 
 

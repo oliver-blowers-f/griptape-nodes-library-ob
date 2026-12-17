@@ -16,7 +16,8 @@ one (auto_queue_next).
     python3 batch/flow_bridge.py version TASK_FOLDER...  # make the review Version for finished task(s), nothing else
 
 Each review Version gets a proxy movie (batch/make_proxy.py: EXR -> OCIO display -> H.264 MOV beside the
-frames) set as Path to Movie and uploaded to Uploaded Movie, so it plays in Flow.
+frames) set as Path to Movie and uploaded to Uploaded Movie, so it plays in Flow. A single frame, or a
+sequence whose movie can't be made, gets a JPEG as thumbnail and Uploaded Movie instead.
 
 Settings are in flow_config.json next to this file (see batch/FLOW_GUIDE.md). The API key is read
 from $CSSTUDIO_FLOW_KEY or the file named by "api_key_file"; it is never written anywhere.
@@ -100,7 +101,7 @@ class FlowConfig:
     batch_args: list[str] = field(default_factory=list)
     # Kickoff (autopilot) projects. All off by default, so existing projects behave as before.
     autopilot: bool = False  # a finished step (Pending Review) queues the next one without approval
-    autopilot_wait: list[str] = field(default_factory=lambda: ["replace_look"])  # batch tasks that still wait for approval
+    autopilot_wait: list[str] = field(default_factory=list)  # batch tasks that still wait for approval
     output_template: str = ""  # overrides tasks.json outputs; relative to the shot's plate folder
     publish_outputs: bool = False  # copy each finished .../work/... version to .../publish/..., read-only; Flow points there
     spend_cap_project: float = 0.0  # USD; 0 = no cap. Stops cloud steps once the ledger reaches it
@@ -338,7 +339,7 @@ class Flow:
                     force and existing[nk_field] != nuke_script and "/publish/" in existing[nk_field].replace(os.sep, "/"))):
                 # empty, or (backfill) still pointing at the read-only publish copy: link the work script
                 self.sg.update("Version", existing["id"], {nk_field: nuke_script})
-            if movie_field and not existing.get(movie_field) and frames_on_disk(path)[2]:
+            if movie_field and not existing.get(movie_field) and (frames_on_disk(path)[2] or os.path.isfile(path)):
                 self.last_proxy_problem = self.attach_proxy(existing["id"], path, colourspace)
             return "exists"
         data: dict[str, Any] = {
@@ -364,14 +365,17 @@ class Flow:
                           "only in the Version description")
         data.update({k: v for k, v in optional.items() if self.has("Version", k)})
         made = self.sg.create("Version", data)
-        if count:
+        if count or os.path.isfile(path):  # a path to one frame has no ####, so it counts 0
             self.last_proxy_problem = self.attach_proxy(made["id"], path, colourspace)
         return "created"
 
     def attach_proxy(self, version_id: int, frames: str, colourspace: str = "") -> str:
-        """Render the proxy movie and upload it to the Version. Returns '' or what went wrong."""
+        """Render the proxy movie and upload it to the Version. Returns '' or what went wrong.
+        One frame, or a movie that can't be made: a still is uploaded, so the Version isn't blank."""
         if self.dry_run or not self.cfg.upload_movie:
             return ""
+        if frames_on_disk(frames)[2] < 2:
+            return self.attach_still(version_id, frames, colourspace)
         try:
             movie = make_proxy_movie(self.cfg, frames, colourspace)
             if self.has("Version", "sg_path_to_movie"):
@@ -379,6 +383,20 @@ class Flow:
             self.sg.upload("Version", version_id, movie, field_name="sg_uploaded_movie")
         except Exception as e:  # noqa: BLE001 - a missing movie must never fail the task
             problem = f"proxy movie not uploaded: {e}"
+            self.warn(problem)
+            still = self.attach_still(version_id, frames, colourspace)
+            return f"{problem}\n{still}" if still else problem
+        return ""
+
+    def attach_still(self, version_id: int, frames: str, colourspace: str = "") -> str:
+        """Upload a JPEG of the first frame as the Version's thumbnail and as what its player shows."""
+        try:
+            still = make_proxy_still(self.cfg, frames, colourspace)
+            self.sg.upload_thumbnail("Version", version_id, still)
+            if self.has("Version", "sg_uploaded_movie"):
+                self.sg.upload("Version", version_id, still, field_name="sg_uploaded_movie")
+        except Exception as e:  # noqa: BLE001 - a missing picture must never fail the task
+            problem = f"still not uploaded: {e}"
             self.warn(problem)
             return problem
         return ""
@@ -434,7 +452,16 @@ def writable(folder: Path):
 
 def make_proxy_movie(cfg: FlowConfig, frames: str, colourspace: str = "") -> str:
     """Run make_proxy.py for an EXR sequence; returns the movie path."""
-    cmd = [proxy_python(cfg), str(HERE / "make_proxy.py"), frames, "--fps", f"{cfg.proxy_fps:g}"]
+    return _run_proxy(cfg, frames, colourspace, ["--fps", f"{cfg.proxy_fps:g}"])
+
+
+def make_proxy_still(cfg: FlowConfig, frames: str, colourspace: str = "") -> str:
+    """Run make_proxy.py --still; returns the JPEG's path."""
+    return _run_proxy(cfg, frames, colourspace, ["--still"])
+
+
+def _run_proxy(cfg: FlowConfig, frames: str, colourspace: str, options: list[str]) -> str:
+    cmd = [proxy_python(cfg), str(HERE / "make_proxy.py"), frames, *options]
     if colourspace and colourspace.lower() != "auto":
         cmd += ["--colourspace", colourspace]
     with writable(Path(frames).parent):  # a read-only publish folder (Kickoff) is opened just for the movie
@@ -484,7 +511,7 @@ def write_read_script(pattern: str, first: int, last: int, colourspace: str = ""
     s.backdrop(stem, [rd, out, wr], nks.TEAL)
     try:
         if not os.path.exists(path):
-            Path(path).write_text(s.text("Flow bridge"))
+            nks.save(path, s.text("Flow bridge"))
     except OSError:
         return ""
     return path
@@ -547,7 +574,7 @@ def write_pickup_script(output: str, input_path: str, colourspace: str = "", lab
              "then publish the render as a Version in Flow and approve it.\n"
              "The next step uses the approved Version.", x=600, y=0)
     try:
-        Path(path).write_text(s.text(f"{what} pick-up"))
+        nks.save(path, s.text(f"{what} pick-up"))
     except OSError:
         return ""
     return path
@@ -919,7 +946,7 @@ def describe(r: dict[str, Any] | None, label: str) -> str:
             title = "Objects (from the client notes)" if k.endswith("_objects") else "Not removed (from the notes)"
             items = [s.strip() for s in v.replace("|", "\n").splitlines() if s.strip()]
             line += f"\n{title}:" + "".join(f"\n  {s}" for s in items)
-    if r.get("message") and r["status"] != "ok":
+    if r.get("message"):
         line += f"\n{r['message']}"
     if r.get("log"):
         line += f"\nlog: {r['log']}"
@@ -997,6 +1024,34 @@ def write_ledger(cfg: FlowConfig, job: Job, r: dict[str, Any] | None, cost: clou
     return True
 
 
+# What a person should look at, per task, in the first lines of a Version's description.
+CHECKS = {
+    "denoise": "grain is gone, and fine detail and colour are still there",
+    "lens_distortion": "straight lines are straight",
+    "cleanup": "the objects are gone, without smears or flicker", "cleanup_look": "the objects are gone in this one frame",
+    "cleanup_paint": "the objects are gone, without smears or flicker",
+    "replace_look": "the object looks right in this one frame", "replace": "the new look holds through the whole shot",
+    "comp": "edges, colour and grain sit with the plate",
+}
+
+
+def plain_words(label: str, job: "Job", r: dict[str, Any] | None, cost: cloud_cost.JobCost | None, out: str = "") -> str:
+    """The first part of a note or Version description: what was made, why, what it cost and what to look at."""
+    lines = [job.remarks.strip() or f"{label} for {job.shot}."]
+    if not r or r["status"] != "ok":
+        why = (r or {}).get("message") or "it stopped before it made anything"
+        return "\n".join([f"{label} didn't finish: {why}", *([] if not job.remarks else ["", lines[0]])])
+    first, last, count = frames_on_disk(out) if out else (None, None, 0)
+    if count:
+        lines.append(f"Length: {count} frames ({first}-{last}).")
+    lines.append(f"Cost of this run: ${cost.usd:.2f}." if cost is not None and cost.usd else "Cost of this run: nothing.")
+    if "PROXY" in job.remarks:
+        lines.append("Check: the picture, the movement and the timing. Not sharpness, highlights or grain.")
+    else:
+        lines.append(f"Check: {CHECKS.get(job.batch_task, 'the picture, the movement and the timing')}.")
+    return "\n".join(lines)
+
+
 def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, Any]], run_dir: Path) -> str:
     """Set the Flow task to done (Pending Review) or failed, with a note. Returns "done" or "failed".
     With report_cost, the job's Griptape Cloud spend goes in the note, the Task's cost field and the
@@ -1004,10 +1059,9 @@ def report_job(flow: Flow, config: rb.Config, job: Job, results: list[dict[str, 
     cfg = flow.cfg
     r = next((x for x in results if x["task"] == job.batch_task), None)
     label = config.tasks[job.batch_task].label
-    body = f"CS Studio run {run_dir.name}\n\n{describe(r, label)}"
-    if job.remarks:
-        body += f"\n{job.remarks}"
     cost = job_cost(cfg, r)
+    plain = plain_words(label, job, r, cost, (r or {}).get("output") or (r or {}).get("output_file", ""))
+    body = f"{plain}\n\n--- Run details ---\nCS Studio run {run_dir.name}\n{describe(r, label)}"
     run_cost = note_cost_fields(job, label, r, cost)
     cost_extra: dict[str, Any] = {}
     if cost is not None:

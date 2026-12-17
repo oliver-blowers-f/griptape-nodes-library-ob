@@ -58,7 +58,7 @@ def bridge_config(wd: Workdir, base_path: Path) -> Path:
         "projects": [name],
         "work_dir": str(wd.runs),
         "autopilot": True,
-        "autopilot_wait": project.get("autopilot_wait", ["replace_look"]),
+        "autopilot_wait": project.get("autopilot_wait", []),
         "output_template": OUTPUT_TEMPLATE,
         "publish_outputs": True,
         "create_versions": True,
@@ -93,6 +93,7 @@ def cmd_provision(wd: Workdir, base_path: Path, dry_run: bool, sg: Any = None) -
     entity, actions = kprov.provision(
         conn, project["name"], project.get("template") or "CS Studio Template", project.get("shots", []), plans,
         dry_run=dry_run, description_field=base.get("task_description_field", "sg_description"),
+        cap=float(project.get("spend_cap_project") or 0),
     )
     if not dry_run:
         wd.update_project(flow_project=project["name"], flow_project_id=entity.get("id"))

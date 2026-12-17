@@ -62,7 +62,32 @@ def test_stops_at_first_failure(tmp_path):
                        cost=lambda log: None)
     assert [c[0] for c in fake.calls] == ["denoise", "lens_distortion"]
     assert rep["ok"] is False and rep["stopped_at"] == "lens_distortion"
-    assert rep["tasks"][-1]["message"] == "boom"
+    assert rep["tasks"][1]["message"] == "boom" and [t["status"] for t in rep["tasks"][2:]] == ["blocked", "blocked"]
+
+
+def test_what_does_not_need_the_failed_task_still_runs(tmp_path):
+    fake = FakeBatch(fail="cleanup_look")
+    rep = fc.run_chain(_spec(tmp_path, ["denoise", "lens_distortion", "cleanup_look", "cleanup_paint", "replace_look", "replace", "comp"]),
+                       runner=fake, cost=lambda log: None)
+    assert [c[0] for c in fake.calls] == ["denoise", "lens_distortion", "cleanup_look", "replace_look", "replace"]
+    by = {t["task"]: t for t in rep["tasks"]}
+    assert by["cleanup_paint"]["blocked_by"] == by["comp"]["blocked_by"] == "cleanup_look"
+    assert rep["ok"] is False and rep["status"] == "stopped" and rep["stopped_at"] == "cleanup_look"
+
+
+def test_an_agent_built_task_waits_for_every_failed_one_also_after_an_approval(tmp_path):
+    spec = _spec(tmp_path, ["night_grade"])
+    spec.update(failed=["cleanup_look"])
+    spec["tasks"][0]["entry"] = {"workflow": "x.py"}
+    fake = FakeBatch()
+    assert fc.run_chain(spec, runner=fake, cost=lambda log: None)["tasks"][0]["status"] == "blocked" and not fake.calls
+
+
+def test_a_step_that_never_started_still_reaches_flow(tmp_path):
+    sent = []
+    rep = fc.run_chain(_spec(tmp_path, ["denoise"]), runner=lambda *a: (1, [], None), cost=lambda log: None, flow_config=str(tmp_path / "none.json"),
+                       reporter=lambda cfg, shot, entry, **k: sent.append(entry) or {"ok": True})
+    assert json.loads((Path(sent[0]["run_dir"]) / "results.json").read_text())[0]["status"] == "failed" and rep["status"] == "stopped"
 
 
 def test_comp_gets_elements_in_merge_order(tmp_path):
@@ -179,3 +204,19 @@ def test_flow_report_skips_without_flow_python(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     out = fc.flow_report("/cfg.json", "sh010", {"task": "denoise", "run_dir": "/r", "csv": "/c"})
     assert out["ok"] is False and "no Flow Python" in out["skipped"]
+
+
+def test_a_rerun_reads_its_own_result_not_an_older_folder_that_sorts_later(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+
+    def folder(name, output):
+        (runs / name).mkdir(parents=True)
+        (runs / name / "results.json").write_text(json.dumps([{"task": "gen", "output": output}]))
+
+    folder("03_gen_20260101_000000", "old")
+    made = {"01_gen_20260102_000000": "new"}
+    monkeypatch.setattr(fc.subprocess, "run", lambda cmd: ([folder(*m) for m in made.items()], type("P", (), {"returncode": 0}))[1])
+    _, rows, run_dir = fc.run_batch(tmp_path / "01_gen.csv", runs, "gen", tmp_path / "t.json", [])
+    assert rows[0]["output"] == "new" and run_dir.name.startswith("01_gen")
+    made.clear()  # it crashed before writing anything: never the older result
+    assert fc.run_batch(tmp_path / "01_gen.csv", runs, "gen", tmp_path / "t.json", [])[1:] == ([], None)

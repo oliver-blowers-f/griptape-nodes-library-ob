@@ -134,10 +134,10 @@ def test_memory_write_rules(studio):
         memory.add_note(studio, "artist", "rules", "x")
     ctx = memory.read_context(studio, "supervisor", "replace", show)
     assert "EVERY step writes a Nuke script" in ctx
-    assert "Notes from the artist role" in ctx and "keyframe at frame 1" in ctx
+    assert "keyframe at frame 1" not in ctx and "keyframe at frame 1" in memory.read_context(studio, "artist", "replace", show)
     assert "subtle grain" in ctx
     assert "(proposed by artist)" in (studio / "memory" / "observations" / "inbox.md").read_text()
-    assert "keyframe" not in memory.read_context(studio, "supervisor", "denoise")
+    assert "keyframe" not in memory.read_context(studio, "artist", "denoise")
 
 
 # --- roles -----------------------------------------------------------------------------------------

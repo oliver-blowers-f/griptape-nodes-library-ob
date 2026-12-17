@@ -25,6 +25,9 @@ SHOT_FIELDS = {
 }
 
 
+PROJECT_CAP = "sg_cs_project_cap"
+
+
 class ProvisionError(RuntimeError):
     pass
 
@@ -70,13 +73,16 @@ class Provisioner:
         return self._steps
 
     # ---- project
-    def project(self, name: str, template: str = "") -> dict[str, Any]:
-        """Find the project by name, or create it from the template project."""
-        found = self.sg.find_one("Project", [["name", "is", name]], ["name"])
+    def project(self, name: str, template: str = "", cap: float = 0.0) -> dict[str, Any]:
+        """Find the project by name, or create it from the template project. `cap` fills an empty CS Project Cap."""
+        mine = {PROJECT_CAP: float(cap)} if cap and self.has("Project", PROJECT_CAP) else {}
+        found = self.sg.find_one("Project", [["name", "is", name]], ["name", *mine])
         if found:
             self.actions.append(f"found Project {name}")
+            if mine and found.get(PROJECT_CAP) in (None, ""):
+                self._update("Project", found["id"], mine, f"{name} spend cap")
             return {"type": "Project", "id": found["id"], "name": name}
-        data: dict[str, Any] = {"name": name}
+        data: dict[str, Any] = {"name": name, **mine}
         if template:
             tpl = self.sg.find_one("Project", [["name", "is", template]], ["name"])
             if not tpl:
@@ -215,12 +221,12 @@ def _ref(e: dict[str, Any]) -> dict[str, Any]:
 
 
 def provision(sg: Any, project_name: str, template: str, shots: list[dict[str, Any]], plans: dict[str, kp.Plan],
-              dry_run: bool = False, description_field: str = "sg_description") -> tuple[dict[str, Any], list[str]]:
+              dry_run: bool = False, description_field: str = "sg_description", cap: float = 0.0) -> tuple[dict[str, Any], list[str]]:
     """Make the whole project. `shots` are project.json shot records (shot, scene, plate, first/last,
     colourspace, brief, spend_cap_shot). Only shots with an approved plan get tasks.
     Returns (project, actions)."""
     p = Provisioner(sg, dry_run=dry_run)
-    project = p.project(project_name, template)
+    project = p.project(project_name, template, cap)
     seqs: dict[str, dict[str, Any]] = {}
     for s in shots:
         plan = plans.get(s["shot"])

@@ -345,6 +345,8 @@ def test_chained_replace_runs_stages_then_combines(config, monkeypatch, tmp_path
     res = rb.run_chained(config.tasks["replace"], ctx, config, "py", tmp_path, None, None)
     assert res.status == "ok"
     assert res.output == out
+    saved = Path(out).with_name("sh_replace_workflow.py")
+    assert saved.read_bytes() == config.tasks["replace"].workflow.read_bytes() and f"workflow={saved}" in res.files
     steps = [c[0] for c in calls]
     assert steps == ["plan", "stage-look", "replace_stage1", "replace_stage2_look", "replace_stage2", "combine"]
     look2 = calls[3][1]

@@ -159,7 +159,7 @@ def _move_job(job: cj.Job, work: Path) -> None:
         dst.mkdir(parents=True, exist_ok=True)
         for f in src.iterdir():
             if f.is_file() and f.suffix in _KEEP and f.name not in _FRESH:
-                shutil.copy2(f, dst / f.name)
+                shutil.copyfile(f, dst / f.name)
         for f in _FRESH:  # not an older run's element
             (dst / f).unlink(missing_ok=True)
     job.work_dir = str(work)

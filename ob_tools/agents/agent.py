@@ -102,7 +102,7 @@ def _write_give_up(order: dict, outcome: dict) -> Path | None:
     p.write_text(
         f"# Agent gave up: {order.get('body', {}).get('task', order.get('kind'))}\n\n"
         f"Order {order.get('id')}, {time.strftime('%Y-%m-%d %H:%M')}\n\n"
-        f"## Why\n\n{outcome.get('reason', '')}\n\n## What was tried\n\n{outcome.get('tried', '')}\n\n"
+        f"## Why\n\n{outcome.get('reason') or outcome.get('summary') or ''}\n\n## What was tried\n\n{outcome.get('tried', '')}\n\n"
         f"## Best attempt\n\n{outcome.get('best_attempt') or '(none)'}\n\n"
         f"## Try next\n\n{outcome.get('next_idea') or '(no idea given)'}\n"
     )
@@ -113,23 +113,45 @@ def run_order(role: str, order: dict, root: Path | None = None, driver=None) -> 
     root = Path(root or roles.studio_root())
     started = time.time()
     try:
-        agent, session, scope = build(role, order, root, driver)
-        agent.run(prompt_for(order))
-        outcome = session.outcome or {
-            "status": "failed", "summary": "agent stopped without finish_order or give_up",
-            "last_output": str(agent.output.value if agent.output else "")[:2000],
-        }
-        refusals = scope.refusals
+        if role == "artist" and order.get("kind") == "build_task" and driver is None:
+            from . import build_workflow  # noqa: PLC0415
+
+            outcome, refusals = dict(build_workflow.build_order(order, root)), []
+        elif role == "artist" and order.get("kind") == "revise_task" and driver is None:
+            from . import revise  # noqa: PLC0415
+
+            outcome, refusals = dict(revise.revise_order(order, root)), []
+        elif role == "artist" and order.get("kind") in ("comp_task", "qc_task") and driver is None:
+            from . import comp, qc  # noqa: PLC0415
+
+            outcome, refusals = dict((comp.comp_order if order["kind"] == "comp_task" else qc.qc_order)(order, root)), []
+        else:
+            agent, session, scope = build(role, order, root, driver)
+            agent.run(prompt_for(order))
+            outcome = session.outcome or {
+                "status": "failed", "summary": "agent stopped without finish_order or give_up",
+                "last_output": str(agent.output.value if agent.output else "")[:2000],
+            }
+            refusals = scope.refusals
     except Exception as e:  # the harness never dies on one bad order
         outcome, refusals = {"status": "failed", "summary": f"{type(e).__name__}: {e}"}, []
-    status = outcome.pop("status")
+    return close(role, order, root, outcome, refusals, started)
+
+
+def close(role: str, order: dict, root: Path, outcome: dict, refusals: list | None = None, started: float = 0.0) -> dict:
+    """Finish an order. One that wasn't done goes to the supervisor with a report; nobody runs it again by itself."""
+    status, refusals = outcome.pop("status"), refusals or []
+    started = started or time.time()
     result = {**outcome, "seconds": round(time.time() - started, 1), "refusals": refusals}
-    if status == "gave_up":
-        report = _write_give_up(order, outcome)
+    if status != "done":
+        try:
+            report = _write_give_up(order, outcome)
+        except OSError:  # the share can be away or the folder closed to it: the order is finished all the same
+            report = None
         result["report"] = str(report) if report else None
         if role != "supervisor":
             orders.send(root, role, "supervisor", "gave_up", {
-                "summary": f"{role} gave up on order {order.get('id')}: {outcome.get('reason', '')}",
+                "summary": f"{role} gave up on order {order.get('id')}: {outcome.get('reason') or outcome.get('summary') or ''}",
                 "parent_order": order.get("id"), "report": result["report"],
                 **{k: order.get("body", {}).get(k) for k in ("show_dir", "shot", "task", "work_dir")},
             })

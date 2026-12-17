@@ -102,7 +102,7 @@ def cleanup_script(
     summary = "\n".join(f"{o.name}: {_text(o.prompt)}" for o in objects)
     info = _text(f"CS Studio {task.lower()} {shot}".strip()) + "\n" + summary
     info += "\n\nFix an element above its 'fix' Dot; disable its Merge to drop it."
-    info += f"\nWrite_{tag.lower()} renders every layer to {nks.nuke_path(write_to)}"
+    info += f"\nWrite_{tag.lower()} renders every layer to {nks.short_path(write_to)}"
     if notes:
         info += "\n" + _text(notes)
     s.sticky(f"{tag}Info", info, x=col * (n + 1) + 120, y=0)

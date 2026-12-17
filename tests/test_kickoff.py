@@ -192,9 +192,8 @@ def test_read_plan_missing_workflows_and_moderation():
     assert p.confidence == "medium"
     ft = kp.flow_tasks(p)
     names = [t["name"] for t in ft]
-    assert names[:5] == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
-    assert ft[4]["upstream"] == ["Cleanup Paint"] and ft[0]["status"] == "csq"
-    assert {"Key", "Sky Replace"} <= set(names)
+    assert names[:4] == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint"] and names[-2:] == ["Compositing", "QC"]
+    assert set(ft[-2]["upstream"]) == {"Cleanup Paint", "Key", "Sky Replace"} and ft[0]["status"] == "csq"
 
 
 def test_read_plan_errors():
@@ -284,7 +283,7 @@ def test_provision_builds_project_from_template_and_reruns_cleanly():
     shot = sg.db["Shot"][0]
     assert shot["sg_cs_plate_path"] == "/w/publish/p.####.exr" and shot["sg_head_in"] == 1001
     tasks = {t["content"]: t for t in sg.db["Task"]}
-    assert list(tasks) == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
+    assert list(tasks) == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing", "QC"]
     assert tasks["Denoise"]["sg_status_list"] == "csq" and tasks["Lens"]["sg_status_list"] == "wtg"
     assert tasks["Cleanup Look"]["sg_description"].startswith("sign: red sign | remove the red sign")
     assert tasks["Compositing"]["upstream_tasks"] == [{"type": "Task", "id": tasks["Cleanup Paint"]["id"]}]
@@ -308,7 +307,7 @@ from ob_tools.core.kickoff import memory as km  # noqa: E402
 def test_memory_layers(tmp_path):
     studio, show = tmp_path / "studio", tmp_path / "show"
     made = km.seed_studio(studio)
-    assert len(made) == 3 and km.seed_studio(studio) == []
+    assert len(made) == 4 and km.seed_studio(studio) == []
     assert stat.S_IMODE((studio / "rules" / "prompt-rules.md").stat().st_mode) == 0o444
     km.write_show_brief(show, "Demo", "Client hates lens flares.")
     km.observe(show, "demo_001_0010", "cleanup: 'red sign' matched first try")
@@ -379,7 +378,7 @@ def test_kickoff_flow_provision_needs_approval_then_builds(tmp_path, capsys):
     assert kf.main(["--config", str(base), "provision", "--workdir", str(wd.root)], sg=sg) == 0
     reply = json.loads(capsys.readouterr().out)
     assert reply["ok"] and reply["project"]["name"] == "Demo"
-    assert [t["content"] for t in sg.db["Task"]] == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
+    assert [t["content"] for t in sg.db["Task"]] == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing", "QC"]
     assert wd.read_project()["flow_project_id"] == reply["project"]["id"]
     assert (wd.root / "flow_config.json").is_file()
 
@@ -468,7 +467,7 @@ def test_cleanup_runs_on_the_ltx_pair_without_a_wait():
                         frame_count=145)
     tasks = kp.flow_tasks(plan)
     names = [t["name"] for t in tasks]
-    assert names == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing"]
+    assert names == ["Denoise", "Lens", "Cleanup Look", "Cleanup Paint", "Compositing", "QC"]
     look, paint, comp = tasks[2], tasks[3], tasks[4]
     assert look["upstream"] == ["Lens"] and paint["upstream"] == ["Cleanup Look"] and comp["upstream"] == ["Cleanup Paint"]
     assert look["sg_description"] == "bug: small dark beetle | remove the small dark beetle and fill in the background where it was"
@@ -481,7 +480,7 @@ def test_cleanup_joins_a_replacement_in_the_same_shot():
     plan = kp.read_plan(reply, "s010", {"denoise", "lens_distortion", "cleanup", "replace_look", "replace", "comp"},
                         frame_count=145)
     tasks = kp.flow_tasks(plan)
-    assert [t["name"] for t in tasks] == ["Denoise", "Lens", "Replacement Look", "Object Replacement", "Compositing"]
+    assert [t["name"] for t in tasks] == ["Denoise", "Lens", "Replacement Look", "Object Replacement", "Compositing", "QC"]
     assert tasks[2]["sg_description"].splitlines() == [
         "bug: small dark beetle | remove the small dark beetle and fill in the background where it was",
         "stain: red stain on hand | make the stain faint"]
@@ -490,7 +489,7 @@ def test_cleanup_joins_a_replacement_in_the_same_shot():
 def test_long_shot_cleanup_keeps_the_flux_workflow():
     reply = json.dumps({"tasks": ["cleanup"], "cleanup": ["bug: small dark beetle"]})
     plan = kp.read_plan(reply, "s010", {"denoise", "lens_distortion", "cleanup", "comp"}, frame_count=400)
-    assert [t["name"] for t in kp.flow_tasks(plan)] == ["Denoise", "Lens", "Cleanup", "Compositing"]
+    assert [t["name"] for t in kp.flow_tasks(plan)] == ["Denoise", "Lens", "Cleanup", "Compositing", "QC"]
 
 
 def test_adding_shots_to_an_existing_show(tmp_path):
@@ -652,3 +651,47 @@ def test_rebrief_queues_after_a_finished_autopilot_step_and_ignores_reordering()
     kpv.provision(sg, "Demo", "CS Studio Template", [{**shots[0], "brief": "paint out the sign and the pole"}],
                   {"demo_001_0010": swapped})
     assert not [u for u in sg.updates if u[0] == "Task"]  # same objects, other order: nothing re-runs
+
+
+def test_an_empty_project_cap_in_flow_is_filled_once():
+    class Site(FakeSG):
+        def schema_field_read(self, entity):
+            return {"sg_cs_project_cap": 1} if entity == "Project" else super().schema_field_read(entity)
+
+    sg = Site()
+    sg.db["Project"].append({"type": "Project", "id": 6, "name": "s"})
+    kpv.Provisioner(sg).project("s", cap=40)
+    assert sg.db["Project"][-1]["sg_cs_project_cap"] == 40
+    kpv.Provisioner(sg).project("s", cap=90)
+    assert sg.db["Project"][-1]["sg_cs_project_cap"] == 40
+
+
+def _whole(**m):
+    return kp.Plan(shot="s", tasks=["denoise", "lens_distortion"], missing_workflows=[m], delivery={"width": 2560, "height": 1440})
+
+
+def test_a_generated_shot_skips_the_lens_and_says_it_is_a_proxy():
+    tasks = kp.flow_tasks(_whole(name="genai_full_shot", why="new camera move"))  # plans from before "kind" existed too
+    assert [(t["name"], t["upstream"]) for t in tasks] == [
+        ("Denoise", []), ("Genai Full Shot", ["Denoise"]), ("Compositing", ["Genai Full Shot"]), ("QC", ["Compositing"])]
+    assert "PROXY" in tasks[1]["sg_description"] and "2560x1440" in tasks[1]["sg_description"]
+    assert kp.run_tasks(_whole(name="genai_full_shot")) == ["denoise"]
+
+
+def test_an_edited_shot_keeps_the_lens_and_gets_a_comp():
+    tasks = kp.flow_tasks(_whole(name="stabilize_static", why="remove the zoom", kind="edit"))
+    assert [t["name"] for t in tasks] == ["Denoise", "Lens", "Stabilize Static", "Compositing", "QC"]
+    assert tasks[2]["upstream"] == ["Lens"] and "lens distortion" in tasks[2]["sg_description"] and "PROXY" not in tasks[2]["sg_description"]
+
+
+@pytest.mark.parametrize(("m", "want"), [
+    ({"name": "genai_full_shot", "kind": "edit"}, "generate"), ({"name": "shot_extension", "kind": "edit"}, "edit"),
+    ({"name": "retime"}, "edit"), ({"name": "new_shot", "why": "Generate a new clip with a video model"}, "generate"),
+    ({"name": "pan_up", "kind": "generate"}, "generate")])
+def test_kind_of_a_new_task(m, want):
+    assert kp.kind_of(m) == want
+
+
+def test_a_shot_with_a_cleanup_and_a_new_task_is_finished_as_one_picture():
+    plan = kp.Plan(shot="s", tasks=["denoise", "lens_distortion", "cleanup", "comp"], cleanup=["a: b c"], missing_workflows=[{"name": "sky_replace"}])
+    assert kp.full_picture(plan)["kind"] == "edit" and "lens_distortion" in kp.run_tasks(plan)

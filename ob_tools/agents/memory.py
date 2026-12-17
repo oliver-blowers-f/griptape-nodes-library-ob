@@ -2,12 +2,16 @@
 
     <root>/memory/rules/*.md               studio rules: everyone reads, only people edit (read-only on disk)
     <root>/memory/observations/inbox.md    studio inbox: any agent proposes a rule; Oliver promotes it
-    <root>/memory/roles/<role>/notes.md    role notebook: that role appends, every role reads
+    <root>/memory/roles/<role>/notes.md    role notebook: that role appends and reads; nobody else
     <show>/memory/rules/*.md               show rules (people)
     <show>/memory/observations/agents.md   show notes: only the supervisor appends
 
+A rule can say who reads it and on which tasks (ob_tools.core.kickoff.memory.label). A job reads at most WORDS words: all its
+rules, then the notes on this kind of task, then the newest others.
+
 Notes are one dated line each, tagged with a task type so an agent can read just what applies.
-Same folders as ob_tools.core.kickoff.memory (studio rules + observations).
+Same folders as ob_tools.core.kickoff.memory (studio rules + observations). People read and change all of it on the
+supervisor dashboard's Memory page (ob_tools.core.memory_page).
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ import re
 import time
 from pathlib import Path
 
+from ob_tools.core.kickoff import memory as km
+
 ROLE_READERS_MAX = 40  # newest notes per role shown to an agent
 
 
@@ -23,16 +29,12 @@ def mem_root(root: Path) -> Path:
     return Path(root) / "memory"
 
 
-def _body(p: Path) -> str:
-    return re.sub(r"\A---\n.*?\n---\n", "", p.read_text(errors="replace"), flags=re.DOTALL).strip()
-
-
 def _lines(p: Path, tag: str | None, limit: int) -> list[str]:
     if not p.is_file():
         return []
     out = [l for l in p.read_text(errors="replace").splitlines() if l.startswith("- ")]
     if tag:
-        out = [l for l in out if f"[{tag}]" in l or "[general]" in l]
+        out = [l for l in out if km.on_task(re.findall(r"\[([^\]]*)\]", l[:60])[:1], tag)]
     return out[-limit:]
 
 
@@ -40,23 +42,23 @@ def read_context(root: Path, role: str, tag: str | None = None, show_dir: Path |
     """Everything an agent of `role` should know before starting, as one Markdown string."""
     m = mem_root(root)
     parts: list[str] = []
-    rules = sorted((m / "rules").glob("*.md")) if (m / "rules").is_dir() else []
-    if rules:
-        parts.append("# Studio rules (must follow)\n\n" + "\n\n".join(_body(p) for p in rules))
-    if show_dir:
-        srules = sorted((Path(show_dir) / "memory" / "rules").glob("*.md"))
-        if srules:
-            parts.append("# Show rules (win over studio rules)\n\n" + "\n\n".join(_body(p) for p in srules))
-        snotes = _lines(Path(show_dir) / "memory" / "observations" / "agents.md", None, ROLE_READERS_MAX)
-        if snotes:
-            parts.append("# Show notes\n\n" + "\n".join(snotes))
-    roles_dir = m / "roles"
-    for r in sorted(p.name for p in roles_dir.iterdir()) if roles_dir.is_dir() else []:
-        notes = _lines(roles_dir / r / "notes.md", tag, ROLE_READERS_MAX)
-        if notes:
-            title = "Your role's notes" if r == role else f"Notes from the {r} role"
+    if rules := km._rules(m, role, tag):
+        parts.append("# Studio rules (must follow)\n\n" + "\n\n".join(rules))
+    show = Path(show_dir) / "memory" if show_dir else None
+    if show and (srules := km._rules(show, role, tag)):
+        parts.append("# Show rules (win over studio rules)\n\n" + "\n\n".join(srules))
+    for title, file, only in (("Show notes", show / "observations" / "agents.md" if show else None, None),
+                              ("Your role's notes", m / "roles" / role / "notes.md", tag)):
+        if file and (notes := km.fill(_lines(file, only, ROLE_READERS_MAX), km._count(parts), tag)):
             parts.append(f"# {title}\n\n" + "\n".join(notes))
     return "\n\n".join(parts)
+
+
+def for_prompt(root: Path, body: dict, role: str = "artist") -> str:
+    """read_context for an order, as the first part of a prompt; '' when there is nothing to know."""
+    show = Path(body["show_dir"]) if body.get("show_dir") else None
+    known = read_context(root, role, body.get("task"), show)
+    return f"What the studio has learned. Where the work below says something else, the work below wins.\n\n{known}\n\n---\n\n" if known else ""
 
 
 def _append(path: Path, line: str) -> Path:

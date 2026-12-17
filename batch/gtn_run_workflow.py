@@ -19,6 +19,10 @@ Job file (written by run_batch.py):
       "result": "/abs/path/result.json"
     }
 
+With "stop_at": "End Flow.test_frame" only the nodes that End Flow parameter needs are run, and
+"save_locked": "/path.py" then saves the workflow with those nodes locked, so running that copy keeps their
+results (an agent draft's one-frame test, ob_tools/agents/draft.py).
+
 A value written as {"$sequence": path, "first": n, "last": n} becomes a Griptape `Sequence` of the
 frames on disk (for Start Flow inputs typed Sequence). {"$frame_index": path, "first": n} and
 {"$frame_count": path, "first": n, "last": n} become ints (see frame_range_values). Anything else is
@@ -264,7 +268,18 @@ async def _run(job: dict[str, Any]) -> dict[str, Any]:
                     if param not in ("exec_in",):
                         node.parameter_values.pop(param, None)
 
-        await executor.arun(flow_input=flow_input)
+        if job.get("stop_at"):
+            return await _run_to(executor, flow, flow_input, job["stop_at"], job.get("save_locked"))
+        for params in flow_input.values():
+            # LTX Shot Edit and HDR are billed by these: batch/cloud_cost.py reads the lines, one per clip
+            for seconds in str(params.get("clip_seconds") or "").replace(",", " ").split():
+                logging.getLogger("gtn_batch").info("clip_seconds=%s", seconds)
+            if str(params.get("clip_size") or "").strip():
+                logging.getLogger("gtn_batch").info("clip_size=%s", params["clip_size"])
+        try:
+            await executor.arun(flow_input=flow_input)
+        finally:
+            job["_salvaged"] = await salvage(_all_nodes(), Path(workflow_path).parent / "salvaged")
         if job.get("farm"):
             # Farm job: keep every node's outputs and a filled-in copy for the machine that sent it.
             try:
@@ -273,6 +288,82 @@ async def _run(job: dict[str, Any]) -> dict[str, Any]:
                 logging.getLogger("gtn_batch").exception("farm results not written")
                 job["_farm_return"] = {"farm_results_error": f"{type(e).__name__}: {e}"}
         return executor.output or {}
+
+
+async def salvage(nodes: list[Any], folder: Path) -> list[str]:
+    """Download again what was generated (and paid for) by nodes that failed after it. Reading a finished generation is
+    free. Returns the saved files; whatever goes wrong here is only logged."""
+    log, saved = logging.getLogger("gtn_batch"), []
+    for node in nodes:
+        out = dict(getattr(node, "parameter_output_values", {}) or {})
+        gen = out.get("generation_id") or (getattr(node, "parameter_values", {}) or {}).get("generation_id")
+        if out.get("was_successful") is not False or not gen or not hasattr(node, "_hosted_artifacts"):
+            continue
+        try:
+            for a in await node._hosted_artifacts(str(gen)):  # noqa: SLF001 - the library has no public call for it
+                ext = {"archive": ".zip", "video": ".mp4", "image": ".png", "audio": ".wav"}.get(str(a.kind), ".bin")
+                headers, follow = node._artifact_request(a)  # noqa: SLF001
+                target = folder / f"{gen}_{a.index}{ext}"
+                folder.mkdir(parents=True, exist_ok=True)
+                await node._download_into_place(a.url, target, headers=headers, follow_redirects=follow)  # noqa: SLF001
+                if target.stat().st_size:
+                    saved.append(str(target))
+                    log.info("Salvaged %s (%d bytes) of generation %s", target, target.stat().st_size, gen)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Couldn't download generation %s again: %s", gen, type(e).__name__)
+    return saved
+
+
+async def _run_to(executor: Any, flow: Any, flow_input: dict, stop_at: str, save_locked: str | None) -> dict[str, Any]:
+    """Run only what `stop_at` ("<End Flow node>.<parameter>") needs, then save a copy with those nodes locked."""
+    from griptape_nodes.exe_types.node_types import StartNode
+    from griptape_nodes.retained_mode.events.connection_events import ListConnectionsForNodeRequest
+    from griptape_nodes.retained_mode.events.execution_events import ResolveNodeRequest
+    from griptape_nodes.retained_mode.events.node_events import SetLockNodeStateRequest
+    from griptape_nodes.retained_mode.events.workflow_events import SaveWorkflowRequest
+    from griptape_nodes.retained_mode.griptape_nodes import GriptapeNodes
+
+    async def ask(request: Any) -> Any:
+        result = await GriptapeNodes.ahandle_request(request)
+        if result.failed():
+            raise RuntimeError(f"{type(request).__name__}: {getattr(result, 'result_details', result)}")
+        return result
+
+    end, _, param = stop_at.rpartition(".")
+    incoming = {c.target_parameter_name: c for c in (await ask(ListConnectionsForNodeRequest(node_name=end))).incoming_connections}
+    if param not in incoming:
+        raise RuntimeError(f"Nothing is connected to {stop_at}.")
+    source, source_param = incoming[param].source_node_name, incoming[param].source_parameter_name
+    await executor._set_input_for_flow(flow.name, flow_input)  # noqa: SLF001 - what arun does first
+    await ask(ResolveNodeRequest(node_name=source))
+    by_name = {n.name: n for n in _all_nodes()}
+
+    needed, todo = set(), [source]
+    while todo:
+        name = todo.pop()
+        if name in needed or isinstance(by_name.get(name), StartNode):
+            continue
+        needed.add(name)
+        for c in (await ask(ListConnectionsForNodeRequest(node_name=name))).incoming_connections:
+            kind = by_name[c.source_node_name].get_parameter_by_name(c.source_parameter_name)
+            if kind is None or kind.output_type != "parametercontroltype":
+                todo.append(c.source_node_name)
+    for name in sorted(needed):
+        if by_name[name].parameter_output_values.get("was_successful") is False:
+            details = by_name[name].parameter_output_values.get("result_details")
+            return {end: {"was_successful": False, "result_details": f"{name}: {details}"}}
+    value = by_name[source].parameter_output_values.get(source_param)
+    if not value:
+        return {end: {"was_successful": False, "result_details": f"{source} made no {source_param}"}}
+    if save_locked:
+        for name in sorted(needed):
+            await ask(SetLockNodeStateRequest(node_name=name, lock=True))
+        target = Path(save_locked)
+        written = Path((await ask(SaveWorkflowRequest(file_name=target.stem))).file_path)
+        if written.resolve() != target.resolve():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(written), target)
+    return {end: {param: value, "was_successful": True}}
 
 
 def _all_nodes() -> list[Any]:
@@ -386,6 +477,9 @@ def main(argv: list[str]) -> int:
         record["error"] = f"{type(e).__name__}: {e}"
         record["traceback"] = traceback.format_exc()
         traceback.print_exc()
+    if job.get("_salvaged") and not record["ok"]:
+        record["salvaged"] = job["_salvaged"]
+        record["error"] = f"{record.get('error')} | The paid results were downloaded again and are safe: {', '.join(job['_salvaged'])}"
     record["seconds"] = round(time.time() - started, 1)
     result_path = job.get("result")
     if result_path:

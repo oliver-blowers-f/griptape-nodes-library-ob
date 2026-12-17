@@ -19,6 +19,7 @@ from griptape_nodes.utils.async_utils import to_thread
 
 from ob_tools.core import colour, exr, lens, lens_job, nafnet
 from ob_tools.core import denoise_job as job
+from ob_tools.core import nukescript as nks
 from ob_tools.core.paths import PatternDestination, coerce_path
 from ob_tools.nodes.mov_to_exr import _config_choices, sequence_pattern
 
@@ -405,7 +406,8 @@ class LensUndistort(SuccessFailureNode):
         last_number = first_number + len(frames) - 1
         nk_path = out_dir / f"{stem}_lens.nk"
         try:
-            nk_path.write_text(
+            nks.save(
+                nk_path,
                 lens.nuke_script(
                     plate=sequence_pattern(str(frames[0][1])) if frames[0][0] is not None else str(frames[0][1]),
                     first=first_number,

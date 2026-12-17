@@ -304,7 +304,7 @@ def test_node_undistorts_a_sequence(tmp_path):
     assert "k1=-0.12000" in out["lens_summary"]
     assert "overscan" in out["result_details"]
     nk = (folder / "lens_undistort_lens.nk").read_text()
-    assert str(plate.parent / "plate.####.exr") in nk and "first 1001" in nk and "last 1008" in nk
+    assert 'plate/plate.####.exr"' in nk and str(plate.parent) not in nk and "first 1001" in nk and "last 1008" in nk
 
 
 def test_node_reuses_a_lens_file_without_estimating(tmp_path):

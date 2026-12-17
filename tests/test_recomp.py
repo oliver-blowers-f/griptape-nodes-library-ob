@@ -165,7 +165,7 @@ def test_comp_regrains_the_change_and_keeps_the_plate(tmp_path: Path, lens: bool
     assert w["Difference_mask"] == ["Dot_denoised_mask", "Elements_over_Denoised"]
     assert w["DasGrain"] == ["Dot_comp_to_regrain", "Dot_plate", "Dot_denoised_mask", "Blur_mask"]
     assert w["Write_comp"] == ["COMP_OUT"] and w["COMP_OUT"] == ["DasGrain"]
-    assert f'file "{(tmp_path / "comp" / "v002" / "sh_comp.####.exr").as_posix()}"' in nk
+    assert 'file "../v002/sh_comp.####.exr"' in nk
     assert "red {curve x" in nk and "scatter true" in nk and f"sample_frame {res.sample_frame}" in nk
     assert json.loads((tmp_path / "comp" / "v001" / "comp.json").read_text())["sample_frame"] == res.sample_frame
 

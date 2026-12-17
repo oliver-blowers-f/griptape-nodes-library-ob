@@ -9,11 +9,16 @@ top N items of the stack, the TOP item being input 0. Merge2's input 0 is B and 
 A over B the B input is pushed last. `Script.node` takes inputs in input order (input 0 first, i.e.
 B then A for a Merge) and writes the pushes itself, so the generators never deal with the stack.
 
+Files are named relative to the script's own folder (`portable`, `save`), with Nuke's project directory set to that
+folder: the studio share is /mnt/studio on Linux and another folder on a Mac, and one script has to open on both.
+
 Pure Python (no numpy, no OpenEXR), so the Flow bridge can use it too.
 """
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 import struct
 from dataclasses import dataclass, field
@@ -23,6 +28,8 @@ NUKE_VERSION = "18.0 v1"
 # The OCIO config Nuke 18 ships (ACES 2.0 CG config): scene_linear (the working space) is ACEScg.
 OCIO_CONFIG = "fn-nuke_cg-config-v4.0.0_aces-v2.0_ocio-v2.5"
 WORKING_SPACE = "ACEScg"
+# The folder the script is in: what relative file names start from.
+PROJECT_DIRECTORY = r'"\[python \{nuke.script_directory()\}]"'
 
 # Backdrop colours (Nuke 0xRRGGBBAA)
 GREY, TEAL, OLIVE, PURPLE, RED, BLUE, GREEN = (
@@ -125,6 +132,7 @@ class Script:
             ("first_frame", str(self.first)),
             ("last_frame", str(self.last)),
             ("lock_range", "true"),
+            ("project_directory", PROJECT_DIRECTORY),
             ("format", q(f"{self.width} {self.height} 0 0 {self.width} {self.height} 1 cs_studio_plate")),
         ]
         if self.colour_managed:
@@ -279,6 +287,11 @@ def nuke_path(path: str) -> str:
     return str(path).replace("\\", "/")
 
 
+def short_path(path: str) -> str:
+    """'comp/v003/x.####.exr', for a note."""
+    return "/".join(nuke_path(path).split("/")[-3:])
+
+
 def has_frame_token(path: str) -> bool:
     return bool(_FRAME_TOKEN.search(Path(path).name))
 
@@ -301,6 +314,75 @@ def next_version(pattern: str) -> str:
     new = f"v{n:0{digits}d}"
     name = re.sub(rf"(?<![A-Za-z0-9]){re.escape(folder.name)}(?![0-9])", new, p.name)
     return str(folder.parent / new / name)
+
+
+_FILE_KNOB = re.compile(r'^([ \t]*)(\w*file|proxy) ("(?:[^"\\]|\\.)*"|[^\s{"]\S*)[ \t]*$', re.M)
+_WARNING = re.compile(r"StickyNote \{\n inputs 0\n name ABSOLUTE_PATHS\n.*?^\}\n", re.M | re.S)
+# Two paths that only share one of these have nothing in common.
+_SHALLOW = {"/", "/Users", "/home", "/mnt", "/Volumes", "/private", "/opt", "/var", "/tmp"}
+
+
+def studio_roots() -> list[str]:
+    """Every folder the studio share is known by: here, and on the other machines."""
+    env = os.environ
+    pair = env.get("FARM_PATH_MAP", "").split(";")[0].split("=")  # only the first one is the share
+    found = [env.get("CSSTUDIO_ROOT", ""), env.get("STUDIO_ROOT", ""), *pair, "/mnt/studio", "~/CSStudio/share"]
+    roots = {posixpath.normpath(nuke_path(os.path.expanduser(r.strip()))) for r in found if r.strip()}
+    return sorted(roots - {"/", "."}, key=len, reverse=True)
+
+
+def _in_studio(path: str) -> str | None:
+    for root in studio_roots():
+        if path == root or path.startswith(root + "/"):
+            return path[len(root) :].lstrip("/") or "."
+    return None
+
+
+def relative(path: str, folder: str) -> str | None:
+    """`path` as seen from `folder`, None when they have no folder in common that other machines have too."""
+    path, folder = (posixpath.normpath(nuke_path(os.path.expanduser(p))) for p in (path, folder))
+    a, b = _in_studio(path), _in_studio(folder)
+    if a is not None and b is not None:
+        return posixpath.relpath("/" + a, "/" + b)
+    if a is not None or b is not None:
+        return None
+    if posixpath.commonpath([path, folder]) in _SHALLOW | {nuke_path(os.path.expanduser("~"))}:
+        return None
+    return posixpath.relpath(path, folder)
+
+
+def portable(text: str, script: str | Path, was: str | Path | None = None) -> tuple[str, list[str]]:
+    """The script's text with every file named relative to the folder `script` is in, and the paths that had to stay
+    absolute (those are also named in a note in the script). `was`: where the script was before it moved here."""
+    folder, old = str(Path(script).parent), str(Path(was or script).parent)
+    left: list[str] = []
+
+    def one(m: re.Match) -> str:
+        value = m[3].strip('"')
+        if not value or re.search(r"\\?\[", value):  # empty, or an expression Nuke works out
+            return m[0]
+        path = os.path.expanduser(re.sub(r"\\(.)", r"\1", value))
+        if not os.path.isabs(path):
+            path = os.path.normpath(os.path.join(old, path))
+        rel = relative(path, folder)
+        if rel is None:
+            left.append(nuke_path(path))
+        return f"{m[1]}{m[2]} {q(path if rel is None else rel)}"
+
+    text = _FILE_KNOB.sub(one, _WARNING.sub("", text))
+    left = list(dict.fromkeys(left))
+    if left:
+        note = "These files aren't on the studio share, so other machines won't find them:\n" + "\n".join(left)
+        knobs = [("name", "ABSOLUTE_PATHS"), ("label", q(note)), ("note_font_size", "20"), ("tile_color", f"0x{RED:08x}"), ("xpos", "-700"), ("ypos", "-200")]
+        text += _block("StickyNote", knobs, inputs=0)
+    return text, left
+
+
+def save(path: str | Path, text: str, was: str | Path | None = None) -> list[str]:
+    """Write a script with relative paths; returns the paths that had to stay absolute."""
+    text, left = portable(text, path, was)
+    Path(path).write_text(text)
+    return left
 
 
 # Chromaticities (Rx Ry Gx Gy Bx By Wx Wy) -> Nuke / OCIO colourspace name.

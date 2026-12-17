@@ -113,6 +113,9 @@ class FakeFlow:
         self.uploads.append((entity, eid, path, field_name or ""))
         return len(self.uploads)
 
+    def upload_thumbnail(self, entity: str, eid: int, path: str) -> int:
+        return self.upload(entity, eid, path, "image")
+
 
 def task(
     tid: int,
@@ -157,7 +160,13 @@ def proxies(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
         movie.write_bytes(b"mov")
         return str(movie)
 
+    def still(cfg: fb.FlowConfig, frames: str, colourspace: str = "") -> str:
+        out = Path(frames).parent / "still.jpg"
+        out.write_bytes(b"jpg")
+        return str(out)
+
     monkeypatch.setattr(fb, "make_proxy_movie", fake)
+    monkeypatch.setattr(fb, "make_proxy_still", still)
     return calls
 
 
@@ -633,12 +642,12 @@ def test_task_without_nuke_script_gets_a_read_script(
     nk = Path(v["sg_cs_nuke_script"])
     assert nk.name == "SH010_lens_distortion.nk" and nk.parent == Path(frames).parent
     text = nk.read_text()
-    assert f'file "{Path(frames).parent.as_posix()}/SH010_lens_distortion.%06d.exr"' in text
+    assert 'file "SH010_lens_distortion.%06d.exr"' in text
     assert "first 1001" in text and "last 1003" in text and 'colorspace "ACEScg"' in text
     # every step gets an artist pick-up script: INPUT -> WORK -> Write (next version) + Griptape's result
     assert text.count("Read {") == 2 and text.count("Write {") == 1
     assert "name Read_INPUT" in text and "name Read_GRIPTAPE" in text and "ARTIST WORK HERE" in text
-    assert f'file "{Path(frames).parent.parent.as_posix()}/v003/SH010_lens_distortion.%06d.exr"' in text
+    assert 'file "../v003/SH010_lens_distortion.%06d.exr"' in text
 
 
 def test_read_script_can_be_turned_off(
@@ -697,10 +706,47 @@ def test_proxy_failure_only_warns(
     flow = fb.Flow(sg, cfg)
     assert fb.cmd_run(cfg, flow, []) == 0
     assert sg.tasks[0]["sg_status_list"] == "rev" and [d for e, d in sg.created if e == "Version"]
-    assert not sg.uploads
+    assert [u[3] for u in sg.uploads] == ["image", "sg_uploaded_movie"]  # a still instead, so it isn't blank in Flow
     note = [d for e, d in sg.created if e == "Note"][0]
     assert "proxy movie not uploaded: ffmpeg failed: boom" in note["content"]
     assert any("proxy movie" in w for w in flow.warnings)
+
+
+@pytest.mark.parametrize("name", ["a.001001.exr", "a.######.exr"])
+def test_a_single_frame_version_gets_a_picture(cfg: fb.FlowConfig, tmp_path: Path, proxies: list, name: str) -> None:
+    cfg.create_versions = True
+    (tmp_path / "a.001001.exr").write_bytes(b"x")
+    sg = FakeFlow([])
+    flow = fb.Flow(sg, cfg)
+    shot = {"type": "Shot", "id": 10}
+    assert flow.version(PROJECT, shot, 1, "a_v001", str(tmp_path / name), "") == "created"
+    vid = next(d["id"] for e, d in sg.created if e == "Version")
+    still = str(tmp_path / "still.jpg")
+    assert sg.uploads == [("Version", vid, still, "image"), ("Version", vid, still, "sg_uploaded_movie")]
+    assert not proxies and not flow.last_proxy_problem
+
+
+def test_resending_a_single_frame_report_adds_a_missing_picture(cfg: fb.FlowConfig, tmp_path: Path) -> None:
+    cfg.create_versions = True
+    (tmp_path / "a.001001.exr").write_bytes(b"x")
+    sg = FakeFlow([])
+    sg.versions.append({"id": 99, "entity": {"id": 10}, "code": "a_v001", "sg_uploaded_movie": None})
+    args = (PROJECT, {"type": "Shot", "id": 10}, 1, "a_v001", str(tmp_path / "a.001001.exr"), "")
+    assert fb.Flow(sg, cfg).version(*args) == "exists"
+    assert [u[1] for u in sg.uploads] == [99, 99]
+
+
+def test_a_still_that_fails_only_warns(cfg: fb.FlowConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg.create_versions = True
+    (tmp_path / "a.001001.exr").write_bytes(b"x")
+
+    def broken(*a: Any, **k: Any) -> str:
+        raise fb.BridgeError("unreadable EXR")
+
+    monkeypatch.setattr(fb, "make_proxy_still", broken)
+    flow = fb.Flow(FakeFlow([]), cfg)
+    assert flow.version(PROJECT, {"type": "Shot", "id": 10}, 1, "a_v001", str(tmp_path / "a.001001.exr"), "") == "created"
+    assert "unreadable EXR" in flow.last_proxy_problem
 
 
 def test_upload_movie_off(
@@ -965,10 +1011,11 @@ def test_cost_fields_made_once_and_past_notes_filled_from_the_ledger(
 # --------------------------------------------------------------------------- Kickoff autopilot
 
 
-def test_autopilot_finished_step_queues_next_but_look_waits(
+def test_autopilot_finished_step_queues_next_but_a_listed_look_waits(
     cfg: fb.FlowConfig, config: rb.Config, chain: list, plate: str, coverage: list[tuple[str, str]]
 ) -> None:
     cfg.autopilot = True
+    cfg.autopilot_wait = ["replace_look"]
     chain[0]["sg_status_list"] = "rev"  # Denoise finished, nobody approved it
     sg = FakeFlow(chain)
     assert fb.queue_next(fb.Flow(sg, cfg), config) == [2]
@@ -1074,9 +1121,9 @@ def test_pickup_script_reads_the_input_and_writes_the_next_version(tmp_path):
                                 reference=fb.published_path(out))
     text = Path(nk).read_text()
     assert Path(nk) == out_dir / "s_denoise.nk"
-    assert f'file "{plate_dir.as_posix()}/s_plate.%04d.exr"' in text  # INPUT
-    assert f'file "{(tmp_path / "publish/s/denoise/v001").as_posix()}/s_denoise.%04d.exr"' in text  # reference
-    assert f'file "{(tmp_path / "work/s/denoise/v002").as_posix()}/s_denoise.%04d.exr"' in text  # Write
+    assert f'file "{os.path.relpath(plate_dir, out_dir)}/s_plate.%04d.exr"' in text  # INPUT
+    assert 'file "../../../../publish/s/denoise/v001/s_denoise.%04d.exr"' in text  # reference
+    assert 'file "../v002/s_denoise.%04d.exr"' in text  # Write
     assert 'colorspace "ACES2065-1"' in text and "name Write_denoise" in text
     wiring = fb.nks.wiring(text)
     assert wiring["WORK"] == ["Read_INPUT"] and wiring["Write_denoise"] == ["WORK"]
@@ -1096,11 +1143,13 @@ def test_version_backfill_adds_script_to_read_only_publish(tmp_path):
     d.chmod(0o755)
 
 
-def test_autopilot_waits_for_replacement_look_but_not_cleanup_look(cfg, config):
+def test_autopilot_waits_for_no_look_unless_the_show_lists_it(cfg, config):
     cfg.autopilot = True
     look = {"content": "Replacement Look", "step.Step.code": "Replacement Look"}
     clean = {"content": "Cleanup Look", "step.Step.code": "Cleanup"}
     paint = {"content": "Cleanup Paint", "step.Step.code": "Cleanup"}
+    assert fb._autopilot_waits(cfg, config, look) is False
+    cfg.autopilot_wait = ["replace_look"]
     assert fb._autopilot_waits(cfg, config, look) is True
     assert fb._autopilot_waits(cfg, config, clean) is False
     assert fb.map_task(paint, cfg, config) == "cleanup_paint"

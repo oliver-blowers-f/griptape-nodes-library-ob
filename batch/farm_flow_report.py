@@ -31,9 +31,10 @@ if str(HERE.parent) not in sys.path:
 import flow_bridge as fb  # noqa: E402
 
 
-def load_config(path: Path) -> fb.FlowConfig:
+def load_config(path: Path, tasks_file: Path | None = None) -> fb.FlowConfig:
     """The show's Flow config, its studio paths mapped for this machine (FARM_PATH_MAP, set by the farm
-    worker), and tasks.json from this checkout when the config's own copy isn't here (a container path)."""
+    worker), and tasks.json from this checkout when the config's own copy isn't here (a container path).
+    tasks_file: the job's own, when it runs a workflow draft that tasks.json doesn't know."""
     import os
     import tempfile
 
@@ -55,6 +56,8 @@ def load_config(path: Path) -> fb.FlowConfig:
     tf = os.path.expanduser(str(raw.get("tasks_file") or "tasks.json"))
     if not os.path.isabs(tf) or not os.path.isfile(tf):
         raw["tasks_file"] = str(HERE / "tasks.json")
+    if tasks_file:
+        raw["tasks_file"] = str(tasks_file)
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(raw, f)
     try:
@@ -104,13 +107,14 @@ def main(argv: list[str] | None = None, sg: Any = None) -> int:
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--csv", type=Path, required=True)
     ap.add_argument("--flow-task", default="", help="Flow task name, when it isn't the batch task's own")
+    ap.add_argument("--tasks-file", type=Path, default=None, help="this job's tasks.json, when it has its own")
     ap.add_argument("--remark", default="")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     try:
         with a.csv.open(newline="") as f:
             row = next(csv.DictReader(f))
-        cfg = load_config(a.config)
+        cfg = load_config(a.config, a.tasks_file)
         flow = fb.Flow(sg if sg is not None else fb.connect(cfg), cfg, dry_run=a.dry_run)
         out = report(flow, a.shot, a.task, a.run_dir, row, a.flow_task, a.remark)
     except Exception as e:  # noqa: BLE001 - the caller logs it and carries on

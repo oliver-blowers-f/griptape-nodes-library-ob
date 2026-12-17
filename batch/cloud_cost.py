@@ -13,6 +13,7 @@ Some models return no cost (Griptape Cloud hands back the file itself): Nano Ban
 Shot Edit. Those are priced from `ESTIMATES` (the provider's list price, per image or per second of
 input clip; override with `estimates=`) and marked as estimated. A per-second model needs the clip's
 length: the node that prepares its clips logs `clip_seconds=<s>` once per clip, in order.
+LTX image to video is priced from its own request in the log (model, duration, resolution).
 
 Only the standard library is used, so the Flow bridge's Python can run it.
 """
@@ -23,6 +24,7 @@ import json
 import os
 import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -41,6 +43,40 @@ ESTIMATES: dict[str, dict[str, float | str]] = {
     "gemini-3-pro-image": {"usd": 0.134, "per": "image"},
     "ltx": {"usd": 0.10, "per": "second"},
 }
+
+# LTX image to video, USD per second of video by model and the short side (ltx.io/model/api/pricing, 2026-12-15).
+# The Artist agent's estimates (ob_tools/agents/draft.py) use this table too.
+LTX_PER_SECOND: dict[str, dict[int, float]] = {
+    "ltx-2-5-fast": {720: 0.09, 1080: 0.13, 1440: 0.19, 2160: 0.30},
+    "ltx-2-5-pro": {720: 0.12, 1080: 0.17, 1440: 0.25, 2160: 0.39},
+    "ltx-2-3-fast": {1080: 0.06, 1440: 0.12, 2160: 0.24},
+    "ltx-2-3-pro": {1080: 0.08, 1440: 0.16, 2160: 0.32},
+}
+# LTX SDR to HDR, USD per second of input clip by size: (long side, short side, until the end of 2026, from 2027)
+# (docs.ltx.io/pricing, 2026-12-15).
+HDR_PER_SECOND = ((1920, 1080, 0.20, 0.40), (2560, 1440, 0.40, 0.80), (3840, 2160, 0.80, 1.60))
+_CLIP_SIZE = re.compile(r"clip_size=(\d+)x(\d+)")
+_LTX_MODEL = re.compile(r"2[. _-]([35])[ _-](fast|pro)")
+_DURATION = re.compile(r'^\s*"duration": ([0-9.]+),?\s*$')
+_RESOLUTION = re.compile(r'^\s*"resolution": "(\d+x\d+)",?\s*$')
+
+
+def ltx_price(model: object, seconds: object, resolution: object) -> float | None:
+    """List price of one LTX image-to-video run ("ltx-2-3-pro" or the node's "LTX 2.3 Pro"), None if not known."""
+    m = _LTX_MODEL.search(str(model).lower())
+    try:
+        side = min(int(x) for x in str(resolution).lower().split("x"))
+        return round(LTX_PER_SECOND[f"ltx-2-{m[1]}-{m[2]}"][side] * float(seconds), 4)  # type: ignore[index, arg-type]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def hdr_price(seconds: float, width: int, height: int, today: str = "") -> float | None:
+    """List price of LTX SDR to HDR for `seconds` of clip, None for a size it doesn't take."""
+    for long, short, now, later in HDR_PER_SECOND:
+        if max(width, height) <= long and min(width, height) <= short:
+            return round((now if (today or time.strftime("%Y-%m-%d")) < "2027" else later) * float(seconds), 4)
+    return None
 
 
 @dataclass
@@ -106,6 +142,23 @@ def generations_in_log(text: str) -> list[tuple[str, str]]:
     return [(m, g) for g, m in seen.items()]
 
 
+def _ltx_prices(text: str) -> dict[str, float | None]:
+    """generation_id -> list price, from the request each LTX submission logged just before it."""
+    out: dict[str, float | None] = {}
+    model, seconds, size = "", None, None
+    for line in text.splitlines():
+        if m := _DURATION.match(line):
+            seconds = m.group(1)
+        elif m := _RESOLUTION.match(line):
+            size = m.group(1)
+        elif m := _SUBMIT.search(line):
+            model = m.group(1)
+        elif m := _GENERATION.search(line):
+            out.setdefault(m.group(1), ltx_price(model, seconds, size))
+            model, seconds, size = "", None, None
+    return out
+
+
 def cloud_key() -> str:
     return os.environ.get("GT_CLOUD_API_KEY", "").strip() or (
         CLOUD_KEY_FILE.read_text().strip() if CLOUD_KEY_FILE.is_file() else ""
@@ -151,6 +204,7 @@ def job_cost(  # noqa: PLR0913
     ca_certs: str = "",
     estimates: dict[str, dict[str, float | str]] | None = None,
     fetch=fetch_credits,  # noqa: ANN001 - injectable for tests
+    today: str = "",
 ) -> JobCost:
     """Find the job's paid generations in its log and price them. Never raises: a generation whose
     cost can't be read and has no estimate is listed with credits=None and the reason."""
@@ -161,6 +215,7 @@ def job_cost(  # noqa: PLR0913
         return out
     prices = ESTIMATES if estimates is None else estimates
     clips = [float(x) for x in _CLIP_SECONDS.findall(text)]
+    ltx = _ltx_prices(text)
     key = key or cloud_key()
     for model, gid in generations_in_log(text):
         g = Generation(model, gid)
@@ -174,6 +229,11 @@ def job_cost(  # noqa: PLR0913
             except (urllib.error.URLError, OSError, ValueError) as e:
                 g.problem = f"{type(e).__name__}: {e}"
         price = prices.get(model)
+        if g.credits is None and model.startswith("ltx-hdr") and clips and (size := _CLIP_SIZE.search(text)):
+            g.estimate_usd = hdr_price(clips.pop(0), int(size[1]), int(size[2]), today)
+            g.problem = "estimated at list price"
+            out.generations.append(g)
+            continue
         if g.credits is None and price:
             if price.get("per") == "second":
                 if clips:
@@ -182,5 +242,8 @@ def job_cost(  # noqa: PLR0913
             else:
                 g.estimate_usd = float(price["usd"])
                 g.problem = "estimated at list price"
+        elif g.credits is None and ltx.get(gid) is not None:
+            g.estimate_usd = ltx[gid]
+            g.problem = "estimated at list price"
         out.generations.append(g)
     return out

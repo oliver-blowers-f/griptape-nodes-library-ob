@@ -87,6 +87,24 @@ def archive_plan(wd: Workdir, shot: str) -> str:
     return dest.name
 
 
+def update_caps(wd: Workdir, rows: list[ShotRow]) -> list[str]:
+    """Shots already in the show whose spend cap changed in the CSV. A blank keeps the stored cap, so a list
+    without caps never drops a limit; 0 removes it. Returns notes, one per shot changed."""
+    shots = wd.read_project().get("shots", [])
+    recs = {s.get("shot"): s for s in shots}
+    notes: list[str] = []
+    for r in rows:
+        rec = recs.get(r.shot)
+        if r.shot_source != "existing" or rec is None or r.spend_cap_shot is None \
+                or float(rec.get("spend_cap_shot") or 0) == r.spend_cap_shot:
+            continue
+        rec["spend_cap_shot"] = r.spend_cap_shot
+        notes.append(f"{r.shot}: spend cap now " + (f"${r.spend_cap_shot:.2f}." if r.spend_cap_shot else "no limit."))
+    if notes:
+        wd.update_project(shots=shots)
+    return notes
+
+
 def update_briefs(wd: Workdir, rows: list[ShotRow]) -> list[str]:
     """Shots already in the show whose CSV brief is new: record the brief and re-plan them.
 

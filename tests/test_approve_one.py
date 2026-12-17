@@ -105,3 +105,13 @@ def test_rerun_does_not_hand_on_twice(tmp_path, monkeypatch):
     assert len(calls) == 2 and len(forced["orders"]) == 1
     handed = json.loads((show / "supervisor" / "handed.json").read_text())
     assert set(handed) == {"farm:t_0010", "artist:t_0020:x"}
+
+
+def test_farm_address_works_from_super_and_progress_names_the_runner(tmp_path):
+    import pytest
+
+    kn = pytest.importorskip("ob_tools.nodes.kickoff")
+    res = {"out": str(tmp_path), "routes": [{"shot": "a"}], "orders": [], "submitted": [{"shot": "a", "rc": 0}]}
+    assert "http://farm:8090" in kn.supervisor_summary(res, True)[0]["summary"]
+    assert "on the farm" in kn.runner_text(False, True)  # no bridge is needed, so don't report it as a fault
+    assert kn.runner_text(False, False) == "bridge NOT running" and kn.runner_text(True, True) == "bridge running"

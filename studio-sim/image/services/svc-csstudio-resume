@@ -1,0 +1,11 @@
+#!/usr/bin/with-contenv bash
+# webtop custom service (supervisor desktop only): when the machine starts, watch Flow again for look
+# approvals on every show handed to the Supervisor. Kickoff's Hand to Supervisor starts it for a new show.
+if [[ "${CSSTUDIO_DASHBOARD:-0}" == "1" && -d /config/ob-tools ]]; then
+  cd /config/ob-tools
+  for f in /mnt/studio/shows/*/supervisor/handed.json; do
+    [[ -f "$f" ]] && HOME=/config s6-setuidgid abc /opt/csstudio/venv/bin/python -m ob_tools.agents.supervise \
+      "${f%/supervisor/handed.json}" --resume --start
+  done
+fi
+exec sleep infinity

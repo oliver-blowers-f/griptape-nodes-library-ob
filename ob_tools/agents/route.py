@@ -47,7 +47,8 @@ def route_plan(plan: dict, history: dict | None = None, threshold: float = 0.5) 
     tasks = list(plan.get("tasks") or [])
     missing = list(plan.get("missing_workflows") or [])
     conf = str(plan.get("confidence") or "medium").lower()
-    questions = [str(q) for q in plan.get("questions") or []]
+    answered = {a.get("question") for a in plan.get("answers") or []}
+    questions = [str(q) for q in plan.get("questions") or [] if q not in answered]
     rates = [r for r in (task_history_rate(history or {}, t) for t in tasks) if r is not None]
     hist = min(rates) if rates else None
     score = round(CONF.get(conf, 0.6) * (hist if hist is not None else 1.0), 2)
@@ -56,6 +57,9 @@ def route_plan(plan: dict, history: dict | None = None, threshold: float = 0.5) 
     if conf == "low":
         r.route = "supe"
         r.reasons.append("planner's confidence is low: the brief needs the supervisor's answer first")
+    elif missing and all(m.get("promoted") for m in missing):
+        r.route = "artist"
+        r.reasons.append("promoted workflow: the artist only writes this shot's prompts, then it runs through to comp")
     elif missing:
         r.route = "artist"
         names = ", ".join(str(m.get("name") or m) for m in missing)

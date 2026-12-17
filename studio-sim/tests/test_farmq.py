@@ -70,7 +70,9 @@ def test_recover_and_requeue(tmp_path):
 def test_page_renders(tmp_path):
     farmq.submit([PY, "-c", "pass"], name="<b>x</b>", meta={"flow_task": 5841}, root=tmp_path)
     page = farmq.render_page("Render farm", tmp_path)
-    assert "&lt;b&gt;x&lt;/b&gt;" in page and "flow_task=5841" in page
+    assert "<b>x" not in page  # the rows are built in the browser, as text, from this data
+    data = json.loads(page.split("id='first'>")[1].split("</script>")[0])
+    assert data["jobs"][0]["name"] == "<b>x</b>" and data["jobs"][0]["meta"] == {"flow_task": 5841}
 
 
 def test_cli_submit_strips_separator(tmp_path, capsys):

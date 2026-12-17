@@ -281,6 +281,10 @@ def publish_version(work_version_dir: Path, publish_dir: Path) -> Path:
             elif f.is_file():
                 (publish_dir / rel).parent.mkdir(parents=True, exist_ok=True)
                 _copy_file(f, publish_dir / rel)
+                if f.suffix == ".nk":  # its files are named relative to its folder, and that is another one now
+                    from ob_tools.core import nukescript  # noqa: PLC0415
+
+                    nukescript.save(publish_dir / rel, f.read_text(errors="surrogateescape"), was=f)
     finally:
         make_read_only(publish_dir)
     return publish_dir

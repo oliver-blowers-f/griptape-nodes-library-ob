@@ -27,6 +27,7 @@ import PyOpenColorIO as ocio
 
 from ob_tools.core import colour
 from ob_tools.core import denoise_job as djob
+from ob_tools.core import nukescript as nks
 from ob_tools.core.cleanup import combine, masks, media, stabilise
 from ob_tools.core.cleanup import nuke as nk
 from ob_tools.core.cleanup import replace as rp
@@ -1517,5 +1518,5 @@ def merge(job: Job, *, drop: list[str] | None = None) -> MergeResult:
         task="Object Replacement" if job.mode == "replace" else "Cleanup",
     )
     Path(job.nuke_script).parent.mkdir(parents=True, exist_ok=True)
-    Path(job.nuke_script).write_text(script)
+    nks.save(job.nuke_script, script)
     return MergeResult(job.output_pattern, job.nuke_script, used, missing, drop)

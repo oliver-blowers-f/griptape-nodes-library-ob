@@ -1,0 +1,120 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Memory</title><style>
+*{box-sizing:border-box}body{font:14px/1.45 -apple-system,system-ui,sans-serif;margin:24px;color:#222;background:#fff}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0}p{margin:0}a{color:#1f5fbf}
+button,select,textarea{font:inherit;color:inherit}button,select{padding:5px 12px;border:1px solid #bbb;border-radius:6px;background:#f6f6f6}
+button{cursor:pointer}button:hover{background:#eaeaea}button:disabled{opacity:.5;cursor:default}
+button.plain{border:0;background:none;padding:2px 4px;color:#1f5fbf}button.plain:hover{text-decoration:underline}
+button.main{background:#1f5fbf;border-color:#1f5fbf;color:#fff}button.main:hover{background:#194e9e}
+:focus-visible{outline:2px solid #1f5fbf;outline-offset:2px}
+.top,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.top{margin-bottom:6px}.top nav{margin-left:auto}
+.note{color:#666}#said{min-height:22px;margin:8px 0}#said.bad{color:#b3261e}
+#cols{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:24px;align-items:start}#cols>div{display:grid;gap:24px;min-width:0}
+@media(max-width:760px){#cols{grid-template-columns:minmax(0,1fr)}body{margin:16px}}
+fieldset{border:0;padding:0;margin:8px 0 0;min-width:0}legend{color:#666;font-size:13px;padding:0}form fieldset label{display:inline-flex;gap:5px;align-items:center;color:#222;font-size:14px;margin:4px 14px 0 0}
+input[type=text]{font:inherit;width:100%;border:1px solid #bbb;border-radius:6px;padding:5px 8px}.who{color:#222;font-weight:600}.wish{color:#8a5a00}
+section{min-width:0}section>.row{justify-content:space-between;border-bottom:2px solid #222;padding-bottom:6px}
+.about{color:#666;margin:6px 0 10px;min-height:40px}
+h3{font-size:13px;font-weight:600;color:#666;margin:16px 0 4px}
+ul{list-style:none;margin:0;padding:0}li{border:1px solid #ddd;border-radius:8px;padding:10px 12px;margin:8px 0;overflow-wrap:anywhere}
+li .foot{display:flex;gap:6px;align-items:center;justify-content:space-between;color:#666;font-size:13px;margin-top:6px}
+li .foot span:last-child{white-space:nowrap}
+.empty{color:#666;padding:10px 0}form{border:1px solid #bbb;border-radius:8px;padding:10px;margin:8px 0}
+textarea{width:100%;min-height:84px;border:1px solid #bbb;border-radius:6px;padding:8px;resize:vertical;background:#fff}
+form label{display:block;color:#666;font-size:13px;margin:6px 0 2px}form select{width:100%;background:#fff}form .row{margin-top:8px}
+#sort,#inbox{border:1px solid #d99000;border-radius:8px;padding:12px 16px;margin:0 0 20px;background:#fffaf0}#inbox li{background:#fff}
+details{margin-top:28px;border-top:1px solid #ddd;padding-top:12px}summary{cursor:pointer;font-weight:600}
+dialog{width:min(820px,92vw);max-height:84vh;border:1px solid #bbb;border-radius:10px;padding:18px 20px}dialog::backdrop{background:#0006}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 ui-monospace,Menlo,monospace;background:#f6f6f6;padding:12px;border-radius:8px;max-height:56vh;overflow:auto}
+</style></head><body>
+<div class="top"><h1>Memory</h1><label class="row">Show <select id="show"></select></label>
+<button data-reads="planner">What the planner reads</button><button data-reads="supervisor">What the supervisor reads</button><button data-reads="artist">What the artist reads</button>
+<nav><a href="/">Farm jobs</a></nav></div>
+<p id="said" role="status"></p>
+<div id="sort" hidden><h2>Who reads what</h2><p class="note"></p><div class="row" style="margin-top:8px"></div></div>
+<div id="inbox" hidden><h2>Suggestions from the agents</h2><p class="note">Accept one to make it a studio rule.</p><ul></ul></div>
+<div id="cols"></div>
+<details id="bin"><summary></summary><ul></ul></details>
+<dialog id="reads" aria-labelledby="rt"><div class="row"><h2 id="rt"></h2><select aria-label="Kind of task"></select><span class="note" id="count"></span></div><pre tabindex="0"></pre>
+<form method="dialog" style="border:0;padding:0;margin:0"><button>Close</button></form></dialog>
+<script>
+const COLS = [['studio', 'Studio', 'Rules for every show. Each one says which agents read it.'], ['show', 'Show', 'Rules for this show. They win over the studio rules.'],
+  ['planner', 'Planner', 'Only the planner reads these, when it plans shots from the CSV.'], ['supervisor', 'Supervisor', 'Only the supervisor reads these. It follows fixed steps today, so they change nothing yet.'],
+  ['artist', 'Artist', 'What the artist noted while working on shots. Only the artist reads these.']];
+const WHO = ['planner', 'supervisor', 'artist'], cap = s => s[0].toUpperCase() + s.slice(1), reads = w => !w || !w.length || w.length === WHO.length ? 'Everyone' : w.map(cap).join(', ');
+const $ = id => document.getElementById(id);
+let d, editing = null;  // editing: {column, id} or {column} for a new point
+function el(tag, cls, ...kids) { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids); return e; }
+function btn(text, cls, go, label) { const b = el('button', cls, text); b.type = 'button'; b.onclick = go; if (label) b.setAttribute('aria-label', label); return b; }
+const day = s => s ? new Date(s.replace(' ', 'T') + (s.length > 10 ? '' : 'T12:00')).toLocaleDateString([], {day: 'numeric', month: 'short', year: 'numeric'}) : '';
+function say(text, bad, undo) { const s = $('said'); s.className = bad ? 'bad' : 'note'; s.replaceChildren(text); if (undo) s.append(' ', btn('Undo', 'plain', () => send({action: 'restore', id: undo}, 'Put back.'))); }
+async function load(show) {
+  try { const r = await fetch('/memory/data?show=' + encodeURIComponent(show ?? (d ? d.show : '')), {cache: 'no-store'}); if (!r.ok) throw Error(await r.text()); d = await r.json(); draw(); return true; }
+  catch (e) { say(e instanceof TypeError ? "Can't reach the supervisor machine. Is it running?" : e.message, true); return false; }
+}
+async function send(what, done) {
+  try { const r = await fetch('/memory', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-CSStudio': 'memory'}, body: JSON.stringify({show: d.show, ...what})});
+    if (!r.ok) { const why = await r.text(); if (r.status === 409 && !['add', 'edit'].includes(what.action)) await load(); say(why, true); return; }
+    d = await r.json(); editing = null; draw(); say(done, false, d.undo);
+  } catch (e) { say("That wasn't saved: the supervisor machine can't be reached.", true); }
+}
+function form(column, card) {
+  const f = el('form'), t = el('textarea'), id = 'f-' + column; t.id = id; t.value = card ? card.text : ''; t.maxLength = 600; t.required = true;
+  const l = el('label', '', card ? 'Change this point' : 'New point'); l.htmlFor = id; f.append(l, t); let pick;
+  if (!card) { const rules = column === 'studio' || column === 'show', list = rules ? d.sections[column] : d.tags; pick = el('select'); pick.id = id + '-s';
+    const pl = el('label', '', rules ? 'Where' : 'Applies to'); pl.htmlFor = pick.id; list.forEach(x => { const o = el('option', '', rules ? x : x === 'general' ? 'Every task' : x.replace(/_/g, ' ')); o.value = x; pick.append(o); }); f.append(pl, pick); }
+  let boxes = null, only = null;
+  if ((column === 'studio' || column === 'show') && (!card || card.kind === 'rule')) { const now = card && (card.suggest || card.who) || [], set = el('fieldset', '', el('legend', '', 'Who reads this'));
+    boxes = WHO.map(w => { const b = el('input'); b.type = 'checkbox'; b.value = w; b.checked = !now.length || now.includes(w); set.append(el('label', '', b, cap(w))); return b; });
+    only = el('input'); only.type = 'text'; only.id = id + '-t'; only.value = card ? card.tags.join(', ') : ''; only.placeholder = 'Every task'; const ol = el('label', '', 'Only on these tasks, such as cleanup, grade'); ol.htmlFor = only.id; f.append(set, ol, only); }
+  const extra = () => boxes ? {who: boxes.filter(b => b.checked).map(b => b.value), tags: only.value} : {};
+  const ok = el('button', 'main', card ? 'Save' : 'Add'); f.append(el('div', 'row', ok, btn('Cancel', '', () => { editing = null; draw(); })));
+  f.onsubmit = async e => { e.preventDefault(); ok.disabled = true;
+    await send(card ? {action: 'edit', column, id: card.id, text: t.value, ...extra()} : {action: 'add', column, text: t.value, section: pick.value, tag: pick.value, ...extra()}, card ? 'Saved.' : 'Added.'); ok.disabled = false; };
+  t.onkeydown = e => { if (e.key === 'Escape') { editing = null; draw(); } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) f.requestSubmit(); };
+  setTimeout(() => t.focus()); return f;
+}
+const home = tag => d.sections.studio.find(s => tag && s.toLowerCase().startsWith(tag.split('_')[0])) || d.sections.studio.find(s => /^pipeline/i.test(s)) || d.sections.studio[0];
+function about(c) { const who = c.by ? (c.changed === 'changed' ? 'Changed by ' : 'Added by ') + (c.by === 'you' ? 'you' : 'the ' + c.by) : '';
+  return [who, day(c.when), c.shot, c.tag && c.tag !== 'general' ? c.tag.replace(/_/g, ' ') : ''].filter(Boolean).join(' · '); }
+function card(column, c) {
+  if (editing && editing.id === c.id) return form(column, c);
+  const left = el('span', '');
+  if (c.kind === 'rule') { left.append(el('span', 'who', reads(c.who))); if (c.tags.length) left.append(' · only ' + c.tags.join(', ').replace(/_/g, ' ')); if (c.suggest) left.append(' · ', el('span', 'wish', 'suggested: ' + reads(c.suggest))); if (about(c)) left.append(' · '); }
+  left.append(about(c));
+  return el('li', '', el('p', '', c.text), el('div', 'foot', left, el('span', '',
+    ...(c.suggest ? [btn('Use', 'plain', () => send({action: 'readers', id: c.id}, 'Read by: ' + reads(c.suggest) + '.'), 'Use the suggested readers for: ' + c.text.slice(0, 60))] : []),
+    ...(WHO.includes(column) ? [btn('Share', 'plain', () => send({action: 'accept', column, id: c.id, section: home(c.tag)}, 'Now a studio rule that everyone reads.'), 'Share with every agent: ' + c.text.slice(0, 60))] : []),
+    btn('Edit', 'plain', () => { editing = {column, id: c.id}; draw(); }, 'Edit: ' + c.text.slice(0, 60)),
+    btn('Remove', 'plain', () => send({action: 'remove', column, id: c.id}, 'Moved to the bin.'), 'Remove: ' + c.text.slice(0, 60)))));
+}
+function draw() {
+  $('show').replaceChildren(...(d.shows.length ? d.shows : ['']).map(s => { const o = el('option', '', s || 'No shows yet'); o.value = s; return o; })); $('show').value = d.show;
+  const made = COLS.map(([k, name, what]) => {
+    const s = el('section', '', el('div', 'row', el('h2', '', name), btn('Add a point', '', () => { editing = {column: k}; draw(); }, 'Add a point to ' + name)), el('p', 'about', k === 'show' && d.show ? what.replace('this show', d.show) : what));
+    if (k === 'show' && !d.show) s.querySelector('button').disabled = true;
+    if (editing && editing.column === k && !editing.id) s.append(form(k));
+    const cards = d.columns[k]; let last = null, ul;
+    if (!cards.length) s.append(el('p', 'empty', 'Nothing here yet.'));
+    for (const c of cards) { const head = k === 'studio' || k === 'show' ? c.section : ''; if (head !== last) { if (head) s.append(el('h3', '', head)); ul = el('ul'); s.append(ul); last = head; } ul.append(card(k, c)); }
+    return s; });
+  $('cols').replaceChildren(made[0], el('div', '', ...made.slice(1)));
+  const wish = d.columns.studio.filter(c => c.suggest), sort = $('sort'); sort.hidden = !wish.length;
+  sort.querySelector('p').textContent = 'I suggest who should read ' + wish.length + ' of the studio rules. Until you accept, everyone reads them all. Use Edit on a rule to choose differently.';
+  sort.querySelector('.row').replaceChildren(btn('Use all suggestions', 'main', () => send({action: 'readers'}, 'Done. Each agent now reads only its own points.')), btn('Keep it as it is', '', () => send({action: 'readers_no'}, 'Kept: everyone reads every rule.')));
+  const box = $('inbox'), tips = d.columns.inbox; box.hidden = !tips.length;
+  box.querySelector('ul').replaceChildren(...tips.map(c => { const pick = el('select'); pick.setAttribute('aria-label', 'Where to put it'); d.sections.studio.forEach(x => pick.append(el('option', '', x))); pick.value = home(c.tag);
+    return el('li', '', el('p', '', c.text), el('div', 'foot', el('span', '', [c.by ? 'From the ' + c.by : '', day(c.when), c.shot].filter(Boolean).join(' · ')),
+      el('span', '', pick, ' ', btn('Accept', 'main', () => send({action: 'accept', id: c.id, section: pick.value}, 'Added to the studio rules.')), ' ', btn('Dismiss', '', () => send({action: 'remove', column: 'inbox', id: c.id}, 'Moved to the bin.'))))); }));
+  const names = {inbox: 'Suggestion', ...Object.fromEntries(COLS)}; $('bin').querySelector('summary').textContent = 'Bin (' + d.bin.length + ')';
+  $('bin').querySelector('ul').replaceChildren(...(d.bin.length ? d.bin.map(c => el('li', '', el('p', '', c.text), el('div', 'foot', el('span', '', names[c.column] + ' · removed ' + day(c.when)),
+    btn('Put back', 'plain', () => send({action: 'restore', id: c.id}, 'Put back.'), 'Put back: ' + c.text.slice(0, 60))))) : [el('p', 'empty', 'The bin is empty. Removed points come here.')]));
+}
+$('show').onchange = e => { editing = null; load(e.target.value); };
+document.querySelectorAll('[data-reads]').forEach(b => b.onclick = () => { const who = b.dataset.reads, box = $('reads'), pick = box.querySelector('select');
+  $('rt').textContent = b.textContent; pick.hidden = who === 'planner'; pick.replaceChildren(...d.tags.map(x => { const o = el('option', '', x === 'general' ? 'On any task' : 'On a ' + x.replace(/_/g, ' ') + ' task'); o.value = x; return o; }));
+  const get = async () => { const r = await fetch('/memory/reads?' + new URLSearchParams({who, show: d.show, tag: who === 'planner' ? '' : pick.value})).catch(() => null); const t = r ? await r.text() : "Can't reach the supervisor machine."; box.querySelector('pre').textContent = t; $('count').textContent = r && r.ok ? t.split(/\s+/).filter(Boolean).length + ' of ' + d.words + ' words' : ''; };
+  pick.onchange = get; get(); box.showModal(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !editing && d) load(); });
+load();
+</script></body></html>

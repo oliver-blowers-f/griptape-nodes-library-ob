@@ -18,3 +18,16 @@ Python package next to `griptape`.
 
 Kickoff: node "Kickoff Plan Shot (Qwen)" (ob_tools/nodes/kickoff_qwen.py) replaces the Describe Image
 (Claude) planner. `batch/qwen_replan_check.py pine05 pine06` compares Qwen plans with saved Claude plans first.
+
+## Workflow drafts (Artist agent)
+
+| File | |
+|---|---|
+| build_workflow.py | a `build_task` order -> Griptape's own sidebar agent, headless, on local Qwen, in a separate engine process with no API keys. Every request to run a node is refused. Saves the draft, checks it, sends problems back (up to 5 rounds) |
+| draft.py | reads a saved workflow without running it: contract check, paid nodes, list-price estimate, one-frame test job |
+
+- Order in, files out: see "Missing workflows" in batch/KICKOFF_GUIDE.md. The whole conversation is in `<work_dir>/build/<time>/`.
+- `--service` (svc-csstudio-artist in the machine image) takes one order at a time and is PAUSED unless `_agents/artist.json` says
+  `{"paused": false}`. It moves orders whose show folder is gone to `inbox/artist/parked`; move a file back to `pending` to restore it.
+- Gate: the job's last task has `"gate": "single_frame"`. batch/gtn_run_workflow.py (`stop_at`, `save_locked`) runs only what feeds
+  End Flow.test_frame and saves a copy with those nodes locked; farm_chain.py stops at `waiting_approval`; resume.py queues the copy.

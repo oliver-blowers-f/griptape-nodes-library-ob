@@ -33,6 +33,11 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import stage  # noqa: E402
+
 HARNESS = HERE / "gtn_run_workflow.py"
 DEFAULT_TASKS = HERE / "tasks.json"
 
@@ -111,6 +116,10 @@ class Task:
     timeout: float | None = None
     check_new_files: bool = True
     output: str | None = None  # output path template; None = Config.default_output
+    stop_at: str | None = None  # "End Flow.test_frame": run only what feeds it (an agent draft's one-frame test)
+    save_locked: str | None = None  # and save the workflow there with those nodes locked, for the full run
+    frames: int | None = None  # the length the edit needs: a generated clip that is longer is cut to it
+    borders: bool = False  # made from nothing: a black border the video model drew is pushed out
     chain: dict[str, Any] | None = None  # {"look_task": id}: overlapping objects are edited in stages (see run_chained)
 
 
@@ -160,6 +169,10 @@ def load_config(path: Path) -> Config:
             timeout=spec.get("timeout"),
             check_new_files=bool(spec.get("check_new_files", True)),
             output=spec.get("output") or None,
+            stop_at=spec.get("stop_at") or None,
+            frames=int(spec.get("frames") or 0) or None,
+            borders=bool(spec.get("borders")),
+            save_locked=spec.get("save_locked") or None,
             chain=spec.get("chain") or None,
         )
     if not tasks:
@@ -504,6 +517,49 @@ def collect_published(task: Task, output: dict[str, Any], started: float) -> tup
     return "ok", "", published
 
 
+def local_out(local: Path, final: str) -> Path:
+    """Where a local run writes: a folder with the version's own name, so "the next version" is worked out right."""
+    return local / "out" / (os.path.basename(final) or "v001")
+
+
+def deliver(task: Task, published: dict[str, str], local: Path | None, final: str) -> tuple[str, str, dict[str, str]]:
+    """Check the main output, cut it to the edit's length, and copy a local run to the share."""
+    main = next(iter(published.values()), "")
+    files = stage.files_of(main) if is_file_path(main) else []
+    if bad := stage.bad_files(files):
+        return "failed", f"the output isn't usable: {'; '.join(bad[:5])}", {}
+    if task.frames and files and len(files) != task.frames:
+        if len(files) < task.frames:
+            return "failed", f"the output has {len(files)} frames and the shot needs {task.frames}", {}
+        for p in files[task.frames:]:  # frames this run made past the cut
+            p.unlink()
+    said = check_borders(main) if task.borders and files else ""
+    if local:
+        out = local_out(local, final)
+        try:
+            stage.deliver(out, Path(final))
+        except OSError as e:
+            return "failed", str(e), {}
+        published = stage.swap(published, str(out), final)
+        shutil.rmtree(local / "out", ignore_errors=True)  # copied and compared; what was downloaded stays in workflow/
+    return "ok", said, published
+
+
+def check_borders(pattern: str) -> str:
+    """Enlarge a generated picture that came with a black border (ob_tools.core.borders). Never fails the run: it may have been paid for."""
+    lib, why = library_python(), "no library Python"
+    if lib:
+        try:
+            proc = subprocess.run([lib, "-m", "ob_tools.core.borders", pattern, "--crop"], capture_output=True, text=True, cwd=str(LIBRARY_ROOT), env=engine_env(), timeout=3600)
+            line = next((x for x in proc.stdout.splitlines() if x.startswith("BORDERS_RESULT ")), "")
+            if line:
+                return json.loads(line[len("BORDERS_RESULT "):])["said"]
+            why = ((proc.stderr or proc.stdout).strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            why = f"{type(e).__name__}: {e}"
+    return f"The check for black borders didn't run ({why}): look at the edges."
+
+
 def is_file_path(value: str) -> bool:
     """A published value that names a file or sequence on disk (absolute or ~ path), not a plain value."""
     return os.path.isabs(os.path.expanduser(value))
@@ -557,6 +613,18 @@ class Result:
     files: str = ""  # the task's other published files, "name=path; ..." (e.g. the lens task's .nk and STMaps)
 
 
+def save_workflow(code: bytes, output: str) -> tuple[str, str]:
+    """Write the Griptape workflow that made a version beside its frames: (path, problem). Never fails a run: it may have been paid for."""
+    path = Path(re.sub(r"[._]?(%0\d+d|#+|@+)", "", output)).with_suffix("")
+    path = path.with_name(f"{path.name}_workflow.py")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(code)
+    except OSError as e:
+        return "", f"The workflow wasn't saved beside the frames: {e}"
+    return str(path), ""
+
+
 def run_task(
     task: Task, ctx: dict[str, Any], python: str, run_dir: Path, project: str | None, timeout: float | None
 ) -> Result:
@@ -565,13 +633,28 @@ def run_task(
     log_path = run_dir / "logs" / f"{stem}.log"
     job_path = run_dir / "jobs" / f"{stem}.json"
     result_path = run_dir / "jobs" / f"{stem}.result.json"
+    final = os.path.dirname(str(ctx.get("output") or ""))
+    local = stage.folder(str(ctx.get("output") or ""), f"{run_dir.name}__{stem}")
+    workflow, studio_ctx = str(task.workflow), ctx
+    code = Path(workflow).read_bytes()  # as it is now: the file may be changed while this runs
+    if local:
+        # the version folder is claimed now, and filled when the files are complete
+        os.makedirs(final, exist_ok=True)
+        local_out(local, final).mkdir(parents=True)
+        (local / "workflow").mkdir()
+        # the engine saves what it downloads beside the workflow, so that has to be local too
+        # contents only: files on the share carry flags ("archived") that macOS lets nobody but root set on a copy
+        workflow = shutil.copyfile(workflow, local / "workflow" / Path(workflow).name)
+        ctx = stage.swap(dict(ctx), final, str(local_out(local, final)))
     job = {
-        "workflow": str(task.workflow),
+        "workflow": str(workflow),
         "project": project,
         "inputs": render(task.inputs, ctx),
         "set": render(task.set, ctx),
         "result": str(result_path),
     }
+    if task.stop_at:
+        job.update(stop_at=task.stop_at, save_locked=task.save_locked)
     job_path.write_text(json.dumps(job, indent=2))
     started = time.time()
     status, message = "failed", ""
@@ -580,7 +663,8 @@ def run_task(
         log.flush()
         try:
             proc = subprocess.run(
-                [python, str(HARNESS), str(job_path)],
+                # an idle Mac must not fall asleep under a running job (a closed lid on battery still does)
+                [*(["caffeinate", "-i"] if sys.platform == "darwin" and shutil.which("caffeinate") else []), python, str(HARNESS), str(job_path)],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 timeout=timeout,
@@ -602,12 +686,21 @@ def run_task(
     published: dict[str, str] = {}
     if rc == 0 and record.get("ok"):
         status, message, published = collect_published(task, output, started)
+        if status == "ok":
+            status, message, published = deliver(task, published, local, final)
     elif not message:
         message = record.get("error") or f"exit code {rc}; see log"
 
+    if status != "ok" and local:
+        message += f" (files of this run: {local})"
+    ctx = studio_ctx
+    first_output = next(iter(published.values()), "")
     if status == "ok":
         ctx.update(published)
-    first_output = next(iter(published.values()), "")
+        if is_file_path(first_output):
+            saved, problem = save_workflow(code, first_output)
+            published = {**published, **({"workflow": saved} if saved else {})}
+            message = "\n".join(filter(None, (message, problem)))
     files = "; ".join(f"{k}={v}" for k, v in published.items() if v != first_output)
     return Result(
         shot, task.id, status, seconds, first_output, message, str(log_path), str(ctx.get("output") or ""), files
@@ -721,8 +814,10 @@ def run_chained(  # noqa: PLR0913
     published = {k: v for k, v in published.items() if v}
     ctx.update(published)
     first = next(iter(published.values()), "")
+    saved, problem = save_workflow(Path(task.workflow).read_bytes(), out)
+    published = {**published, **({"workflow": saved} if saved else {})}
     files = "; ".join(f"{k}={v}" for k, v in published.items() if v != first)
-    return Result(shot, task.id, "ok", round(time.time() - started, 1), first, "", str(log), out, files)
+    return Result(shot, task.id, "ok", round(time.time() - started, 1), first, problem, str(log), out, files)
 
 
 def write_results(run_dir: Path, results: list[Result]) -> None:
@@ -820,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
     run_dir = runs_dir / f"{safe_name(args.csv.stem)}_{datetime.now():%Y%m%d_%H%M%S}"
     (run_dir / "logs").mkdir(parents=True)
     (run_dir / "jobs").mkdir()
-    shutil.copy2(args.csv, run_dir / "shots.csv")
+    shutil.copyfile(args.csv, run_dir / "shots.csv")
     print(f"Run folder: {run_dir}\n")
     project = args.project or config.project
 
@@ -847,10 +942,13 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 print(f"[{s.shot}] {task.label} ...", flush=True)
-                if task.chain:
-                    res = run_chained(task, ctx, config, python, run_dir, project, task.timeout or args.timeout)
-                else:
-                    res = run_task(task, ctx, python, run_dir, project, task.timeout or args.timeout)
+                try:
+                    if task.chain:
+                        res = run_chained(task, ctx, config, python, run_dir, project, task.timeout or args.timeout)
+                    else:
+                        res = run_task(task, ctx, python, run_dir, project, task.timeout or args.timeout)
+                except OSError as e:  # the disk or the share: say so in the results, which the farm page and Flow read
+                    res = Result(s.shot, tid, "failed", message=f"couldn't start or finish: {e}", output_file=target)
             done[tid] = res.status
             results.append(res)
             write_results(run_dir, results)

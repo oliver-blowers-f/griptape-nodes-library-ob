@@ -46,13 +46,13 @@ def send(root: Path, from_role: str, to_role: str, kind: str, body: dict) -> str
     return oid
 
 
-def claim(root: Path, role: str, host: str | None = None) -> dict | None:
+def claim(root: Path, role: str, host: str | None = None, only: str = "") -> dict | None:
     pending = inbox(root, role, "pending")
     if not pending.is_dir():
         return None
     claimed = inbox(root, role, "claimed")
     claimed.mkdir(parents=True, exist_ok=True)
-    for p in sorted(pending.glob("*.json")):
+    for p in sorted(pending.glob(f"{only or '*'}.json")):
         dest = claimed / p.name
         try:
             os.rename(p, dest)  # only one claimer wins
@@ -64,6 +64,29 @@ def claim(root: Path, role: str, host: str | None = None) -> dict | None:
         _write_atomic(dest, order)
         return order
     return None
+
+
+def park_stale(root: Path, role: str) -> list[str]:
+    """Move waiting orders whose show is gone to inbox/<role>/parked, with a note. Nothing is deleted: move the
+    file back to pending to bring an order back."""
+    moved = []
+    for p in sorted(inbox(root, role, "pending").glob("*.json")):
+        try:
+            order = json.loads(p.read_text())
+        except ValueError:  # a broken file must not hold up the orders behind it
+            dest = inbox(root, role, "parked") / p.name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(p, dest)
+            moved.append(p.stem)
+            continue
+        show = (order.get("body") or {}).get("show_dir")
+        if not show or Path(show).is_dir():
+            continue
+        order["parked"] = {"when": time.strftime("%Y-%m-%dT%H:%M:%S"), "why": f"its show folder is gone: {show}"}
+        _write_atomic(inbox(root, role, "parked") / p.name, order)
+        p.unlink()  # its copy is in parked
+        moved.append(order["id"])
+    return moved
 
 
 def finish(root: Path, role: str, order_id: str, status: str, result: dict) -> Path:

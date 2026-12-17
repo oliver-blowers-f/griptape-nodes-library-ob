@@ -486,7 +486,7 @@ def nuke_script(
         "Left: STMaps (exact for this lens model).\n"
         f"Right: LensDistortion, fitted to it (max fit error {fit['max_error_px']:.2f} px).\n"
         "The difference of the two undistorts should be close to black.\n"
-        f"Write_undistorted renders to {nks.nuke_path(write_to)}"
+        f"Write_undistorted renders to {nks.short_path(write_to)}"
     )
     s.sticky("LensInfo", note, x=3 * col + 60, y=0)
     s.backdrop("Lens: STMaps", [pl, bus, umap, rmap, und_st, red_st], nks.OLIVE)

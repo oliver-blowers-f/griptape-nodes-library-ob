@@ -8,6 +8,8 @@ from pathlib import Path
 BATCH = Path(__file__).resolve().parents[1] / "batch"
 sys.path.insert(0, str(BATCH))
 
+import pytest  # noqa: E402
+
 import make_proxy as mp  # noqa: E402
 
 
@@ -39,3 +41,18 @@ def test_main_reports_failure_as_result_line(tmp_path: Path, capsys) -> None:  #
     assert mp.main([str(tmp_path / "x.####.exr"), "--ffmpeg", "/nope"]) == 1
     out = capsys.readouterr().out.strip().splitlines()[-1]
     assert out.startswith("PROXY_RESULT ") and '"ok": false' in out
+
+
+def test_a_still_shows_only_the_picture_not_the_overscan(tmp_path: Path) -> None:
+    np, exr = pytest.importorskip("numpy"), pytest.importorskip("OpenEXR")
+    pytest.importorskip("PyOpenColorIO")
+    image = pytest.importorskip("PIL.Image")
+    rgb = np.zeros((20, 36, 3), np.float32)  # 2 px of black overscan round a 32x16 grey picture
+    rgb[2:18, 2:34] = 0.5
+    window = lambda x0, y0, x1, y1: (np.array([x0, y0], np.int32), np.array([x1, y1], np.int32))  # noqa: E731
+    exr.File({"compression": exr.ZIP_COMPRESSION, "type": exr.scanlineimage, "dataWindow": window(-2, -2, 33, 17),
+              "displayWindow": window(0, 0, 31, 15)}, {"RGB": rgb}).write(str(tmp_path / "a.1001.exr"))
+    got = mp.make_still(str(tmp_path / "a.####.exr"))
+    assert got["movie"] == str(tmp_path / "a_still.jpg")
+    img = np.asarray(image.open(got["movie"]))
+    assert img.shape == (16, 32, 3) and img.min() > 60

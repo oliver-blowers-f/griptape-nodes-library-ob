@@ -8,7 +8,7 @@ are routed (--all routes every plan, for dry runs). Writes <show>/supervisor/:
   jobs/<shot>.json            farm job spec (tasks in order + per-task object lines) for batch/farm_chain.py
   questions.md                questions for the real supervisor
 and sends work orders: artist build_task orders (one per missing workflow) and supervisor->human
-questions. --submit also queues each farm job with farmq. Nothing is ever deleted or overwritten:
+questions. --resume carries on farm jobs that stopped for a look approval (resume.py). --submit also queues each farm job with farmq. Nothing is ever deleted or overwritten:
 routes and reports get a timestamped name when one exists.
 """
 
@@ -24,13 +24,16 @@ import sys
 import time
 from pathlib import Path
 
-from . import orders, roles
+from . import orders, resume, roles
 from .route import route_plan, task_description
 
 try:  # Kickoff's own Flow task list (cleanup -> Cleanup Look + Cleanup Paint, removals folded into replace)
+    from ob_tools.core.kickoff import library
     from ob_tools.core.kickoff import plan as kplan
+    from ob_tools.core.kickoff.references import DELIVERY_RULE
 except Exception:  # noqa: BLE001 - keep routing usable without the kickoff package
     kplan = None
+    DELIVERY_RULE = "Deliver at the plate's resolution unless the brief names another."
 
 OUTPUT_TEMPLATE = "{show}/work/{shot}/{task}/v###/{shot}_{task}.####.exr"
 
@@ -58,14 +61,76 @@ def run_tasks(plan: dict) -> list[dict]:
     if kplan is not None:
         out = []
         for t in kplan.flow_tasks(kplan.Plan.from_dict(plan), descriptions_field="description"):
-            if not t.get("missing_workflow"):
-                out.append({"task": t["batch_task"], "description": t.get("description") or ""})
+            if not t.get("missing_workflow") and not t.get("after_approval"):
+                out.append({"task": t["batch_task"], "description": t.get("description") or "", **t.get("job", {})})
         return out
     return [{"task": t, "description": task_description(plan, t)} for t in plan.get("tasks") or []]
 
 
+def whole_picture(plan: dict, rec: dict, name: str = "") -> dict:
+    """For a new task that makes the whole picture: what follows it (the next new task, or comp), and how long it must be."""
+    if kplan is None or not (whole := kplan.full_picture(kplan.Plan.from_dict(plan), name)):
+        return {}
+    generate = whole["kind"] == "generate"
+    same_length = generate or not any(w in whole["name"].lower() for w in ("retime", "speed", "slow", "extend", "trim"))
+    frames = int(whole.get("frames") or (plate_frames(rec) if same_length else 0) or 0)
+    note = kplan.middle_note(kplan.Plan.from_dict(plan), name)
+    if generate and frames and not whole["next"]:
+        from . import comp  # noqa: PLC0415
+
+        note += comp.price_hint(frames, plan.get("delivery") or {})
+    then = {"kind": whole["kind"], "delivery": plan.get("delivery") or {}, "note": note, **({"next": whole["next"]} if whole["next"] else {})}
+    ready = library.promoted().get(whole["name"]) if whole.get("promoted") else None
+    if ready:  # made and approved before: this shot goes all the way to comp without a stop
+        then.update(auto=True, note="")
+    return {"then_comp": then, **({"frames": frames} if frames else {}), **({"promoted": ready} if ready else {})}
+
+
+def plate_frames(rec: dict) -> int:
+    """The plate's length: the frames on disk in the shot's range (a test plate has only its test frames)."""
+    from ob_tools.core.reference import frames_on_disk  # noqa: PLC0415
+
+    numbers = [n for n, _ in frames_on_disk(str(rec.get("plate") or "/nowhere/x.####.exr")) if n is not None]
+    first, last = (int(rec.get(k) or 0) for k in ("first_frame", "last_frame"))
+    return len([n for n in numbers if (not first or n >= first) and (not last or n <= last)]) or int(rec.get("frames") or 0)
+
+
+def plan_inputs(plan: dict) -> dict:
+    """What the plan found, was told, and still lacks: goes with every job and work order."""
+    asked = plan.get("missing_inputs") or []
+    return {
+        "references": plan.get("references") or [],
+        "notes": [{"mention": m["mention"], "note": m["answer"]} for m in asked if m.get("status") == "note"],
+        "still_missing": [{"mention": m["mention"], "why": m.get("detail") or m.get("why", "")} for m in asked
+                          if m.get("required", True) and m.get("status") not in ("found", "note")],
+        "delivery": plan.get("delivery") or {},
+        # For people and agents. Not added to a farm task's description: those tools read every line there
+        # as an object to remove or replace.
+        "answers": [{"question": a["question"], "answer": a["answer"]} for a in plan.get("answers") or []],
+    }
+
+
+def build_body(show: Path, rec: dict, plan: dict, m: dict, after: str = "", plate: str = "") -> dict:
+    """The artist's build_task order for the new task `m`. `after` and `plate`: the new task before it and its approved picture."""
+    shot, name, inputs = rec["shot"], str(m.get("name") or "new_task"), plan_inputs(plan)
+    steps = [] if after else run_tasks(plan)  # the steps before it were done for the first new task
+    return {
+        "summary": (f"Build a Griptape workflow '{name}' for {shot}. Brief: {rec.get('brief', '')!r}. Why it's needed: {m.get('why', '')}. "
+                    "Save workflows and renders as new versions in your work folder; give up with a "
+                    "report if it can't be done within budget. " + DELIVERY_RULE
+                    + (" The supervisor has answered questions about this shot: follow 'answers' below as "
+                       "part of the brief." if inputs["answers"] else "")),
+        **inputs, **whole_picture(plan, rec, name),
+        "show_dir": str(show), "shot": shot, "task": name,
+        "work_dir": str(show / "work" / shot / name),
+        "plate": plate or rec.get("plate"), "plan_tasks": [s["task"] for s in steps], "plan_steps": steps, "workflow_spec": m,
+        "budget_usd": rec.get("spend_cap_shot") or None, **({"follows": after} if after else {}),
+    }
+
+
 def job_spec(show: Path, rec: dict, plan: dict, route) -> dict:
     return {
+        **plan_inputs(plan),
         "shot": rec["shot"], "show_dir": str(show), "plate": rec.get("plate"),
         "colourspace": rec.get("colourspace") or "auto",
         "first_frame": rec.get("first_frame") or "", "last_frame": rec.get("last_frame") or "",
@@ -78,13 +143,13 @@ def job_spec(show: Path, rec: dict, plan: dict, route) -> dict:
     }
 
 
-def farmq_command(spec_path: Path, spec: dict) -> list[str]:
+def farmq_command(spec_path: Path, spec: dict, name: str = "") -> list[str]:
     farmq = os.environ.get("FARMQ") or shutil.which("farmq") or "/opt/csstudio/bin/farmq"
     runner = os.environ.get("FARM_CHAIN", "/opt/ob-tools/batch/farm_chain.py")
     py = os.environ.get("FARM_PYTHON", "/opt/csstudio/venv/bin/python")
     # one attempt: a failed chain may already have paid for generations, so never re-run it unasked
     attempts = os.environ.get("FARM_CHAIN_ATTEMPTS", "1")
-    return [*shlex.split(farmq), "submit", "--pool", spec["pool"], "--name", f"{spec['shot']}_chain",
+    return [*shlex.split(farmq), "submit", "--pool", spec["pool"], "--name", name or f"{spec['shot']}_chain",
             "--attempts", attempts,
             "--cwd", spec["show_dir"], "--", py, runner, str(spec_path)]
 
@@ -117,6 +182,10 @@ def supervise(show: Path, root: Path, routed_all: bool = False, submit: bool = F
         rec = recs.get(shot, {"shot": shot})
         r = route_plan(plan, history)
         r.tasks = [t["task"] for t in run_tasks(plan)]  # as they run (Flow's task list)
+        inputs = plan_inputs(plan)
+        for m in inputs["still_missing"]:
+            r.questions.append(f"Still needed: '{m['mention']}' ({m['why']}). Fill it in on the shot's card in Review Plans.")
+            r.reasons.append(f"approved without '{m['mention']}'")
         routes.append(r.to_dict())
         for q in r.questions:
             questions.append(f"- **{shot}**: {q}")
@@ -133,20 +202,12 @@ def supervise(show: Path, root: Path, routed_all: bool = False, submit: bool = F
                 if p.returncode == 0:
                     mark(f"farm:{shot}", spec=str(spec_path), farmq=(p.stdout or "").strip()[-200:])
         elif r.route == "artist":
-            for m in r.missing:
+            # new tasks that each make the whole picture run one after the other: resume.py sends the next one
+            for m in r.missing[:1] if whole_picture(plan, rec) else r.missing:
                 name = str(m.get("name") or "new_task")
                 if done_before(f"artist:{shot}:{name}"):
                     continue
-                body = {
-                    "summary": (f"Build a Griptape workflow '{name}' for {shot} and test it on the published test "
-                                f"frames. Brief: {rec.get('brief', '')!r}. Why it's needed: {m.get('why', '')}. "
-                                "Save workflows and renders as new versions in your work folder; give up with a "
-                                "report if it can't be done within budget."),
-                    "show_dir": str(show), "shot": shot, "task": name,
-                    "work_dir": str(show / "work" / shot / name),
-                    "plate": rec.get("plate"), "plan_tasks": r.tasks, "workflow_spec": m,
-                    "budget_usd": rec.get("spend_cap_shot") or None,
-                }
+                body = build_body(show, rec, plan, m)
                 Path(body["work_dir"]).mkdir(parents=True, exist_ok=True)
                 sent.append(orders.send(root, "supervisor", "artist", "build_task", body))
                 mark(f"artist:{shot}:{name}", order=str(sent[-1]))
@@ -179,7 +240,13 @@ def main(argv=None) -> int:
     ap.add_argument("--all", action="store_true", help="route unapproved plans too (dry runs)")
     ap.add_argument("--submit", action="store_true", help="queue farm jobs with farmq")
     ap.add_argument("--resubmit", action="store_true", help="hand on shots again that were handed on before")
+    ap.add_argument("--resume", action="store_true", help="queue the rest of farm jobs whose look is approved in Flow")
+    ap.add_argument("--watch", action="store_true", help="with --resume: keep checking")
+    ap.add_argument("--start", action="store_true", help="with --resume: start the watcher in the background")
+    ap.add_argument("--every", type=float, default=resume.EVERY, help="with --watch: seconds between checks")
     a = ap.parse_args(argv)
+    if a.resume:
+        return resume.main(Path(a.show), a.watch, a.start, a.every)
     root = Path(a.root) if a.root else roles.studio_root()
     res = supervise(Path(a.show), root, a.all, a.submit, resubmit=a.resubmit)
     for k in res["skipped"]:

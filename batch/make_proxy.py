@@ -9,6 +9,9 @@ nits (Rec.709)"), scales it to at most 1920 wide, burns in the frame number and 
 (libx264, yuv420p, Rec.709/sRGB tags). Run it with a Python that has numpy, OpenEXR, PyOpenColorIO
 and Pillow, e.g. the OB TOOLING library's .venv. The Flow bridge runs it after making a Version.
 
+--still makes one JPEG of the first frame instead (no ffmpeg, no burn-in), cropped to the picture (display window)
+so undistort overscan isn't shown: the Flow thumbnail of a single-frame Version.
+
 The last line printed is  PROXY_RESULT {"ok": ..., "movie": ..., "frames": ..., "error": ...}.
 """
 
@@ -191,6 +194,48 @@ def make_proxy(  # noqa: PLR0913
     }
 
 
+def _picture(path: Path):  # noqa: ANN202
+    """The frame's RGB inside its display window (black where the EXR has no pixels)."""
+    import numpy as np
+    import OpenEXR
+
+    rgb = _rgb(path)
+    h = OpenEXR.File(str(path), header_only=True).header()
+    (dx0, dy0), _ = h["dataWindow"]
+    (x0, y0), (x1, y1) = h["displayWindow"]
+    out = np.zeros((int(y1 - y0) + 1, int(x1 - x0) + 1, 3), np.float32)
+    ox, oy = int(dx0 - x0), int(dy0 - y0)
+    top, left = max(0, oy), max(0, ox)
+    bottom, right = min(out.shape[0], oy + rgb.shape[0]), min(out.shape[1], ox + rgb.shape[1])
+    if bottom > top and right > left:
+        out[top:bottom, left:right] = rgb[top - oy : bottom - oy, left - ox : right - ox]
+    return out
+
+
+def make_still(pattern: str, out: Path | None = None, colourspace: str = DEFAULT_COLOURSPACE,  # noqa: PLR0913
+               display: str = DEFAULT_DISPLAY, view: str = DEFAULT_VIEW, max_width: int = 1920, config_src: str = "") -> dict:
+    """One JPEG of the first frame, through the same display transform as the movies."""
+    import numpy as np
+    from PIL import Image
+
+    frames = sequence_frames(pattern)
+    if not frames:
+        raise ProxyError(f"no frames on disk for {pattern}")
+    movie = default_movie_path(pattern)
+    out = Path(out) if out else movie.with_name(movie.name.replace("_proxy.mov", "_still.jpg"))
+    cs = colourspace if colourspace and colourspace.lower() != "auto" else DEFAULT_COLOURSPACE
+    proc = _processor(config_src or os.environ.get("OCIO", "").strip() or DEFAULT_CONFIG, cs, display, view)
+    rgb = np.ascontiguousarray(np.nan_to_num(_picture(frames[0][1]), nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float32)
+    proc.applyRGB(rgb)
+    img = Image.fromarray((np.clip(rgb, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8), "RGB")
+    size = proxy_size(img.width, img.height, max_width)
+    if img.size != size:
+        img = img.resize(size, Image.Resampling.LANCZOS)
+    img.save(out, quality=92, subsampling=0)
+    return {"ok": True, "movie": str(out), "frames": 1, "first": frames[0][0], "last": frames[0][0],
+            "size": f"{size[0]}x{size[1]}", "transform": f"{cs} -> {display} / {view}"}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("pattern", help="EXR sequence, e.g. /path/shot.####.exr")
@@ -200,12 +245,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--view", default=DEFAULT_VIEW)
     ap.add_argument("--fps", type=float, default=24.0)
     ap.add_argument("--max-width", type=int, default=1920)
+    ap.add_argument("--still", action="store_true", help="one JPEG of the first frame (<name>_still.jpg)")
     ap.add_argument("--no-burn-in", action="store_true")
     ap.add_argument("--ffmpeg", default="")
     ap.add_argument("--ocio", default="", help="OCIO config (default $OCIO, else the ACES studio config)")
     args = ap.parse_args(argv)
     try:
-        result = make_proxy(args.pattern, args.out, args.colourspace, args.display, args.view, args.fps,
+        result = make_still(args.pattern, args.out, args.colourspace, args.display, args.view, args.max_width,
+                            args.ocio) if args.still else make_proxy(args.pattern, args.out, args.colourspace, args.display, args.view, args.fps,
                             args.max_width, not args.no_burn_in, args.ffmpeg, args.ocio)
     except Exception as e:  # noqa: BLE001 - one plain line for the bridge
         result = {"ok": False, "movie": "", "error": f"{type(e).__name__}: {e}"}

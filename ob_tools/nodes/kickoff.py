@@ -9,7 +9,7 @@ The Kickoff canvas (workflows/kickoff-workflow-v001.py) wires them like this:
 Run it once to ingest and plan. Read the table on Review Plans, edit any plan file if needed, tick
 'approve', and run again: ingest and plans are kept (nothing is copied or planned twice), Flow is
 provisioned and the project's bridge starts. From there the bridge runs Denoise -> Lens -> task(s)
--> Compositing per shot without approvals, except Replacement Look, which waits for its Flow approval.
+-> Compositing per shot without approvals. A shot whose workflow still has to be built stops before Compositing, for approval.
 
 Flow work runs in the bridge's Python (shotgun_api3) through batch/kickoff_flow.py.
 """
@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from ob_tools.core.kickoff import editor as ke
 from ob_tools.core.kickoff import ingest as ki
 from ob_tools.core.kickoff import memory as km
 from ob_tools.core.kickoff import plan as kp
+from ob_tools.core.kickoff import references as kr
 from ob_tools.core.kickoff import shots as ks
 from ob_tools.core.kickoff import workdir as kwd
 from ob_tools.core.kickoff.workdir import Workdir
@@ -51,6 +53,8 @@ BATCH = REPO / "batch"
 FLOW_PYTHON = "~/.csstudio-flow-venv/bin/python"
 DRAFTS = REPO / "workflows" / "drafts"
 LIBRARY = "OB TOOLING"
+# "localhost" inside the super desktop is the desktop itself, so both addresses are given
+FARM_WATCH = "http://farm:8090 (from the super desktop) or http://localhost:8090 (from the Mac)"
 
 
 def available_tasks(tasks_file: Path = BATCH / "tasks.json") -> set[str]:
@@ -103,6 +107,13 @@ def flow_call(command: str, workdir: str, *extra: str, python: str = FLOW_PYTHON
         return json.loads(proc.stdout)
     except json.JSONDecodeError:
         return {"ok": False, "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-2000:]}
+
+
+def runner_text(bridge_running: bool, on_farm: bool) -> str:
+    """What is running the show's tasks: the bridge, or (Kickoff v005 on) the farm, which needs no bridge."""
+    if bridge_running:
+        return "bridge running"
+    return f"running on the farm: {FARM_WATCH}" if on_farm else "bridge NOT running"
 
 
 def shot_record(value: Any) -> dict[str, Any]:
@@ -352,7 +363,9 @@ class KickoffProject(_KickoffNode):
                 if kept:
                     notes.append(f"{r.shot}: new brief, old plan kept as {kept}; re-planned.")
         # a shot already in the show keeps its plate, but a changed brief in the CSV is taken and re-planned
-        notes.extend(ki.update_briefs(wd, [r for r in rows if r.shot in done and r.shot_source == "existing"]))
+        kept_rows = [r for r in rows if r.shot in done and r.shot_source == "existing"]
+        notes.extend(ki.update_briefs(wd, kept_rows))
+        notes.extend(ki.update_caps(wd, kept_rows))
         if todo:
             ki.ingest(wd, todo, test_frames=frames or None, progress=lambda m: logger.info("Kickoff: %s", m))
         renewed = [r.shot for r in todo if r.shot in done]
@@ -423,9 +436,12 @@ class KickoffShotBrief(_KickoffNode):
                                               input_colorspace=rec.get("colourspace") or "auto")
         w, h = plate_size(rec["plate"])
         project = wd.read_project()
+        show_shots = [s for s in project.get("shots", []) if s.get("shot")]
         memory = km.read_memory(km.studio_root(project.get("studio_memory", "")), wd.memory)
         prompt = kp.instructions(shot, rec.get("brief", ""), frames, w, h, int(rec.get("frames") or 0),
-                                 rec.get("elements") or [], memory=memory)
+                                 rec.get("elements") or [], memory=memory,
+                                 answers=next((s.get("answers") for s in show_shots if s["shot"] == shot), None),
+                                 shots=kr.shot_list(show_shots, {s["shot"]: plate_size(s.get("plate", "")) for s in show_shots}))
         return sheet, prompt, shot
 
     async def aprocess(self) -> None:
@@ -471,8 +487,10 @@ class KickoffWritePlan(_KickoffNode):
         path = wd.plan_file(shot)
         if path.is_file() and not self.get_parameter_value("replan"):
             return kp.load_plan(path), False
-        rec = next((s for s in wd.read_project().get("shots", []) if s.get("shot") == shot), {})
-        plan = kp.read_plan(self._str("reply"), shot, available_tasks(), frame_count=rec.get("frames"))
+        shots = [s for s in wd.read_project().get("shots", []) if s.get("shot")]
+        rec = next((s for s in shots if s["shot"] == shot), {})
+        plan = kp.read_plan(self._str("reply"), shot, available_tasks(), frame_count=rec.get("frames"),
+                            size=plate_size(rec["plate"]) if rec.get("plate") else None, rec=rec, shots=shots)
         kp.save_plan(plan, path)
         return plan, True
 
@@ -511,7 +529,8 @@ class KickoffReviewPlans(_KickoffNode):
                 name="plans_editor",
                 display_name="Plans",
                 default_value={"plans": []},
-                tooltip="One card per shot: the tasks it will run, the object lines, the planner's questions. "
+                tooltip="One card per shot: the tasks it will run, the object lines, the planner's questions "
+                "with a reply box each, and a text box for anything the brief refers to that wasn't found. "
                 "Edit, tick the shots to approve, then run the canvas again.",
                 allowed_modes={ParameterMode.PROPERTY},
                 traits={Widget(name="KickoffPlansWidget", library=LIBRARY)},
@@ -526,7 +545,8 @@ class KickoffReviewPlans(_KickoffNode):
         wd = self._wd()
         hold = {s.strip() for s in self._str("hold_shots").split(",") if s.strip()}
         approve = bool(self.get_parameter_value("approve"))
-        self._notes = ke.apply_plans_value(wd, self.get_parameter_value("plans_editor"), approve, hold)
+        self._notes = ke.apply_plans_value(wd, self.get_parameter_value("plans_editor"), approve, hold,
+                                           size_of=plate_size)
         plans, drafts = [], []
         for p in sorted(wd.plans.glob("*.plan.json")):
             plan = kp.load_plan(p)
@@ -535,7 +555,10 @@ class KickoffReviewPlans(_KickoffNode):
         self.set_parameter_value("plans_editor", ke.plans_value(wd))
         self.publish_update_to_parameter("plans_editor", self.get_parameter_value("plans_editor"))
         table = kp.review_table(plans)
-        table += "\n\n" + "\n".join(f"- {p.shot}: {'APPROVED' if p.approved else 'not approved'}" for p in plans)
+        table += "\n\n" + "\n".join(
+            f"- {p.shot}: {'APPROVED' if p.approved else 'not approved'}"
+            + (f" (still needs: {', '.join(m['mention'] for m in kr.unresolved(p))})" if kr.unresolved(p) else "")
+            for p in plans)
         return table, sum(p.approved for p in plans), drafts
 
     async def aprocess(self) -> None:
@@ -685,7 +708,8 @@ class KickoffProgress(_KickoffNode):
             self._fail(f"Progress: {reply.get('error')}")
             return
         lines = [f"{reply['project']}: {reply['tasks_done']}/{reply['tasks']} tasks done, ${reply['cost_usd']:.2f} spent, "
-                 f"bridge {'running' if reply['bridge_running'] else 'NOT running'}"]
+                 + runner_text(bool(reply["bridge_running"]), (wd.root / "supervisor" / "handed.json").is_file()),
+                 f"As of {time.strftime('%H:%M:%S')}: run this node again to update it."]
         for shot, tasks in sorted(reply.get("shots", {}).items()):
             lines.append(f"- {shot}: " + ", ".join(f"{t} {s}" for t, s in tasks.items()))
         text = "\n".join(lines)
@@ -725,6 +749,8 @@ class KickoffHandToSupervisor(_KickoffNode):
         submit = bool(self.get_parameter_value("submit"))
         try:
             res = await to_thread(self._run, wd.root, submit, bool(self.get_parameter_value("resubmit")))
+            if submit:
+                res["resume_problem"] = await to_thread(start_resume, wd.root, res)
         except Exception as e:  # noqa: BLE001 - shown on the node
             self._fail(f"Supervisor: {type(e).__name__}: {e}")
             return
@@ -732,6 +758,13 @@ class KickoffHandToSupervisor(_KickoffNode):
         self._out("routes", text["routes"])
         self._out("questions", text["questions"])
         (self._ok if ok else self._fail)(text["summary"])
+
+
+def start_resume(show: Path, res: dict[str, Any]) -> str:
+    """Watch Flow for look approvals, so the farm carries on after them. Returns what went wrong, or ''."""
+    from ob_tools.agents import resume  # noqa: PLC0415
+
+    return resume.start(show) if any(r["route"] == "farm" for r in res["routes"]) else ""
 
 
 def supervisor_summary(res: dict[str, Any], submit: bool) -> tuple[dict[str, str], bool]:
@@ -743,9 +776,14 @@ def supervisor_summary(res: dict[str, Any], submit: bool) -> tuple[dict[str, str
     bad = [s for s in res["submitted"] if s.get("rc")]
     lines = [f"{len(res['routes'])} approved shot(s) routed, {len(res['orders'])} order(s) sent, "
              f"{len(res['submitted']) - len(bad)} farm job(s) queued" + ("" if submit else " (submit is off)")
-             + ". Watch the farm at http://localhost:8090."]
+             + f". One job per shot. Watch the farm at {FARM_WATCH}."]
     lines += [f"farmq failed for {s['shot']}: {s['out']}" for s in bad]
     lines += [f"Already handed on, not sent again: {k} (turn on resubmit to send it again)" for k in res.get("skipped", [])]
+    if any(r.get("missing") and not all(m.get("promoted") for m in r["missing"]) for r in res["routes"]):
+        lines.append("A shot with a new workflow stops before Compositing. Set that task to Approved in Flow and Compositing starts "
+                     "within a minute or so.")
+    if res.get("resume_problem"):
+        lines.append(f"Approvals are NOT being watched: {res['resume_problem']}")
     ok = bool(res["routes"]) and not bad
     if not res["routes"]:
         lines = ["No approved plans yet: approve at least one shot in Review Plans."]
